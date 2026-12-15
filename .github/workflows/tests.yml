@@ -7,6 +7,231 @@ on:
     branches: [main]
 
 jobs:
+  shipped-models:
+    name: Shipped model verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Snapshot committed models inventory and hashes
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          root = Path("models")
+          if not root.is_dir():
+              sys.exit(f"FAIL: models directory missing or not a directory: {root}")
+
+          entries = {}
+          for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+              dirnames.sort()
+              filenames.sort()
+              base = Path(dirpath)
+              for dname in dirnames:
+                  p = base / dname
+                  rel = p.relative_to(root).as_posix()
+                  entries[rel] = (
+                      {"type": "symlink", "target": os.readlink(p)}
+                      if p.is_symlink()
+                      else {"type": "dir"}
+                  )
+              for fname in filenames:
+                  p = base / fname
+                  rel = p.relative_to(root).as_posix()
+                  if p.is_symlink():
+                      entries[rel] = {"type": "symlink", "target": os.readlink(p)}
+                  elif p.is_file():
+                      h = hashlib.sha256()
+                      with p.open("rb") as fh:
+                          for chunk in iter(lambda: fh.read(65536), b""):
+                              h.update(chunk)
+                      entries[rel] = {
+                          "type": "file",
+                          "size": p.stat().st_size,
+                          "sha256": h.hexdigest(),
+                      }
+                  else:
+                      entries[rel] = {"type": "other"}
+
+          if not any(v["type"] == "file" for v in entries.values()):
+              sys.exit("FAIL: models directory contains no files after checkout")
+
+          manifest_path = Path(os.environ["RUNNER_TEMP"]) / "shipped_models_manifest.json"
+          manifest_path.write_text(
+              json.dumps(entries, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+          )
+          print(f"Captured post-checkout inventory of {len(entries)} entries in {root}/")
+          PY
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Get UFCStats source data (pinned to the commit the committed model used)
+        run: python -m src.fetch_data
+
+      - name: Build the canonical dataset
+        run: python -m src.build_dataset
+
+      - name: Verify processed data source commit matches committed model pin
+        run: |
+          python - <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          meta_path = Path("models/model_metadata.json")
+          marker_path = Path("data/processed/SOURCE_COMMIT")
+
+          if not meta_path.is_file():
+              sys.exit(f"FAIL: missing committed model metadata: {meta_path}")
+          try:
+              meta = json.loads(meta_path.read_text(encoding="utf-8"))
+          except json.JSONDecodeError as exc:
+              sys.exit(f"FAIL: could not parse {meta_path}: {exc}")
+
+          data_source = meta.get("data_source")
+          pin = data_source.get("commit") if isinstance(data_source, dict) else None
+          if not isinstance(pin, str) or not pin.strip() or pin != pin.strip():
+              sys.exit(
+                  f"FAIL: committed model metadata has missing, empty, or invalid "
+                  f"data_source.commit: {pin!r}"
+              )
+
+          if not marker_path.is_file():
+              sys.exit(
+                  f"FAIL: missing processed data source marker: {marker_path} "
+                  f"(expected committed model pin {pin!r})"
+              )
+          processed = marker_path.read_text(encoding="utf-8").strip()
+          if not processed:
+              sys.exit(
+                  f"FAIL: processed data source marker {marker_path} is empty "
+                  f"(expected committed model pin {pin!r})"
+              )
+          if processed != pin:
+              sys.exit(
+                  f"FAIL: processed data source commit mismatch: "
+                  f"{marker_path} has {processed!r}, expected committed model pin {pin!r}"
+              )
+          print(f"Verified processed data source commit matches committed model pin: {pin}")
+          PY
+
+      - name: Run model quality gate on shipped artifacts
+        run: python -m src.quality_gate
+
+      - name: Run the test suite against shipped artifacts
+        run: python -m pytest -q
+
+      - name: Smoke-test Streamlit app startup
+        run: |
+          python - <<'PY'
+          import sys
+          from streamlit.testing.v1 import AppTest
+
+          at = AppTest.from_file("app.py", default_timeout=120).run(timeout=120)
+          if at.exception or at.error:
+              if at.exception:
+                  print("FAIL: Streamlit AppTest raised exception(s):", file=sys.stderr)
+                  for exc in at.exception:
+                      print(f"  - {exc}", file=sys.stderr)
+              if at.error:
+                  print("FAIL: Streamlit AppTest rendered error(s):", file=sys.stderr)
+                  for err in at.error:
+                      print(f"  - {err.value}", file=sys.stderr)
+              sys.exit(1)
+          print("Streamlit AppTest startup passed (no exceptions, no rendered errors)")
+          PY
+
+      - name: Verify committed model artifacts are unchanged
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          manifest_path = Path(os.environ["RUNNER_TEMP"]) / "shipped_models_manifest.json"
+          if not manifest_path.is_file():
+              sys.exit(f"FAIL: missing initial models manifest: {manifest_path}")
+          before = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+          root = Path("models")
+          if not root.is_dir():
+              sys.exit(f"FAIL: models directory missing or not a directory: {root}")
+
+          after = {}
+          for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+              dirnames.sort()
+              filenames.sort()
+              base = Path(dirpath)
+              for dname in dirnames:
+                  p = base / dname
+                  rel = p.relative_to(root).as_posix()
+                  after[rel] = (
+                      {"type": "symlink", "target": os.readlink(p)}
+                      if p.is_symlink()
+                      else {"type": "dir"}
+                  )
+              for fname in filenames:
+                  p = base / fname
+                  rel = p.relative_to(root).as_posix()
+                  if p.is_symlink():
+                      after[rel] = {"type": "symlink", "target": os.readlink(p)}
+                  elif p.is_file():
+                      h = hashlib.sha256()
+                      with p.open("rb") as fh:
+                          for chunk in iter(lambda: fh.read(65536), b""):
+                              h.update(chunk)
+                      after[rel] = {
+                          "type": "file",
+                          "size": p.stat().st_size,
+                          "sha256": h.hexdigest(),
+                      }
+                  else:
+                      after[rel] = {"type": "other"}
+
+          before_keys = set(before)
+          after_keys = set(after)
+          deleted = sorted(before_keys - after_keys)
+          added = sorted(after_keys - before_keys)
+          modified = sorted(k for k in (before_keys & after_keys) if before[k] != after[k])
+
+          if deleted or added or modified:
+              print("FAIL: models/ directory changed during shipped-model verification:", file=sys.stderr)
+              for path in deleted:
+                  print(f"  DELETED:  models/{path}", file=sys.stderr)
+              for path in added:
+                  info = after[path]
+                  detail = (
+                      f"sha256={info['sha256'][:12]} size={info['size']}"
+                      if info["type"] == "file"
+                      else info["type"]
+                  )
+                  print(f"  ADDED:    models/{path} ({detail})", file=sys.stderr)
+              for path in modified:
+                  print(
+                      f"  MODIFIED: models/{path} (before={before[path]}, after={after[path]})",
+                      file=sys.stderr,
+                  )
+              sys.exit(1)
+
+          print(
+              f"Verified all {len(after)} entries in {root}/ are unchanged "
+              "(inventory and SHA-256 hashes match post-checkout snapshot)"
+          )
+          PY
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
