@@ -336,15 +336,22 @@ def method_section(result: dict):
     c_wc, c_rd, c_title = st.columns([4, 2, 2], vertical_alignment="bottom")
     choices = WEIGHT_CLASS_CHOICES if ctx["weight_class"] in WEIGHT_CLASS_CHOICES else \
         WEIGHT_CLASS_CHOICES + [ctx["weight_class"]]
+    # Seed the widget state once per pair (setdefault keeps manual edits across reruns; opening a
+    # scheduled bout overwrites these keys in _open_bout). No default/value/index is passed to the
+    # widgets, so session state is the single source of truth.
+    k_wc, k_rd, k_title = f"m_wc_{fid_a}_{fid_b}", f"m_rd_{fid_a}_{fid_b}", f"m_title_{fid_a}_{fid_b}"
+    st.session_state.setdefault(k_wc, ctx["weight_class"])
+    st.session_state.setdefault(k_rd, ctx["scheduled_rounds"])
+    st.session_state.setdefault(k_title, ctx["is_title"])
+    if st.session_state[k_wc] not in choices:
+        choices = choices + [st.session_state[k_wc]]
     with c_wc:
-        wc = st.selectbox("Bout weight class", choices, index=choices.index(ctx["weight_class"]),
-                          key=f"m_wc_{fid_a}_{fid_b}",
+        wc = st.selectbox("Bout weight class", choices, key=k_wc,
                           help="Defaults to the fighters' shared division, or the heavier one.")
     with c_rd:
-        rounds = st.segmented_control("Rounds", [3, 5], default=ctx["scheduled_rounds"],
-                                      key=f"m_rd_{fid_a}_{fid_b}") or 3
+        rounds = st.segmented_control("Rounds", [3, 5], key=k_rd) or 3
     with c_title:
-        title = st.checkbox("Title fight", value=ctx["is_title"], key=f"m_title_{fid_a}_{fid_b}")
+        title = st.checkbox("Title fight", key=k_title)
     m = predictor.predict_method(fid_a, fid_b, result["prob_a"], predictor.bout_context(fid_a, fid_b, wc, rounds, title))
 
     ml = m["most_likely"]
@@ -499,6 +506,8 @@ def card_predictions(card: pd.DataFrame) -> pd.DataFrame:
                                    if m else "—"),
             "KO / Sub / Dec": (" / ".join(f"{m['overall'][k]:.0%}" for k in METHOD_LABELS) if m else "—"),
             "Bout": f"{r.weight_class} · {5 if five else 3} rds" + (" · title" if is_title else ""),
+            # structured bout context, kept for the Open-in-Predict callback (never parsed from "Bout")
+            "scheduled_rounds": 5 if five else 3, "is_title": is_title,
             "Notes": "; ".join([n for n in notes] + ([r.notes] if r.notes else [])) or "—",
             "id_1": ids[0], "id_2": ids[1],
             "display_1": names.get(ids[0]), "display_2": names.get(ids[1]),
@@ -506,12 +515,20 @@ def card_predictions(card: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def _open_bout(display_a: str, display_b: str):
-    """Send a card bout to the Predict tab: clear filters, select both fighters, predict."""
+def _open_bout(display_a: str, display_b: str, weight_class: str, scheduled_rounds: int, is_title: bool):
+    """Send a card bout to the Predict tab: clear filters, select both fighters, predict with the
+    scheduled bout context, and (re)set the method-section widgets to that context."""
+    result = predictor.predict_fight(display_a, display_b, weight_class=weight_class or None,
+                                     scheduled_rounds=scheduled_rounds, is_title=is_title)
+    fid_a, fid_b = result["fighter_a"]["fighter_id"], result["fighter_b"]["fighter_id"]
+    ctx = predictor.bout_context(fid_a, fid_b, weight_class or None, scheduled_rounds, is_title)
     st.session_state.update({
         **FILTER_DEFAULTS, "flt_status": "All-time",
         "fighter_a": display_a, "fighter_b": display_b, "main_tabs": "Predict",
-        "result": predictor.predict_fight(display_a, display_b),
+        "result": result,
+        f"m_wc_{fid_a}_{fid_b}": ctx["weight_class"],
+        f"m_rd_{fid_a}_{fid_b}": ctx["scheduled_rounds"],
+        f"m_title_{fid_a}_{fid_b}": ctx["is_title"],
     })
 
 
@@ -580,7 +597,9 @@ with tab_card:
                     with c_open:
                         st.button("Open in Predict tab", icon=":material/open_in_new:", width="stretch",
                                   on_click=_open_bout,
-                                  args=(openable.at[b_i, "display_1"], openable.at[b_i, "display_2"]))
+                                  args=(openable.at[b_i, "display_1"], openable.at[b_i, "display_2"],
+                                        openable.at[b_i, "Weight class"], int(openable.at[b_i, "scheduled_rounds"]),
+                                        bool(openable.at[b_i, "is_title"])))
                 st.markdown(f'<p class="fp-disclaimer">{DISCLAIMER} Fighters not in the UFCStats data are '
                             "scored as debutants with neutral (league-average) profiles.</p>",
                             unsafe_allow_html=True)
