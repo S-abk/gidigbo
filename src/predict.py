@@ -11,8 +11,9 @@ profile includes every completed fight and nothing else.
 from __future__ import annotations
 
 from functools import lru_cache
-
+import io
 import json
+from pathlib import Path
 
 import joblib
 import numpy as np
@@ -22,6 +23,14 @@ from src.config import LIMITED_HISTORY_THRESHOLD, MODELS_DIR, PROCESSED_DIR
 from src.features import FEATURE_GROUPS, MODEL_FEATURES, compute_prefight_features, matchup_features
 from src.build_dataset import canonical_weight_class
 from src.method_model import METHODS, method_given_winner
+from src.model_provenance import (
+    ArtifactDigest,
+    ModelProvenance,
+    ModelProvenanceError,
+    PREDICTION_ARTIFACTS,
+    build_provenance_from_loaded_artifacts,
+    load_model_artifacts_snapshot,
+)
 from src.modeling import FightModel
 
 NAMED_DIVISIONS = ["Strawweight", "Flyweight", "Bantamweight", "Featherweight", "Lightweight",
@@ -79,12 +88,25 @@ class ModelCodeMismatch(RuntimeError):
 
 class Predictor:
     def __init__(self, model_path=MODELS_DIR / "model.joblib", data_dir=PROCESSED_DIR):
-        self.model: FightModel = joblib.load(model_path)
-        method_path = MODELS_DIR / "method_model.joblib"
-        self.method_model = joblib.load(method_path) if method_path.exists() else None
+        model_path = Path(model_path)
+        data_dir = Path(data_dir)
+        models_dir = model_path.parent
+        artifact_names = (
+            PREDICTION_ARTIFACTS
+            if model_path.name == "model.joblib"
+            else (model_path.name, "method_model.joblib", "round_split.json", "model_metadata.json")
+        )
+        raw_artifacts, artifact_fp, artifact_manifest = load_model_artifacts_snapshot(
+            models_dir,
+            artifacts=artifact_names,
+            required_artifacts=(model_path.name,),
+        )
+        self.model: FightModel = joblib.load(io.BytesIO(raw_artifacts[model_path.name]))
+        method_bytes = raw_artifacts.get("method_model.joblib")
+        self.method_model = joblib.load(io.BytesIO(method_bytes)) if method_bytes is not None else None
         self._check_artifacts_match_code()
-        split_path = MODELS_DIR / "round_split.json"
-        self.round_split = json.loads(split_path.read_text()) if split_path.exists() else None
+        split_bytes = raw_artifacts.get("round_split.json")
+        self.round_split = json.loads(split_bytes.decode("utf-8")) if split_bytes is not None else None
         self.fights = pd.read_parquet(data_dir / "fights.parquet")
         self.appearances = pd.read_parquet(data_dir / "appearances.parquet")
         self.fighters = pd.read_parquet(data_dir / "fighters.parquet")
@@ -93,6 +115,50 @@ class Predictor:
         ids = self.fighters["fighter_id"].tolist()
         self.profiles = fighter_profiles_as_of(self.appearances, self.fighters, ids, self.as_of)
         self.roster = self._build_roster()
+
+        self._models_dir = models_dir
+        self._data_dir = data_dir
+        self._artifact_fingerprint = artifact_fp
+        self._artifact_manifest = artifact_manifest
+        self._provenance: ModelProvenance | None
+        try:
+            self._provenance = build_provenance_from_loaded_artifacts(
+                fingerprint=artifact_fp,
+                manifest=artifact_manifest,
+                metadata_bytes=raw_artifacts.get("model_metadata.json"),
+                metadata_source_label=str(models_dir / "model_metadata.json"),
+                predictor=self,
+                data_dir=data_dir,
+                expected_artifacts=artifact_names,
+                required_artifacts=(model_path.name,),
+            )
+        except ModelProvenanceError:
+            self._provenance = None
+
+    @property
+    def models_dir(self) -> Path:
+        """Directory from which this predictor's artifacts were loaded."""
+        return self._models_dir
+
+    @property
+    def data_dir(self) -> Path:
+        """Processed dataset directory from which this predictor's histories were loaded."""
+        return self._data_dir
+
+    @property
+    def artifact_fingerprint(self) -> str:
+        """Load-time SHA-256 fingerprint bound to the exact artifact bytes deserialized into memory."""
+        return self._artifact_fingerprint
+
+    @property
+    def artifact_manifest(self) -> tuple[ArtifactDigest, ...]:
+        """Per-artifact manifest captured at predictor load time."""
+        return self._artifact_manifest
+
+    @property
+    def provenance(self) -> ModelProvenance | None:
+        """Immutable load-time bound provenance snapshot (never silently replaced from disk)."""
+        return self._provenance
 
     def _check_artifacts_match_code(self) -> None:
         """Fail fast, with a clear message, if the saved models expect different inputs than the
