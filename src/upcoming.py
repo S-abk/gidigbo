@@ -16,19 +16,47 @@ import urllib.parse
 import urllib.request
 from datetime import date
 
-import numpy as np
 import pandas as pd
 
-from src.build_dataset import NAME_ALIASES
 from src.config import USER_AGENT
-from src.data_loader import normalize_name
+from src.identity import (
+    BoutResolution,
+    FighterCandidate,
+    IdentityResolution,
+    ResolutionStatus,
+    apply_manual_selection,
+    make_bout_slot_keys,
+    make_event_key,
+    resolve_card,
+    resolve_fighter,
+    validate_bout_pair,
+)
+
+__all__ = [
+    "API",
+    "MONTHS",
+    "USER_AGENT",
+    "ParseFailure",
+    "parse_scheduled_events",
+    "fetch_scheduled_events",
+    "parse_fight_card",
+    "fetch_fight_card",
+    "match_fighter",
+    "ResolutionStatus",
+    "FighterCandidate",
+    "IdentityResolution",
+    "BoutResolution",
+    "resolve_fighter",
+    "apply_manual_selection",
+    "validate_bout_pair",
+    "make_event_key",
+    "make_bout_slot_keys",
+    "resolve_card",
+]
 
 API = "https://en.wikipedia.org/w/api.php"
 MONTHS = {m: i for i, m in enumerate(
     ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], start=1)}
-DIVISION_LBS = {"Strawweight": 115, "Flyweight": 125, "Bantamweight": 135, "Featherweight": 145,
-                "Lightweight": 155, "Welterweight": 170, "Middleweight": 185, "Light Heavyweight": 205,
-                "Heavyweight": 265}
 
 
 # --------------------------------------------------------------------------- wikipedia
@@ -132,33 +160,25 @@ def fetch_fight_card(page: str) -> pd.DataFrame:
 
 
 # --------------------------------------------------------------------------- name matching
-def _name_keys(name: str) -> list[str]:
-    """Normalised lookup keys: as written, via the alias table, and without Jr./II/III."""
-    keys = [normalize_name(name), normalize_name(NAME_ALIASES.get(name, name))]
-    stripped = re.sub(r",?\s+(Jr\.?|Sr\.?|II|III|IV)$", "", name.strip())
-    keys.append(normalize_name(stripped))
-    return list(dict.fromkeys(k for k in keys if k))
+def match_fighter(
+    name: str,
+    weight_class: str,
+    fighters: pd.DataFrame,
+    roster: pd.DataFrame,
+) -> tuple[str | None, str]:
+    """Compatibility wrapper around ``resolve_fighter``.
 
-
-def match_fighter(name: str, weight_class: str, fighters: pd.DataFrame, roster: pd.DataFrame) -> tuple[str, str]:
-    """Return (fighter_id, how). Unknown fighters get 'new_<name>' (a debutant profile)."""
-    division = (weight_class or "").replace("Women's ", "")
-    target_lbs = DIVISION_LBS.get(division, np.nan)
-    norm = fighters["name_norm"]
-    for key in _name_keys(name):
-        cands = fighters[norm == key]
-        if len(cands) == 0:
-            continue
-        if len(cands) == 1:
-            return cands["fighter_id"].iloc[0], "matched"
-        # Several fighters share the name: prefer one who has fought in this division,
-        # then the closest listed weight, then the most recently active.
-        r = roster.set_index("fighter_id")
-        same_div = [f for f in cands["fighter_id"] if f in r.index and r.loc[f, "last_weight_class"] == weight_class]
-        if len(same_div) == 1:
-            return same_div[0], "matched (same-name fighters: picked by division)"
-        if not np.isnan(target_lbs) and cands["tott_weight_lbs"].notna().any():
-            best = cands.loc[(cands["tott_weight_lbs"] - target_lbs).abs().idxmin(), "fighter_id"]
-            return best, "matched (same-name fighters: picked by weight)"
-        return cands["fighter_id"].iloc[0], "matched (ambiguous name)"
-    return "new_" + normalize_name(name), "not in UFCStats data"
+    Returns ``(fighter_id, how)`` for resolved and unknown fighters, and ``(None, reason)``
+    for ambiguous or invalid identities so no arbitrary tie-break selection is ever made.
+    Prefer ``resolve_fighter`` for structured provenance and candidate disambiguation.
+    """
+    res = resolve_fighter(name, weight_class, fighters, roster)
+    if res.status in (ResolutionStatus.EXACT, ResolutionStatus.ALIAS):
+        return res.fighter_id, "matched"
+    if res.status is ResolutionStatus.INFERRED:
+        return res.fighter_id, f"inferred: {res.reason}"
+    if res.status is ResolutionStatus.UNKNOWN:
+        return res.prediction_fighter_id, "not in UFCStats data"
+    if res.status is ResolutionStatus.AMBIGUOUS:
+        return None, f"ambiguous: {res.reason}"
+    return None, f"invalid: {res.reason}"

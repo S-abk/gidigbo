@@ -106,3 +106,21 @@ def test_user_agent_identifies_the_app_without_personal_data():
     assert upcoming.USER_AGENT == fetch_data.USER_AGENT == USER_AGENT
     assert "github.com/S-abk/gidigbo" in USER_AGENT
     assert "@" not in USER_AGENT
+
+
+def test_match_fighter_does_not_flip_on_candidate_reordering(predictor):
+    """Confirmed defect: ambiguous Bruno Silva matchups must not silently select
+    different identities when the fighters dataframe order changes."""
+    f_fwd = predictor.fighters.reset_index(drop=True)
+    f_rev = predictor.fighters.iloc[::-1].reset_index(drop=True)
+
+    flw_fwd = match_fighter("Bruno Silva", "Flyweight", f_fwd, predictor.roster)
+    flw_rev = match_fighter("Bruno Silva", "Flyweight", f_rev, predictor.roster)
+    assert flw_fwd == flw_rev
+    assert flw_fwd[0] == "294aa73dbf37d281"
+
+    for wc in ("Lightweight", "Catch Weight"):
+        res_fwd = match_fighter("Bruno Silva", wc, f_fwd, predictor.roster)
+        res_rev = match_fighter("Bruno Silva", wc, f_rev, predictor.roster)
+        assert res_fwd == res_rev, f"Bruno Silva + {wc} flipped under reordering: {res_fwd} vs {res_rev}"
+        assert res_fwd[0] is None, f"Ambiguous Bruno Silva + {wc} should not pick an arbitrary fighter ID"
