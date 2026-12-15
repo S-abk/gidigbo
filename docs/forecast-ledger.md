@@ -1,21 +1,22 @@
 # Prospective Forecast Ledger (M5A.1)
 
 This document describes Gidigbo's standalone, opt-in SQLite prospective forecast ledger
-implemented in [`src/forecast_ledger.py`](../src/forecast_ledger.py) and
-[`src/model_provenance.py`](../src/model_provenance.py).
+implemented in [`src/forecast_ledger.py`](../src/forecast_ledger.py),
+[`src/model_provenance.py`](../src/model_provenance.py), and load-time predictor
+provenance binding in [`src/predict.py`](../src/predict.py).
 
 The ledger records pre-event fight forecasts and post-event outcomes in an append-only
 SQLite database so prospective model performance can later be audited without relying on
 historical backtests or silent overwrites.
 
 > **Scope note (M5A.1):** This milestone provides the core storage, validation,
-> provenance, and outcome-recording layer only. Streamlit UI integration, automated
-> outcome ingestion, and the prospective performance dashboard are intentionally deferred
-> to subsequent milestones.
+> load-time model provenance binding, and outcome-recording layer only. Streamlit UI
+> integration, automated outcome ingestion, and the prospective performance dashboard
+> are intentionally deferred to subsequent milestones.
 
 ---
 
-## 1. Database Location and Initialization
+## 1. Database Location, Initialization, and Schema Versioning
 
 - **Opt-in persistence:** Importing `src.forecast_ledger` or `src.model_provenance`,
   instantiating `ForecastLedger(db_path)`, or starting the Streamlit app (`app.py`)
@@ -24,32 +25,53 @@ historical backtests or silent overwrites.
   Callers may supply any filesystem path (tests use temporary paths exclusively).
 - **Explicit initialization:** Call `ledger.initialize()` to create the parent directory
   and SQLite database, enable WAL mode (`PRAGMA journal_mode = WAL`) and full durability
-  (`PRAGMA synchronous = FULL`), apply the v1 schema and triggers, and record schema
-  version `1` in both `schema_meta` and `PRAGMA user_version`.
-- **Repeatable & version-checked:** Calling `initialize()` on an already-initialized v1
-  database is a safe no-op that verifies all tables and triggers remain intact.
+  (`PRAGMA synchronous = FULL`), apply the v2 schema and triggers, and record schema
+  version `2` in both `schema_meta` and `PRAGMA user_version`.
+- **Repeatable & migration-aware:** Calling `initialize()` on an already-initialized v2
+  database is a safe no-op that verifies all tables and integrity triggers remain intact.
+  - **v1 → v2 migration:** Existing initialized v1 databases are detected explicitly.
+    Direct read/write operations on an un-migrated v1 database raise `SchemaVersionError`
+    instructing callers to run `initialize()`. Calling `initialize()` validates existing
+    rows and triggers inside a single `BEGIN IMMEDIATE` transaction, upgrades the
+    `BEFORE INSERT` anti-replace and replacement-matchup triggers, and updates
+    `schema_meta` and `PRAGMA user_version` to `2` without mutating any historical
+    `events`, `matchups`, `forecasts`, or `outcomes` rows.
 - **Forward-version safety:** Opening or initializing a database whose `schema_version`
-  or `PRAGMA user_version` exceeds the supported `SCHEMA_VERSION` (`1`) fails loudly
-  with `UnsupportedSchemaVersionError` without modifying the file. Calling read or write
+  or `PRAGMA user_version` exceeds `SCHEMA_VERSION` (`2`) fails loudly with
+  `UnsupportedSchemaVersionError` without modifying the file. Calling read or write
   methods on a missing or uninitialized database fails with `LedgerNotInitializedError`.
 - **Git hygiene:** `.gitignore` excludes `data/local/` and all `*.sqlite`, `*.sqlite3`,
   `-journal`, `-wal`, and `-shm` files so local ledgers are never committed accidentally.
 
 ---
 
-## 2. Schema and Relationships
+## 2. Schema, Relationships, and Append-Only Protections
 
-Every connection executes `PRAGMA foreign_keys = ON` and runs SQL statements exclusively
-with bound parameters inside explicit transactions (`BEGIN IMMEDIATE` for writes, `BEGIN`
-for consistent reads).
+Every ledger-owned connection executes:
+- `PRAGMA foreign_keys = ON`
+- `PRAGMA recursive_triggers = ON`
+- `PRAGMA busy_timeout = 30000`
 
-| Table | Purpose | Immutability |
+All SQL queries use bound parameters inside explicit transactions (`BEGIN IMMEDIATE` for
+writes, `BEGIN` for consistent reads).
+
+| Table | Purpose | Database-Level Immutability |
 |---|---|---|
-| `schema_meta` | Singleton row (`id = 1`) storing `schema_version`, `created_at_utc`, `updated_at_utc`. | Checked on every open/transaction. |
-| `events` | Canonical event registry keyed by `event_id` (`event_name`, `scheduled_date`, optional `event_start_utc`, optional `event_source_ref`). | Append-only (`BEFORE UPDATE` and `BEFORE DELETE` triggers abort). |
-| `matchups` | Order-independent bout identity keyed by `matchup_id`, referencing `events(event_id)` with `UNIQUE(event_id, canonical_fighter_1_id, canonical_fighter_2_id)` and `CHECK(canonical_fighter_1_id < canonical_fighter_2_id)`. | Append-only (`BEFORE UPDATE` and `BEFORE DELETE` triggers abort). |
-| `forecasts` | Append-only forecast revisions referencing `events(event_id)`, `matchups(matchup_id)`, and self-referencing `supersedes_forecast_id`. Snapshots event metadata, fighter identities/cohorts, submitted orientation, bout context, full-precision probabilities, model/data provenance, eligibility, and `dedup_fingerprint`. | Append-only (`BEFORE UPDATE` / `BEFORE DELETE` abort; `BEFORE INSERT` validates matchup membership & linear revision chain). |
-| `outcomes` | Separate append-only outcome and correction log referencing `matchups(matchup_id)`, optional `replacement_matchup_id`, and self-referencing `supersedes_outcome_id`. | Append-only (`BEFORE UPDATE` / `BEFORE DELETE` abort; `BEFORE INSERT` validates winner membership in the matchup & linear revision chain). |
+| `schema_meta` | Singleton row (`id = 1`) storing `schema_version`, `created_at_utc`, `updated_at_utc`. | Validated on every open/transaction. |
+| `events` | Canonical event registry keyed by `event_id` (`event_name`, `scheduled_date`, optional `event_start_utc`, optional `event_source_ref`). | `BEFORE UPDATE`, `BEFORE DELETE`, and `BEFORE INSERT` anti-replace triggers (blocks `rowid` and `event_id` replacement). |
+| `matchups` | Order-independent bout identity keyed by `matchup_id`, referencing `events(event_id)` with `UNIQUE(event_id, canonical_fighter_1_id, canonical_fighter_2_id)` and `CHECK(canonical_fighter_1_id < canonical_fighter_2_id)`. | `BEFORE UPDATE`, `BEFORE DELETE`, and `BEFORE INSERT` anti-replace triggers (blocks `rowid`, `matchup_id`, and `(event_id, c1, c2)` replacement). |
+| `forecasts` | Append-only forecast revisions referencing `events(event_id)`, `matchups(matchup_id)`, and self-referencing `supersedes_forecast_id`. | `BEFORE UPDATE`, `BEFORE DELETE`, and `BEFORE INSERT` triggers blocking `rowid`/PK/UNIQUE/root/`supersedes_forecast_id` replacement, enforcing matchup membership and strict linear revision chains with distinct consecutive fingerprints. |
+| `outcomes` | Separate append-only outcome and correction log referencing `matchups(matchup_id)`, optional `replacement_matchup_id`, and self-referencing `supersedes_outcome_id`. | `BEFORE UPDATE`, `BEFORE DELETE`, and `BEFORE INSERT` triggers blocking `rowid`/PK/UNIQUE/root/`supersedes_outcome_id` replacement, enforcing winner membership, replacement-matchup validity, and strict linear chains. |
+
+### Why `BEFORE INSERT` Anti-Replace Protections Matter
+In SQLite, `PRAGMA recursive_triggers` defaults to `OFF` (`0`) on independent connections,
+which causes `INSERT OR REPLACE` / `REPLACE INTO` to bypass `DELETE` triggers during
+primary-key or unique-constraint conflict resolution. Schema v2 therefore enforces
+collision checks inside `BEFORE INSERT` triggers on `events`, `matchups`, `forecasts`,
+and `outcomes` (using `RAISE(ABORT, ...)`), which execute **before** SQLite's conflict
+deletion even on independent connections with default settings. Enabling
+`PRAGMA recursive_triggers = ON` on ledger-owned connections provides additional
+defense in depth without relying exclusively on connection-local settings.
 
 ### Relationships
 
@@ -102,10 +124,8 @@ The ledger deliberately separates four distinct concepts of identity:
    Every persisted forecast state receives an immutable `forecast_id` (`fc_<uuid4>`),
    a monotonic `revision_number` (`1, 2, 3, ...`) within its `matchup_id`, and
    `supersedes_forecast_id` pointing to the immediately preceding revision (`NULL` for
-   revision 1). Database constraints (`uq_forecasts_single_root`,
-   `UNIQUE(supersedes_forecast_id)`, `UNIQUE(matchup_id, revision_number)`, and
-   `trg_forecasts_validate_insert`) guarantee a single, unbranched linear chain per
-   matchup.
+   revision 1). Unique indexes and `BEFORE INSERT` triggers guarantee a single,
+   unbranched linear chain per matchup.
 
 4. **Submission / deduplication identity (`dedup_fingerprint`):**
    A deterministic 64-character lowercase SHA-256 over the canonicalized forecast
@@ -122,40 +142,48 @@ The ledger deliberately separates four distinct concepts of identity:
 
 ---
 
-## 4. Forecast and Outcome Lifecycle, Idempotency, and Revisions
+## 4. Forecast and Outcome Lifecycle, Authoritative Timestamps, and Revisions
 
 ### Forecasts
-1. Validate inputs (identities, resolution statuses, placeholders, context, dates, aware
-   UTC timestamps, provenance, probability ranges/normalization/joint-marginal-round
-   consistency within `PROBABILITY_TOLERANCE = 1e-9`).
-2. Generate `recorded_at_utc` internally from an injectable UTC clock.
-3. Evaluate prospective eligibility and cutoff metadata.
-4. Acquire a `BEGIN IMMEDIATE` write transaction and inspect the current head revision
-   for `matchup_id`:
-   - If the head row's `dedup_fingerprint` equals the submission's `dedup_fingerprint`,
-     return the existing head row (`created=False, deduplicated=True`) without inserting
-     a new row—even when retries occur at different timestamps or concurrently.
-   - Otherwise (new matchup, changed context, changed model/data provenance, changed
-     probabilities even by 1 ULP, or a revert **A → B → A** back to an earlier state
-     that differs from the current head B), insert a new revision row (`revision_number + 1`,
-     `supersedes_forecast_id = head.forecast_id`) and return `created=True, deduplicated=False`.
+1. **Pre-lock validation:** Validate all non-temporal inputs (identities, resolution
+   statuses, placeholders, context, dates, aware UTC timestamps, manifest completeness
+   and consistency, probability distributions, and deterministic `dedup_fingerprint`)
+   **outside** the SQLite write lock so invalid submissions fail immediately without
+   blocking concurrent writers.
+2. **Acquire `BEGIN IMMEDIATE` write transaction:** Inspect schema version, check event
+   date consistency, and read the current head revision for `matchup_id`:
+   - **Idempotent retry:** If the head row's `dedup_fingerprint` matches, return the
+     existing head row (`created=False, deduplicated=True`) with its **original
+     `recorded_at_utc`** and eligibility unchanged.
+   - **New revision (including legitimate A → B → A reverts):** Generate the
+     **authoritative `recorded_at_utc` inside the acquired write transaction** from the
+     UTC clock, evaluate prospective eligibility from that post-lock timestamp, insert
+     missing `events`/`matchups` rows (plain `INSERT`, never `OR REPLACE`), and append
+     the new revision row (`revision_number + 1`, `supersedes_forecast_id = head.forecast_id`).
+     Generating `recorded_at_utc` inside the write lock prevents a submission that began
+     before cutoff—but waited on a lock past cutoff—from being stamped pre-cutoff.
 
 ### Outcomes
 Outcomes are stored in a separate append-only `outcomes` table linked by `matchup_id`:
 - Supported statuses: `win` (with `winner_fighter_id` verified to be one of the two
-  participants in `matchups`, independent of any forecast's A/B display orientation),
-  `draw`, `no_contest`, `cancelled`, and `opponent_replaced` (optionally referencing
-  `replacement_matchup_id`).
+  participants in `matchups`, independent of display orientation), `draw`, `no_contest`,
+  `cancelled`, and `opponent_replaced`.
+- **Opponent replacement validation:** `replacement_matchup_id` may be omitted (`None`)
+  when the replacement matchup has not been recorded yet. When supplied, both Python
+  validation and the SQLite `BEFORE INSERT` trigger require that `replacement_matchup_id`
+  refer to an existing **distinct** matchup belonging to the **same `event_id`** and
+  sharing **exactly one** fighter identity (compared independently of orientation).
+  Unrelated matchups and same-pair or cross-event matchups are rejected.
 - Optional `outcome_method` (`KO/TKO`, `SUB`, `DEC`, `DQ`, `OTHER`) and `end_round`
   (`1..5`) are supported for completed fights and disallowed for `cancelled` /
   `opponent_replaced`.
-- Every outcome stores an internally generated UTC `recorded_at_utc` and a required
-  `source_ref`, plus optional `correction_reason` and `notes`.
+- Every new outcome generates its authoritative `recorded_at_utc` inside the acquired
+  `BEGIN IMMEDIATE` write transaction and requires a non-empty `source_ref`, plus
+  optional `correction_reason` and `notes`.
 - Repeated identical outcome submissions match the head outcome's `dedup_fingerprint`
-  and are idempotent.
-- Corrections (for example, a win later overturned to a no contest, or a corrected winner)
-  append a new revision row superseding the prior outcome while leaving all prior outcome
-  rows permanently intact.
+  and are idempotent (preserving the original timestamp).
+- Corrections append a new revision row superseding the prior outcome while leaving all
+  prior outcome rows permanently intact.
 
 ---
 
@@ -172,10 +200,22 @@ Submissions are rejected and never stored when they contain:
 - Invalid calendar dates, timezone-naive timestamps where absolute UTC timestamps are
   required, `event_start_utc` differing from `scheduled_date` by more than 1 calendar day,
   or `predictor_as_of_date < latest_historical_fight_date`.
-- Missing required model or dataset provenance fields, or malformed SHA-256 digests.
-- Non-finite (`NaN`, `±Inf`), boolean, string, or out-of-range (`< 0` or `> 1`)
-  probabilities, failed normalization, or inconsistent joint/marginal/conditional/round
-  distributions exceeding `PROBABILITY_TOLERANCE = 1e-9`.
+- Missing required model or dataset provenance fields, malformed SHA-256 digests, empty
+  or incomplete artifact manifests, missing mandatory `model.joblib`, duplicate/unexpected
+  manifest entries, malformed per-artifact digests/sizes, non-`None` metadata on absent
+  optional artifacts, or contradictory manifest presence vs. supplied optional method or
+  round predictions.
+- Non-finite (`NaN`, `±Inf`), boolean (including NumPy `np.bool_`), string, or
+  out-of-range (`< 0` or `> 1`) probabilities, failed normalization, or inconsistent
+  distributions exceeding `PROBABILITY_TOLERANCE = 1e-9`:
+  - `prob_a + prob_b == 1`
+  - `sum(joint_a) == prob_a`, `sum(joint_b) == prob_b`, `joint_a[m] + joint_b[m] == method_overall[m]`
+  - `prob_a * given_a_wins[m] == joint_a[m]` and `prob_b * given_b_wins[m] == joint_b[m]`
+  - `prob_a * given_a_wins[m] + prob_b * given_b_wins[m] == method_overall[m]` (enforced
+    even when `joint_a` and `joint_b` are omitted, without fabricating missing joint rows)
+  - `sum(round_probs) + round_distance_prob == 1` and `round_distance_prob` consistent
+    with every derivable `P(DEC)` source present (`method_overall['DEC']`,
+    `joint_a['DEC'] + joint_b['DEC']`, and `prob_a * given_a_wins['DEC'] + prob_b * given_b_wins['DEC']`).
 
 ### Fighter and Matchup Cohorts
 - `known_with_history`: known UFCStats fighter (`exact`, `alias`, `inferred`, or `manual`)
@@ -186,7 +226,7 @@ Submissions are rejected and never stored when they contain:
   `fighter_id = new_<normalized_name>`, `prior_fights == 0`), segregated into an explicit
   separate `matchup_cohort = 'unknown_external'`.
 
-### Prospective Eligibility Cutoffs and Leakage Exclusions
+### Prospective Eligibility Cutoffs and Chronology Exclusions
 A valid forecast is stored with `eligibility_status = 'prospective_eligible'` **only**
 when **all** temporal integrity rules pass; otherwise it is stored with
 `eligibility_status = 'excluded'` and one or more semicolon-separated canonical reasons:
@@ -202,44 +242,64 @@ when **all** temporal integrity rules pass; otherwise it is stored with
    forecast is marked `is_historical_replay = True` and excluded
    (`historical_data_reaches_or_exceeds_event_date`). If `predictor_as_of_date > scheduled_date`,
    it is excluded (`predictor_as_of_after_event_date`).
-4. **Future-dated data or training provenance:** Forecasts with
-   `latest_historical_fight_date > recorded_at_utc.date()`,
-   `model_trained_at_utc > recorded_at_utc`, or `model_trained_at_utc >= eligibility_cutoff_utc`
-   are excluded and can never qualify as prospective.
+4. **Impossible or future-dated training/data chronology:**
+   - If `model_trained_at_utc` is supplied and `model_trained_at_utc.date() < latest_historical_fight_date`
+     (impossible for Gidigbo's pinned training pipeline where models and datasets are
+     released together; for example a 2025 training timestamp paired with a December 2026
+     historical cutoff), the forecast is excluded (`model_trained_before_historical_data_cutoff`).
+     When `model_metadata.json` itself contains contradictory chronology,
+     `collect_model_provenance` rejects it outright (`ModelProvenanceError`).
+   - Missing optional `model_trained_at_utc` (`None`) remains valid and is preserved as `None`.
+   - Forecasts with `latest_historical_fight_date > recorded_at_utc.date()`,
+     `model_trained_at_utc > recorded_at_utc`, or `model_trained_at_utc >= eligibility_cutoff_utc`
+     are excluded and can never qualify as prospective.
 5. **Explicit historical replays:** Setting `is_historical_replay=True` always excludes
    the forecast; historical replays are never described as prospective (also enforced by a
    database `CHECK` constraint).
 
 ---
 
-## 6. Model Provenance
+## 6. Model Provenance and Load-Time Binding Lifecycle
 
 `src/model_provenance.py` computes a deterministic full 64-character SHA-256 fingerprint
 over the canonical prediction artifact tuple:
 
-1. `model.joblib` (required)
+1. `model.joblib` (mandatory, non-empty)
 2. `method_model.joblib` (optional)
 3. `round_split.json` (optional)
 4. `model_metadata.json` (optional at low-level hash; required metadata fields enforced on submission)
 
 ### Unambiguous Framing
-Each artifact is streamed into SHA-256 with a versioned domain header
+Each artifact is encoded into SHA-256 with a versioned domain header
 (`gidigbo-model-artifacts-v1\x00`), explicit UTF-8 byte length for its filename
 (`NAME:<len>:<name>\x00`), and either:
-- `PRESENT:<size_bytes>:<raw_file_bytes>\x00END\x00` (with mid-read size verification), or
+- `PRESENT:<size_bytes>:<raw_file_bytes>\x00END\x00`, or
 - `ABSENT:0:\x00END\x00` for missing optional artifacts.
 
-Because missing artifacts use a distinct framing tag and length-prefixed boundaries, a
-present file containing literal bytes such as `b"missing"` can never collide with an
+A present file containing literal bytes such as `b"missing"` can never collide with an
 absent optional file, and filenames can never bleed into file content.
 
-### Preventing Silent Misattribution
-`collect_model_provenance(models_dir, predictor=...)` captures a frozen `ModelProvenance`
-snapshot (including the per-file `ArtifactDigest` manifest) and verifies that the loaded
-predictor's `model.kind`, `method_model`, and `round_split` presence match disk at load
-time. `verify_model_provenance(provenance, models_dir)` detects any later on-disk
-modification, addition, or removal. `ForecastLedger` persists the explicit snapshot bound
-to the prediction rather than re-reading `models/` on write.
+### Load-Time Binding Lifecycle (for Future Integration)
+1. **Single-read load binding (`Predictor.__init__`):** When `Predictor(model_path=..., data_dir=...)`
+   loads artifacts from `model_path.parent`, `load_model_artifacts_snapshot` reads the
+   relevant artifact files into memory once and computes `(artifact_fingerprint, artifact_manifest)`
+   from those **exact bytes** before deserializing `model.joblib`, `method_model.joblib`,
+   `round_split.json`, and `model_metadata.json`. This eliminates TOCTOU drift during load
+   and binds `predictor.artifact_fingerprint`, `predictor.artifact_manifest`, and immutable
+   `predictor.provenance` directly to the in-memory model.
+2. **Drift detection, never silent rebinding:**
+   - Call `get_predictor_provenance(predictor, verify_disk=True)` before recording forecasts
+     (or `collect_model_provenance(models_dir, predictor=predictor)`). If any tracked
+     artifact on disk—including `model.joblib`, `method_model.joblib`, `round_split.json`,
+     or `model_metadata.json`—changed content, was added, or was removed (even while
+     keeping identical filenames and component presence), both calls raise
+     `ModelProvenanceMismatchError` identifying the exact changed file(s) instead of
+     silently attributing the old loaded `Predictor` to the new disk fingerprint.
+   - To record forecasts from updated artifacts, callers must instantiate a **new**
+     `Predictor` from disk so predictions and provenance come from the same loaded bytes.
+   - `get_predictor_provenance(predictor, verify_disk=False)` always returns the original
+     immutable load-time binding if a caller needs to inspect what the loaded instance
+     originally came from without re-hashing disk.
 
 ---
 
@@ -266,8 +326,9 @@ split across `forecasts.sqlite3`, `forecasts.sqlite3-wal`, and `forecasts.sqlite
 
 - **Single-writer model:** SQLite allows concurrent readers alongside one writer in WAL
   mode, serializing writers via `BEGIN IMMEDIATE` and `PRAGMA busy_timeout = 30000` (with
-  bounded retry on transient busy lock acquisition). This safely handles local
-  multi-threaded or multi-process retries on a single machine.
+  bounded retry on transient busy lock acquisition). Non-temporal validation executes
+  before acquiring the write lock, and authoritative timestamps are stamped inside the
+  acquired write transaction.
 - **Not designed for high-write distributed workloads:** High-frequency concurrent write
   storms from many processes will queue on the single writer lock and eventually raise
   `sqlite3.OperationalError` if lock wait exceeds the timeout.
@@ -287,11 +348,13 @@ notary or tamper-proof commitment scheme:
   shell control over the host can set the system clock backward or supply a synthetic
   clock. Do **not** present local ledger timestamps as cryptographic proof that a forecast
   was generated prior to an event.
-- **Local tampering:** SQLite `BEFORE UPDATE` and `BEFORE DELETE` triggers block
-  accidental mutation or deletion through normal SQL statements, and SHA-256 digests
-  ensure deterministic provenance and retry deduplication. However, a local user with
-  write access to the database file can open it directly, drop triggers, edit bytes, or
-  replace the SQLite file altogether.
+- **Privileged database owners / local tampering:** Database-level `BEFORE UPDATE`,
+  `BEFORE DELETE`, and `BEFORE INSERT` anti-replace triggers protect against accidental
+  mutation, deletion, or `INSERT OR REPLACE` overwrites via normal SQL statements (even
+  on independent connections with default settings), and SHA-256 digests ensure
+  deterministic provenance and retry deduplication. However, a privileged local user with
+  filesystem write access to the database file can deliberately drop triggers, modify the
+  schema, edit raw bytes, or replace the SQLite file altogether.
 - **Independent timing attestation (out of scope for M5A.1):** Proving pre-event timing
   to skeptical third parties requires publishing hashes or records to an external,
   independently timestamped append-only service (for example, signed Git commits pushed

@@ -36,12 +36,15 @@ from src.model_provenance import (
     collect_model_provenance,
     compute_artifact_fingerprint,
     detect_app_git_revision,
+    get_predictor_provenance,
+    validate_artifact_manifest,
     validate_sha256_hex,
     verify_model_provenance,
 )
 
 __all__ = [
     "SCHEMA_VERSION",
+    "MIN_MIGRATABLE_SCHEMA_VERSION",
     "FORECAST_FORMAT_VERSION",
     "DEFAULT_LEDGER_PATH",
     "PROBABILITY_TOLERANCE",
@@ -83,11 +86,14 @@ __all__ = [
     "compute_eligibility_cutoff",
     "compute_artifact_fingerprint",
     "collect_model_provenance",
+    "get_predictor_provenance",
+    "validate_artifact_manifest",
     "verify_model_provenance",
     "detect_app_git_revision",
 ]
 
-SCHEMA_VERSION: int = 1
+SCHEMA_VERSION: int = 2
+MIN_MIGRATABLE_SCHEMA_VERSION: int = 1
 FORECAST_FORMAT_VERSION: str = "1.0"
 DEFAULT_LEDGER_PATH: Path = ROOT / "data" / "local" / "forecasts.sqlite3"
 PROBABILITY_TOLERANCE: float = 1e-9
@@ -117,7 +123,7 @@ class LedgerNotInitializedError(LedgerError):
 
 
 class SchemaVersionError(LedgerError):
-    """Raised when database schema metadata is missing, inconsistent, or unsupported."""
+    """Raised when database schema metadata is missing, inconsistent, or requires migration."""
 
 
 class UnsupportedSchemaVersionError(SchemaVersionError):
@@ -313,7 +319,6 @@ class ForecastSubmission:
         if "prob_a" not in prediction or "prob_b" not in prediction:
             raise ForecastValidationError("prediction must contain 'prob_a' and 'prob_b'")
 
-        # Check optional predictor-reported provenance fields when present (e.g., predict_fight).
         pred_as_of = prediction.get("as_of")
         if pred_as_of is not None and str(pred_as_of) != provenance.predictor_as_of_date:
             raise ForecastValidationError(
@@ -357,7 +362,6 @@ class ForecastSubmission:
                 f"prediction b_prior_fights ({pred_b_prior}) disagrees with fighter_b.prior_fights ({entry_b.prior_fights})"
             )
 
-        # Verify prediction fighter IDs match when predict_fight dict carries fighter profiles.
         if isinstance(prediction.get("fighter_a"), Mapping) and prediction["fighter_a"].get("fighter_id") is not None:
             if str(prediction["fighter_a"]["fighter_id"]) != entry_a.fighter_id:
                 raise ForecastValidationError(
@@ -776,12 +780,7 @@ def derive_event_id(
     event_name: str,
     event_source_ref: str | None = None,
 ) -> str:
-    """Derive a stable canonical event identity from event source/name and scheduled date.
-
-    When ``event_source_ref`` is provided (e.g., a Wikipedia event page or official
-    event identifier), it anchors the identity alongside ``scheduled_date`` so minor
-    headline title edits do not fragment the same event. Otherwise ``event_name`` is used.
-    """
+    """Derive a stable canonical event identity from event source/name and scheduled date."""
     sched_iso = _validate_iso_date(scheduled_date, "scheduled_date").isoformat()
     clean_name = _require_clean_str(event_name, "event_name")
     clean_ref = _optional_clean_str(event_source_ref, "event_source_ref", reject_empty_str=True)
@@ -809,13 +808,7 @@ def compute_eligibility_cutoff(
     scheduled_date: date,
     event_start_utc: datetime | None,
 ) -> tuple[datetime, CutoffSource]:
-    """Compute the strict UTC deadline before which a forecast qualifies as prospective.
-
-    - When a trustworthy timezone-aware ``event_start_utc`` is provided: recording must
-      occur strictly before ``event_start_utc``.
-    - When only ``scheduled_date`` is available: use the conservative cutoff of
-      ``00:00:00 UTC`` on the preceding calendar day (``scheduled_date - 1 day``).
-    """
+    """Compute the strict UTC deadline before which a forecast qualifies as prospective."""
     if event_start_utc is not None:
         return event_start_utc.astimezone(timezone.utc), CutoffSource.EVENT_START_UTC
     prev_day = scheduled_date - timedelta(days=1)
@@ -852,7 +845,6 @@ def _validate_fighter_entry(entry: FighterEntry, side: str) -> tuple[str, str, R
     reason = _optional_clean_str(entry.resolution_reason, f"fighter_{side}.resolution_reason")
     prior_fights = _validate_non_negative_int(entry.prior_fights, f"fighter_{side}.prior_fights")
 
-    # Reject unannounced opponent placeholders regardless of claimed resolution status.
     norm_name = normalize_name(display_name)
     if not norm_name or norm_name in UNANNOUNCED_PLACEHOLDERS:
         raise ForecastValidationError(
@@ -898,9 +890,10 @@ def _derive_matchup_cohort(cohort_a: FighterCohort, cohort_b: FighterCohort) -> 
 
 
 @dataclass(frozen=True)
-class _ValidatedForecast:
+class _ValidatedForecastPayload:
+    """Non-temporal validated forecast payload computed outside the SQLite write lock."""
+
     forecast_format_version: str
-    recorded_at_utc: datetime
     event_id: str
     event_name: str
     scheduled_date: date
@@ -945,19 +938,21 @@ class _ValidatedForecast:
     model_type: str
     model_version: str
     app_git_revision: str | None
-    eligibility_status: EligibilityStatus
-    exclusion_reason: str | None
     eligibility_cutoff_utc: datetime
     eligibility_cutoff_source: CutoffSource
+    explicit_historical_replay: bool
     is_historical_replay: bool
     dedup_fingerprint: str
 
 
-def _validate_provenance_for_forecast(prov: ModelProvenance) -> tuple[str, date, date, datetime | None, str, str, str, str, str | None]:
+def _validate_provenance_for_forecast(
+    prov: ModelProvenance,
+) -> tuple[str, date, date, datetime | None, str, tuple[ArtifactDigest, ...], str, str, str, str | None]:
     if not isinstance(prov, ModelProvenance):
         raise ForecastValidationError("provenance must be a ModelProvenance instance")
     try:
         fp = validate_sha256_hex(prov.model_artifact_fingerprint, "model_artifact_fingerprint")
+        validated_manifest = validate_artifact_manifest(prov.artifacts)
     except ModelProvenanceError as exc:
         raise ForecastValidationError(str(exc)) from exc
 
@@ -977,16 +972,27 @@ def _validate_provenance_for_forecast(prov: ModelProvenance) -> tuple[str, date,
     model_type = _require_clean_str(prov.model_type, "provenance.model_type")
     model_version = _require_clean_str(prov.model_version, "provenance.model_version")
     app_git = _optional_clean_str(prov.app_git_revision, "provenance.app_git_revision", reject_empty_str=True)
-    if not isinstance(prov.artifacts, tuple):
-        raise ForecastValidationError("provenance.artifacts must be a tuple of ArtifactDigest")
-    for item in prov.artifacts:
-        if not isinstance(item, ArtifactDigest):
-            raise ForecastValidationError("provenance.artifacts entries must be ArtifactDigest instances")
-    manifest_json = prov.manifest_json()
-    return commit, latest_date, as_of_date, trained_dt, fp, manifest_json, model_type, model_version, app_git
+    manifest_json = json.dumps(
+        [a.to_dict() for a in validated_manifest],
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return (
+        commit,
+        latest_date,
+        as_of_date,
+        trained_dt,
+        fp,
+        validated_manifest,
+        manifest_json,
+        model_type,
+        model_version,
+        app_git,
+    )
 
 
-def _validate_forecast_submission(submission: ForecastSubmission, recorded_at_utc: datetime) -> _ValidatedForecast:
+def _validate_forecast_payload(submission: ForecastSubmission) -> _ValidatedForecastPayload:
+    """Validate all non-temporal forecast inputs and compute deterministic dedup_fingerprint."""
     if not isinstance(submission, ForecastSubmission):
         raise ForecastValidationError("submission must be a ForecastSubmission instance")
     if not isinstance(submission.event, EventRef):
@@ -1048,7 +1054,7 @@ def _validate_forecast_submission(submission: ForecastSubmission, recorded_at_ut
         )
     is_title = _validate_bool(ctx.is_title, "context.is_title")
 
-    # 4. Probability validation (win + optional method/joint/given/round distributions)
+    # 4. Probability validation (win + optional method/joint/conditional/round distributions)
     prob_a = _validate_probability(submission.prob_a, "prob_a")
     prob_b = _validate_probability(submission.prob_b, "prob_b")
     if abs((prob_a + prob_b) - 1.0) > PROBABILITY_TOLERANCE:
@@ -1108,6 +1114,15 @@ def _validate_forecast_submission(submission: ForecastSubmission, recorded_at_ut
                     raise ForecastValidationError(
                         f"prob_b * given_b_wins[{m!r}] ({prob_b * given_b[m]!r}) disagrees with joint_b[{m!r}] ({joint_b[m]!r})"
                     )
+        # Law of total probability: enforce even when joint_a and joint_b are omitted.
+        if method_overall is not None:
+            for m in _METHOD_KEYS:
+                implied = prob_a * given_a[m] + prob_b * given_b[m]
+                if abs(implied - method_overall[m]) > PROBABILITY_TOLERANCE:
+                    raise ForecastValidationError(
+                        f"prob_a * given_a_wins[{m!r}] + prob_b * given_b_wins[{m!r}] ({implied!r}) "
+                        f"disagrees with method_overall[{m!r}] ({method_overall[m]!r})"
+                    )
 
     if (submission.round_distance_prob is None) != (submission.round_probs is None):
         raise ForecastValidationError("round_distance_prob and round_probs must both be provided or both be None")
@@ -1134,63 +1149,53 @@ def _validate_forecast_submission(submission: ForecastSubmission, recorded_at_ut
                 raise ForecastValidationError(
                     f"round_distance_prob ({round_distance!r}) disagrees with method_overall['DEC'] ({method_overall['DEC']!r})"
                 )
-        elif joint_a is not None and joint_b is not None:
+        if joint_a is not None and joint_b is not None:
             dec_prob = joint_a["DEC"] + joint_b["DEC"]
             if abs(round_distance - dec_prob) > PROBABILITY_TOLERANCE:
                 raise ForecastValidationError(
                     f"round_distance_prob ({round_distance!r}) disagrees with joint DEC sum ({dec_prob!r})"
                 )
+        if given_a is not None and given_b is not None:
+            implied_dec = prob_a * given_a["DEC"] + prob_b * given_b["DEC"]
+            if abs(round_distance - implied_dec) > PROBABILITY_TOLERANCE:
+                raise ForecastValidationError(
+                    f"round_distance_prob ({round_distance!r}) disagrees with conditional implied DEC ({implied_dec!r})"
+                )
 
-    # 5. Model & dataset provenance validation
+    # 5. Model & dataset provenance validation (including manifest completeness & consistency)
     (
         data_source_commit,
         latest_hist_date,
         as_of_date,
         model_trained_dt,
         artifact_fp,
+        validated_manifest,
         manifest_json,
         model_type,
         model_version,
         app_git_revision,
     ) = _validate_provenance_for_forecast(submission.provenance)
 
+    manifest_by_name = {a.name: a for a in validated_manifest}
+    has_any_method_output = any(
+        x is not None for x in (method_overall, joint_a, joint_b, given_a, given_b)
+    )
+    if has_any_method_output and not manifest_by_name["method_model.joblib"].present:
+        raise ForecastValidationError(
+            "Contradictory provenance manifest: method probabilities were supplied while "
+            "method_model.joblib is marked absent"
+        )
+    if round_probs is not None and not manifest_by_name["round_split.json"].present:
+        raise ForecastValidationError(
+            "Contradictory provenance manifest: round probabilities were supplied while "
+            "round_split.json is marked absent"
+        )
+
     explicit_replay = _validate_bool(submission.is_historical_replay, "is_historical_replay")
-
-    # 6. Prospective eligibility & temporal leakage checks
+    is_replay = explicit_replay or (latest_hist_date >= scheduled_date)
     cutoff_utc, cutoff_source = compute_eligibility_cutoff(scheduled_date, event_start_utc)
-    exclusion_reasons: list[str] = []
 
-    is_replay = explicit_replay
-    if explicit_replay:
-        exclusion_reasons.append("historical_replay")
-
-    if latest_hist_date >= scheduled_date:
-        is_replay = True
-        exclusion_reasons.append("historical_data_reaches_or_exceeds_event_date")
-
-    if as_of_date > scheduled_date:
-        exclusion_reasons.append("predictor_as_of_after_event_date")
-
-    if latest_hist_date > recorded_at_utc.date():
-        exclusion_reasons.append("historical_data_after_recording_date")
-
-    if model_trained_dt is not None:
-        if model_trained_dt > recorded_at_utc:
-            exclusion_reasons.append("model_trained_after_recording")
-        if model_trained_dt >= cutoff_utc:
-            exclusion_reasons.append("model_trained_at_or_after_cutoff")
-
-    if recorded_at_utc >= cutoff_utc:
-        exclusion_reasons.append("recorded_at_or_after_cutoff")
-
-    if exclusion_reasons:
-        eligibility_status = EligibilityStatus.EXCLUDED
-        exclusion_reason: str | None = ";".join(exclusion_reasons)
-    else:
-        eligibility_status = EligibilityStatus.PROSPECTIVE_ELIGIBLE
-        exclusion_reason = None
-
-    # 7. Deterministic full-precision deduplication fingerprint (never includes forecast_id or recorded_at_utc)
+    # 6. Deterministic full-precision deduplication fingerprint (never includes forecast_id or recorded_at_utc)
     dedup_payload = {
         "v": FORECAST_FORMAT_VERSION,
         "event_id": event_id,
@@ -1258,9 +1263,8 @@ def _validate_forecast_submission(submission: ForecastSubmission, recorded_at_ut
     }
     dedup_fp = _sha256_canonical(dedup_payload)
 
-    return _ValidatedForecast(
+    return _ValidatedForecastPayload(
         forecast_format_version=FORECAST_FORMAT_VERSION,
-        recorded_at_utc=recorded_at_utc,
         event_id=event_id,
         event_name=event_name,
         scheduled_date=scheduled_date,
@@ -1305,19 +1309,56 @@ def _validate_forecast_submission(submission: ForecastSubmission, recorded_at_ut
         model_type=model_type,
         model_version=model_version,
         app_git_revision=app_git_revision,
-        eligibility_status=eligibility_status,
-        exclusion_reason=exclusion_reason,
         eligibility_cutoff_utc=cutoff_utc,
         eligibility_cutoff_source=cutoff_source,
+        explicit_historical_replay=explicit_replay,
         is_historical_replay=is_replay,
         dedup_fingerprint=dedup_fp,
     )
 
 
+def _evaluate_forecast_eligibility(
+    payload: _ValidatedForecastPayload,
+    recorded_at_utc: datetime,
+) -> tuple[EligibilityStatus, str | None, bool]:
+    """Compute prospective eligibility from the authoritative in-transaction ``recorded_at_utc``."""
+    exclusion_reasons: list[str] = []
+    is_replay = payload.explicit_historical_replay
+
+    if payload.explicit_historical_replay:
+        exclusion_reasons.append("historical_replay")
+
+    if payload.latest_historical_fight_date >= payload.scheduled_date:
+        is_replay = True
+        exclusion_reasons.append("historical_data_reaches_or_exceeds_event_date")
+
+    if payload.predictor_as_of_date > payload.scheduled_date:
+        exclusion_reasons.append("predictor_as_of_after_event_date")
+
+    if payload.latest_historical_fight_date > recorded_at_utc.date():
+        exclusion_reasons.append("historical_data_after_recording_date")
+
+    if payload.model_trained_at_utc is not None:
+        if payload.model_trained_at_utc.date() < payload.latest_historical_fight_date:
+            exclusion_reasons.append("model_trained_before_historical_data_cutoff")
+        if payload.model_trained_at_utc > recorded_at_utc:
+            exclusion_reasons.append("model_trained_after_recording")
+        if payload.model_trained_at_utc >= payload.eligibility_cutoff_utc:
+            exclusion_reasons.append("model_trained_at_or_after_cutoff")
+
+    if recorded_at_utc >= payload.eligibility_cutoff_utc:
+        exclusion_reasons.append("recorded_at_or_after_cutoff")
+
+    if exclusion_reasons:
+        return EligibilityStatus.EXCLUDED, ";".join(exclusion_reasons), is_replay
+    return EligibilityStatus.PROSPECTIVE_ELIGIBLE, None, False
+
+
 @dataclass(frozen=True)
-class _ValidatedOutcome:
+class _ValidatedOutcomePayload:
+    """Non-temporal validated outcome payload computed outside the SQLite write lock."""
+
     matchup_id: str
-    recorded_at_utc: datetime
     outcome_status: OutcomeStatus
     winner_fighter_id: str | None
     outcome_method: str | None
@@ -1329,7 +1370,7 @@ class _ValidatedOutcome:
     dedup_fingerprint: str
 
 
-def _validate_outcome_submission(submission: OutcomeSubmission, recorded_at_utc: datetime) -> _ValidatedOutcome:
+def _validate_outcome_payload(submission: OutcomeSubmission) -> _ValidatedOutcomePayload:
     if not isinstance(submission, OutcomeSubmission):
         raise OutcomeValidationError("submission must be an OutcomeSubmission instance")
 
@@ -1414,9 +1455,8 @@ def _validate_outcome_submission(submission: OutcomeSubmission, recorded_at_utc:
     }
     dedup_fp = _sha256_canonical(dedup_payload)
 
-    return _ValidatedOutcome(
+    return _ValidatedOutcomePayload(
         matchup_id=matchup_id,
-        recorded_at_utc=recorded_at_utc,
         outcome_status=status,
         winner_fighter_id=winner_id,
         outcome_method=outcome_method,
@@ -1429,8 +1469,8 @@ def _validate_outcome_submission(submission: OutcomeSubmission, recorded_at_utc:
     )
 
 
-# ------------------------------------------------------------------ SQL schema DDL
-_SCHEMA_STATEMENTS: tuple[str, ...] = (
+# ------------------------------------------------------------------ SQL schema DDL (v2)
+_TABLE_AND_INDEX_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS schema_meta (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1664,7 +1704,10 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     ON outcomes(matchup_id) WHERE supersedes_outcome_id IS NULL
     """,
     "CREATE INDEX IF NOT EXISTS idx_outcomes_matchup_rev ON outcomes(matchup_id, revision_number)",
-    # ---------------- Append-only immutability triggers
+)
+
+_TRIGGER_STATEMENTS: tuple[str, ...] = (
+    # ---------------- Append-only UPDATE / DELETE triggers
     """
     CREATE TRIGGER IF NOT EXISTS trg_events_no_update
     BEFORE UPDATE ON events
@@ -1721,11 +1764,76 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         SELECT RAISE(ABORT, 'outcomes table is append-only; DELETE is prohibited');
     END
     """,
-    # ---------------- Database-level chain, matchup consistency & winner membership triggers
+    # ---------------- Anti-replace BEFORE INSERT triggers (fire even when recursive_triggers = OFF)
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_events_validate_insert
+    BEFORE INSERT ON events
+    BEGIN
+        SELECT CASE
+            WHEN NEW.rowid IS NOT NULL AND EXISTS (SELECT 1 FROM events WHERE rowid = NEW.rowid)
+            THEN RAISE(ABORT, 'events table is append-only; replacing existing rowid is prohibited')
+        END;
+        SELECT CASE
+            WHEN EXISTS (SELECT 1 FROM events WHERE event_id = NEW.event_id)
+            THEN RAISE(ABORT, 'events table is append-only; replacing existing event_id is prohibited')
+        END;
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_matchups_validate_insert
+    BEFORE INSERT ON matchups
+    BEGIN
+        SELECT CASE
+            WHEN NEW.rowid IS NOT NULL AND EXISTS (SELECT 1 FROM matchups WHERE rowid = NEW.rowid)
+            THEN RAISE(ABORT, 'matchups table is append-only; replacing existing rowid is prohibited')
+        END;
+        SELECT CASE
+            WHEN EXISTS (SELECT 1 FROM matchups WHERE matchup_id = NEW.matchup_id)
+            THEN RAISE(ABORT, 'matchups table is append-only; replacing existing matchup_id is prohibited')
+        END;
+        SELECT CASE
+            WHEN EXISTS (
+                SELECT 1 FROM matchups
+                WHERE event_id = NEW.event_id
+                  AND canonical_fighter_1_id = NEW.canonical_fighter_1_id
+                  AND canonical_fighter_2_id = NEW.canonical_fighter_2_id
+            )
+            THEN RAISE(ABORT, 'matchups table is append-only; replacing existing matchup pair is prohibited')
+        END;
+    END
+    """,
     """
     CREATE TRIGGER IF NOT EXISTS trg_forecasts_validate_insert
     BEFORE INSERT ON forecasts
     BEGIN
+        SELECT CASE
+            WHEN NEW.rowid IS NOT NULL AND EXISTS (SELECT 1 FROM forecasts WHERE rowid = NEW.rowid)
+            THEN RAISE(ABORT, 'forecasts table is append-only; replacing existing rowid is prohibited')
+        END;
+        SELECT CASE
+            WHEN EXISTS (SELECT 1 FROM forecasts WHERE forecast_id = NEW.forecast_id)
+            THEN RAISE(ABORT, 'forecasts table is append-only; replacing existing forecast_id is prohibited')
+        END;
+        SELECT CASE
+            WHEN EXISTS (
+                SELECT 1 FROM forecasts
+                WHERE matchup_id = NEW.matchup_id AND revision_number = NEW.revision_number
+            )
+            THEN RAISE(ABORT, 'forecasts table is append-only; replacing existing matchup revision is prohibited')
+        END;
+        SELECT CASE
+            WHEN NEW.supersedes_forecast_id IS NULL AND EXISTS (
+                SELECT 1 FROM forecasts
+                WHERE matchup_id = NEW.matchup_id AND supersedes_forecast_id IS NULL
+            )
+            THEN RAISE(ABORT, 'forecasts table is append-only; replacing root forecast revision is prohibited')
+        END;
+        SELECT CASE
+            WHEN NEW.supersedes_forecast_id IS NOT NULL AND EXISTS (
+                SELECT 1 FROM forecasts WHERE supersedes_forecast_id = NEW.supersedes_forecast_id
+            )
+            THEN RAISE(ABORT, 'forecasts table is append-only; replacing superseding forecast link is prohibited')
+        END;
         SELECT CASE
             WHEN NOT EXISTS (
                 SELECT 1 FROM matchups m
@@ -1743,12 +1851,10 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
             )
             THEN RAISE(ABORT, 'forecast fighters/event/orientation do not match referenced matchup')
         END;
-
         SELECT CASE
             WHEN NEW.supersedes_forecast_id IS NULL AND NEW.revision_number <> 1
             THEN RAISE(ABORT, 'root forecast revision must have revision_number = 1')
         END;
-
         SELECT CASE
             WHEN NEW.supersedes_forecast_id IS NOT NULL AND NOT EXISTS (
                 SELECT 1 FROM forecasts p
@@ -1766,6 +1872,34 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     BEFORE INSERT ON outcomes
     BEGIN
         SELECT CASE
+            WHEN NEW.rowid IS NOT NULL AND EXISTS (SELECT 1 FROM outcomes WHERE rowid = NEW.rowid)
+            THEN RAISE(ABORT, 'outcomes table is append-only; replacing existing rowid is prohibited')
+        END;
+        SELECT CASE
+            WHEN EXISTS (SELECT 1 FROM outcomes WHERE outcome_id = NEW.outcome_id)
+            THEN RAISE(ABORT, 'outcomes table is append-only; replacing existing outcome_id is prohibited')
+        END;
+        SELECT CASE
+            WHEN EXISTS (
+                SELECT 1 FROM outcomes
+                WHERE matchup_id = NEW.matchup_id AND revision_number = NEW.revision_number
+            )
+            THEN RAISE(ABORT, 'outcomes table is append-only; replacing existing outcome revision is prohibited')
+        END;
+        SELECT CASE
+            WHEN NEW.supersedes_outcome_id IS NULL AND EXISTS (
+                SELECT 1 FROM outcomes
+                WHERE matchup_id = NEW.matchup_id AND supersedes_outcome_id IS NULL
+            )
+            THEN RAISE(ABORT, 'outcomes table is append-only; replacing root outcome revision is prohibited')
+        END;
+        SELECT CASE
+            WHEN NEW.supersedes_outcome_id IS NOT NULL AND EXISTS (
+                SELECT 1 FROM outcomes WHERE supersedes_outcome_id = NEW.supersedes_outcome_id
+            )
+            THEN RAISE(ABORT, 'outcomes table is append-only; replacing superseding outcome link is prohibited')
+        END;
+        SELECT CASE
             WHEN NEW.outcome_status = 'win' AND NOT EXISTS (
                 SELECT 1 FROM matchups m
                 WHERE m.matchup_id = NEW.matchup_id
@@ -1774,12 +1908,26 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
             )
             THEN RAISE(ABORT, 'winner_fighter_id is not a participant in referenced matchup')
         END;
-
+        SELECT CASE
+            WHEN NEW.replacement_matchup_id IS NOT NULL AND NOT EXISTS (
+                SELECT 1
+                FROM matchups orig
+                JOIN matchups repl ON repl.matchup_id = NEW.replacement_matchup_id
+                WHERE orig.matchup_id = NEW.matchup_id
+                  AND repl.matchup_id <> orig.matchup_id
+                  AND repl.event_id = orig.event_id
+                  AND (
+                      (orig.canonical_fighter_1_id IN (repl.canonical_fighter_1_id, repl.canonical_fighter_2_id))
+                      +
+                      (orig.canonical_fighter_2_id IN (repl.canonical_fighter_1_id, repl.canonical_fighter_2_id))
+                  ) = 1
+            )
+            THEN RAISE(ABORT, 'replacement_matchup_id must be a distinct matchup on the same event sharing exactly one fighter')
+        END;
         SELECT CASE
             WHEN NEW.supersedes_outcome_id IS NULL AND NEW.revision_number <> 1
             THEN RAISE(ABORT, 'root outcome revision must have revision_number = 1')
         END;
-
         SELECT CASE
             WHEN NEW.supersedes_outcome_id IS NOT NULL AND NOT EXISTS (
                 SELECT 1 FROM outcomes p
@@ -1794,8 +1942,10 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
+_SCHEMA_STATEMENTS: tuple[str, ...] = _TABLE_AND_INDEX_STATEMENTS + _TRIGGER_STATEMENTS
+
 _EXPECTED_TABLES: frozenset[str] = frozenset({"schema_meta", "events", "matchups", "forecasts", "outcomes"})
-_EXPECTED_TRIGGERS: frozenset[str] = frozenset({
+_V1_EXPECTED_TRIGGERS: frozenset[str] = frozenset({
     "trg_events_no_update",
     "trg_events_no_delete",
     "trg_matchups_no_update",
@@ -1807,6 +1957,16 @@ _EXPECTED_TRIGGERS: frozenset[str] = frozenset({
     "trg_forecasts_validate_insert",
     "trg_outcomes_validate_insert",
 })
+_EXPECTED_TRIGGERS: frozenset[str] = _V1_EXPECTED_TRIGGERS | frozenset({
+    "trg_events_validate_insert",
+    "trg_matchups_validate_insert",
+})
+_V2_UPGRADED_TRIGGERS: tuple[str, ...] = (
+    "trg_events_validate_insert",
+    "trg_matchups_validate_insert",
+    "trg_forecasts_validate_insert",
+    "trg_outcomes_validate_insert",
+)
 
 
 # ------------------------------------------------------------------ ledger implementation
@@ -1829,7 +1989,8 @@ class ForecastLedger:
     """Opt-in local SQLite ledger for append-only prospective forecasts and outcomes.
 
     Constructing ``ForecastLedger(db_path)`` performs no filesystem I/O. Call
-    ``initialize()`` explicitly before first use on a new database path.
+    ``initialize()`` explicitly before first use on a new database path or to
+    safely migrate an older v1 ledger database to the current schema version.
     """
 
     def __init__(
@@ -1855,6 +2016,12 @@ class ForecastLedger:
             )
         return ts.astimezone(timezone.utc)
 
+    def _configure_connection(self, conn: sqlite3.Connection) -> None:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA recursive_triggers = ON")
+        conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
+
     def _connect_existing(self) -> sqlite3.Connection:
         if not self._db_path.is_file():
             raise LedgerNotInitializedError(
@@ -1866,9 +2033,7 @@ class ForecastLedger:
             timeout=_BUSY_TIMEOUT_MS / 1000.0,
             isolation_level=None,
         )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
+        self._configure_connection(conn)
         return conn
 
     def _connect_for_init(self) -> sqlite3.Connection:
@@ -1881,9 +2046,7 @@ class ForecastLedger:
             timeout=_BUSY_TIMEOUT_MS / 1000.0,
             isolation_level=None,
         )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}")
+        self._configure_connection(conn)
         return conn
 
     @contextmanager
@@ -1908,7 +2071,13 @@ class ForecastLedger:
             if conn.in_transaction:
                 conn.execute("COMMIT")
 
-    def _inspect_schema_version(self, conn: sqlite3.Connection, *, allow_empty: bool) -> int | None:
+    def _inspect_schema_version(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        allow_empty: bool,
+        allow_migratable: bool = False,
+    ) -> int | None:
         user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
         if user_version > SCHEMA_VERSION:
             raise UnsupportedSchemaVersionError(
@@ -1950,25 +2119,41 @@ class ForecastLedger:
                 f"Ledger database at {self._db_path} has unsupported newer schema version "
                 f"({meta_version} > supported {SCHEMA_VERSION})"
             )
-        if meta_version < SCHEMA_VERSION:
-            raise SchemaVersionError(
-                f"Ledger database at {self._db_path} has unsupported older schema version "
-                f"({meta_version} < required {SCHEMA_VERSION})"
-            )
         if user_version not in (0, meta_version):
             raise SchemaVersionError(
                 f"Ledger database at {self._db_path} has mismatched PRAGMA user_version ({user_version}) "
                 f"and schema_meta.schema_version ({meta_version})"
             )
+
         missing_tables = _EXPECTED_TABLES - tables
         if missing_tables:
             raise SchemaVersionError(
                 f"Ledger database at {self._db_path} is missing required tables: {sorted(missing_tables)}"
             )
+
         triggers = {
             row["name"]
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall()
         }
+
+        if meta_version < SCHEMA_VERSION:
+            if meta_version < MIN_MIGRATABLE_SCHEMA_VERSION:
+                raise SchemaVersionError(
+                    f"Ledger database at {self._db_path} has unsupported older schema version ({meta_version})"
+                )
+            missing_v1_triggers = _V1_EXPECTED_TRIGGERS - triggers
+            if missing_v1_triggers:
+                raise SchemaVersionError(
+                    f"Ledger v{meta_version} database at {self._db_path} is missing required triggers "
+                    f"and cannot be migrated safely: {sorted(missing_v1_triggers)}"
+                )
+            if allow_migratable:
+                return meta_version
+            raise SchemaVersionError(
+                f"Ledger database at {self._db_path} is at schema version {meta_version} "
+                f"(current version is {SCHEMA_VERSION}); call initialize() to safely migrate"
+            )
+
         missing_triggers = _EXPECTED_TRIGGERS - triggers
         if missing_triggers:
             raise SchemaVersionError(
@@ -1977,18 +2162,58 @@ class ForecastLedger:
             )
         return meta_version
 
-    def initialize(self) -> int:
-        """Explicitly create or verify the ledger database and schema.
+    def _migrate_v1_to_v2(self, conn: sqlite3.Connection, now_iso: str) -> None:
+        """Atomically upgrade a validated v1 ledger database to v2 without mutating historical records."""
+        # Verify any existing opponent_replaced outcomes with replacement_matchup_id satisfy v2 invariants.
+        invalid_repl = conn.execute(
+            """
+            SELECT o.outcome_id
+            FROM outcomes o
+            JOIN matchups orig ON orig.matchup_id = o.matchup_id
+            LEFT JOIN matchups repl ON repl.matchup_id = o.replacement_matchup_id
+            WHERE o.replacement_matchup_id IS NOT NULL
+              AND (
+                  repl.matchup_id IS NULL
+                  OR repl.matchup_id = orig.matchup_id
+                  OR repl.event_id <> orig.event_id
+                  OR (
+                      (orig.canonical_fighter_1_id IN (repl.canonical_fighter_1_id, repl.canonical_fighter_2_id))
+                      +
+                      (orig.canonical_fighter_2_id IN (repl.canonical_fighter_1_id, repl.canonical_fighter_2_id))
+                  ) <> 1
+              )
+            """
+        ).fetchall()
+        if invalid_repl:
+            bad_ids = [r["outcome_id"] for r in invalid_repl]
+            raise SchemaVersionError(
+                f"Cannot migrate v1 database to v2: existing outcomes contain invalid replacement_matchup_id "
+                f"links ({bad_ids})"
+            )
 
-        Safe and idempotent on an already-initialized database of the supported
-        version. Rejects unsupported newer schema versions without modifying them.
-        Returns the active schema version.
+        for trig in _V2_UPGRADED_TRIGGERS:
+            conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
+        for stmt in _TRIGGER_STATEMENTS:
+            conn.execute(stmt)
+        conn.execute(
+            "UPDATE schema_meta SET schema_version = ?, updated_at_utc = ? WHERE id = 1",
+            (SCHEMA_VERSION, now_iso),
+        )
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def initialize(self) -> int:
+        """Explicitly create, verify, or safely migrate the ledger database to the current schema.
+
+        Safe and idempotent on an already-initialized database of the current version.
+        Safely migrates v1 databases to v2 in an explicit transaction while preserving all
+        existing records. Rejects unsupported newer schema versions without modifying them.
         """
-        now_iso = self._now_utc().isoformat()
+        # Validate clock before creating directories or files on disk.
+        self._now_utc()
         conn = self._connect_for_init()
         try:
             # Verify before switching journal mode so unsupported newer DBs are never mutated.
-            existing = self._inspect_schema_version(conn, allow_empty=True)
+            existing = self._inspect_schema_version(conn, allow_empty=True, allow_migratable=True)
             if existing == SCHEMA_VERSION:
                 return existing
 
@@ -2004,14 +2229,18 @@ class ForecastLedger:
                     raise
 
             with self._transaction(conn, immediate=True):
-                rechecked = self._inspect_schema_version(conn, allow_empty=True)
+                rechecked = self._inspect_schema_version(conn, allow_empty=True, allow_migratable=True)
                 if rechecked == SCHEMA_VERSION:
                     return rechecked
+                now_iso = self._now_utc().isoformat()
+                if rechecked == 1:
+                    self._migrate_v1_to_v2(conn, now_iso)
+                    return SCHEMA_VERSION
                 for stmt in _SCHEMA_STATEMENTS:
                     conn.execute(stmt)
                 conn.execute(
                     """
-                    INSERT OR IGNORE INTO schema_meta (id, schema_version, created_at_utc, updated_at_utc)
+                    INSERT INTO schema_meta (id, schema_version, created_at_utc, updated_at_utc)
                     VALUES (1, ?, ?, ?)
                     """,
                     (SCHEMA_VERSION, now_iso, now_iso),
@@ -2033,9 +2262,13 @@ class ForecastLedger:
 
     # ------------------------------------------------------------------ forecasts
     def record_forecast(self, submission: ForecastSubmission) -> ForecastWriteResult:
-        """Validate and append a forecast revision, deduplicating identical head retries atomically."""
-        recorded_at_utc = self._now_utc()
-        vf = _validate_forecast_submission(submission, recorded_at_utc)
+        """Validate and append a forecast revision, deduplicating identical head retries atomically.
+
+        Non-temporal validation runs outside the write lock. For new forecast rows,
+        the authoritative ``recorded_at_utc`` and eligibility decision are computed
+        inside the acquired ``BEGIN IMMEDIATE`` write transaction.
+        """
+        payload = _validate_forecast_payload(submission)
 
         conn = self._connect_existing()
         try:
@@ -2044,13 +2277,13 @@ class ForecastLedger:
 
                 existing_event = conn.execute(
                     "SELECT scheduled_date FROM events WHERE event_id = ?",
-                    (vf.event_id,),
+                    (payload.event_id,),
                 ).fetchone()
-                if existing_event is not None and existing_event["scheduled_date"] != vf.scheduled_date.isoformat():
+                if existing_event is not None and existing_event["scheduled_date"] != payload.scheduled_date.isoformat():
                     raise ForecastValidationError(
-                        f"Event {vf.event_id!r} already exists with scheduled_date "
+                        f"Event {payload.event_id!r} already exists with scheduled_date "
                         f"{existing_event['scheduled_date']!r}, cannot record conflicting date "
-                        f"{vf.scheduled_date.isoformat()!r}"
+                        f"{payload.scheduled_date.isoformat()!r}"
                     )
 
                 latest_row = conn.execute(
@@ -2060,57 +2293,69 @@ class ForecastLedger:
                     ORDER BY revision_number DESC
                     LIMIT 1
                     """,
-                    (vf.matchup_id,),
+                    (payload.matchup_id,),
                 ).fetchone()
 
-                if latest_row is not None and latest_row["dedup_fingerprint"] == vf.dedup_fingerprint:
+                if latest_row is not None and latest_row["dedup_fingerprint"] == payload.dedup_fingerprint:
                     return ForecastWriteResult(
                         record=self._row_to_forecast(latest_row),
                         created=False,
                         deduplicated=True,
                     )
 
-                now_iso = vf.recorded_at_utc.isoformat()
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO events (
-                        event_id, event_name, scheduled_date, event_start_utc, event_source_ref, created_at_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        vf.event_id,
-                        vf.event_name,
-                        vf.scheduled_date.isoformat(),
-                        vf.event_start_utc.isoformat() if vf.event_start_utc is not None else None,
-                        vf.event_source_ref,
-                        now_iso,
-                    ),
+                # Generate authoritative recording timestamp and eligibility inside the write lock.
+                recorded_at_utc = self._now_utc()
+                eligibility_status, exclusion_reason, is_replay = _evaluate_forecast_eligibility(
+                    payload, recorded_at_utc
                 )
+                now_iso = recorded_at_utc.isoformat()
 
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO matchups (
-                        matchup_id, event_id, canonical_fighter_1_id, canonical_fighter_2_id, created_at_utc
-                    ) VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (
-                        vf.matchup_id,
-                        vf.event_id,
-                        vf.canonical_fighter_1_id,
-                        vf.canonical_fighter_2_id,
-                        now_iso,
-                    ),
-                )
+                if existing_event is None:
+                    conn.execute(
+                        """
+                        INSERT INTO events (
+                            event_id, event_name, scheduled_date, event_start_utc, event_source_ref, created_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            payload.event_id,
+                            payload.event_name,
+                            payload.scheduled_date.isoformat(),
+                            payload.event_start_utc.isoformat() if payload.event_start_utc is not None else None,
+                            payload.event_source_ref,
+                            now_iso,
+                        ),
+                    )
+
+                existing_matchup = conn.execute(
+                    "SELECT matchup_id FROM matchups WHERE matchup_id = ?",
+                    (payload.matchup_id,),
+                ).fetchone()
+                if existing_matchup is None:
+                    conn.execute(
+                        """
+                        INSERT INTO matchups (
+                            matchup_id, event_id, canonical_fighter_1_id, canonical_fighter_2_id, created_at_utc
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (
+                            payload.matchup_id,
+                            payload.event_id,
+                            payload.canonical_fighter_1_id,
+                            payload.canonical_fighter_2_id,
+                            now_iso,
+                        ),
+                    )
 
                 forecast_id = f"fc_{uuid.uuid4().hex}"
                 revision_number = 1 if latest_row is None else int(latest_row["revision_number"]) + 1
                 supersedes_id = None if latest_row is None else str(latest_row["forecast_id"])
 
-                m_ov = vf.method_overall
-                j_a = vf.joint_a
-                j_b = vf.joint_b
-                g_a = vf.given_a_wins
-                g_b = vf.given_b_wins
+                m_ov = payload.method_overall
+                j_a = payload.joint_a
+                j_b = payload.joint_b
+                g_a = payload.given_a_wins
+                g_b = payload.given_b_wins
 
                 conn.execute(
                     """
@@ -2162,34 +2407,34 @@ class ForecastLedger:
                     """,
                     (
                         forecast_id,
-                        vf.forecast_format_version,
+                        payload.forecast_format_version,
                         now_iso,
-                        vf.event_id,
-                        vf.event_name,
-                        vf.scheduled_date.isoformat(),
-                        vf.event_start_utc.isoformat() if vf.event_start_utc is not None else None,
-                        vf.event_source_ref,
-                        vf.matchup_id,
-                        vf.fighter_a_id,
-                        vf.fighter_b_id,
-                        vf.fighter_a_name,
-                        vf.fighter_b_name,
-                        vf.original_orientation.value,
-                        vf.fighter_a_resolution_status.value,
-                        vf.fighter_b_resolution_status.value,
-                        vf.fighter_a_resolution_reason,
-                        vf.fighter_b_resolution_reason,
-                        vf.fighter_a_prior_fights,
-                        vf.fighter_b_prior_fights,
-                        vf.fighter_a_history_cohort.value,
-                        vf.fighter_b_history_cohort.value,
-                        vf.matchup_cohort.value,
-                        vf.weight_class,
-                        vf.canonical_weight_class,
-                        vf.scheduled_rounds,
-                        1 if vf.is_title else 0,
-                        vf.prob_a,
-                        vf.prob_b,
+                        payload.event_id,
+                        payload.event_name,
+                        payload.scheduled_date.isoformat(),
+                        payload.event_start_utc.isoformat() if payload.event_start_utc is not None else None,
+                        payload.event_source_ref,
+                        payload.matchup_id,
+                        payload.fighter_a_id,
+                        payload.fighter_b_id,
+                        payload.fighter_a_name,
+                        payload.fighter_b_name,
+                        payload.original_orientation.value,
+                        payload.fighter_a_resolution_status.value,
+                        payload.fighter_b_resolution_status.value,
+                        payload.fighter_a_resolution_reason,
+                        payload.fighter_b_resolution_reason,
+                        payload.fighter_a_prior_fights,
+                        payload.fighter_b_prior_fights,
+                        payload.fighter_a_history_cohort.value,
+                        payload.fighter_b_history_cohort.value,
+                        payload.matchup_cohort.value,
+                        payload.weight_class,
+                        payload.canonical_weight_class,
+                        payload.scheduled_rounds,
+                        1 if payload.is_title else 0,
+                        payload.prob_a,
+                        payload.prob_b,
                         None if m_ov is None else m_ov["KO/TKO"],
                         None if m_ov is None else m_ov["SUB"],
                         None if m_ov is None else m_ov["DEC"],
@@ -2205,25 +2450,25 @@ class ForecastLedger:
                         None if g_b is None else g_b["KO/TKO"],
                         None if g_b is None else g_b["SUB"],
                         None if g_b is None else g_b["DEC"],
-                        vf.round_distance_prob,
-                        None if vf.round_probs is None else json.dumps(list(vf.round_probs), separators=(",", ":")),
-                        vf.data_source_commit,
-                        vf.latest_historical_fight_date.isoformat(),
-                        vf.predictor_as_of_date.isoformat(),
-                        vf.model_trained_at_utc.isoformat() if vf.model_trained_at_utc is not None else None,
-                        vf.model_artifact_fingerprint,
-                        vf.model_artifact_manifest_json,
-                        vf.model_type,
-                        vf.model_version,
-                        vf.app_git_revision,
-                        vf.eligibility_status.value,
-                        vf.exclusion_reason,
-                        vf.eligibility_cutoff_utc.isoformat(),
-                        vf.eligibility_cutoff_source.value,
-                        1 if vf.is_historical_replay else 0,
+                        payload.round_distance_prob,
+                        None if payload.round_probs is None else json.dumps(list(payload.round_probs), separators=(",", ":")),
+                        payload.data_source_commit,
+                        payload.latest_historical_fight_date.isoformat(),
+                        payload.predictor_as_of_date.isoformat(),
+                        payload.model_trained_at_utc.isoformat() if payload.model_trained_at_utc is not None else None,
+                        payload.model_artifact_fingerprint,
+                        payload.model_artifact_manifest_json,
+                        payload.model_type,
+                        payload.model_version,
+                        payload.app_git_revision,
+                        eligibility_status.value,
+                        exclusion_reason,
+                        payload.eligibility_cutoff_utc.isoformat(),
+                        payload.eligibility_cutoff_source.value,
+                        1 if is_replay else 0,
                         revision_number,
                         supersedes_id,
-                        vf.dedup_fingerprint,
+                        payload.dedup_fingerprint,
                     ),
                 )
 
@@ -2392,12 +2637,12 @@ class ForecastLedger:
     def record_outcome(self, submission: OutcomeSubmission) -> OutcomeWriteResult:
         """Validate and append an outcome (or outcome correction) for an existing matchup.
 
-        Identical retries against the latest outcome head are idempotent; corrections
-        append a new revision row superseding the previous outcome while preserving
-        all prior outcome records.
+        Non-temporal validation runs outside the write lock. For new outcome rows,
+        the authoritative ``recorded_at_utc`` is generated inside the acquired
+        ``BEGIN IMMEDIATE`` write transaction. Identical retries preserve the
+        original record and timestamp.
         """
-        recorded_at_utc = self._now_utc()
-        vo = _validate_outcome_submission(submission, recorded_at_utc)
+        payload = _validate_outcome_payload(submission)
 
         conn = self._connect_existing()
         try:
@@ -2405,30 +2650,46 @@ class ForecastLedger:
                 self._inspect_schema_version(conn, allow_empty=False)
 
                 matchup_row = conn.execute(
-                    "SELECT matchup_id, canonical_fighter_1_id, canonical_fighter_2_id FROM matchups WHERE matchup_id = ?",
-                    (vo.matchup_id,),
+                    "SELECT matchup_id, event_id, canonical_fighter_1_id, canonical_fighter_2_id FROM matchups WHERE matchup_id = ?",
+                    (payload.matchup_id,),
                 ).fetchone()
                 if matchup_row is None:
-                    raise MatchupNotFoundError(f"Cannot record outcome: unknown matchup_id {vo.matchup_id!r}")
+                    raise MatchupNotFoundError(f"Cannot record outcome: unknown matchup_id {payload.matchup_id!r}")
 
                 participants = {
                     str(matchup_row["canonical_fighter_1_id"]),
                     str(matchup_row["canonical_fighter_2_id"]),
                 }
-                if vo.outcome_status is OutcomeStatus.WIN and vo.winner_fighter_id not in participants:
+                if payload.outcome_status is OutcomeStatus.WIN and payload.winner_fighter_id not in participants:
                     raise OutcomeValidationError(
-                        f"winner_fighter_id {vo.winner_fighter_id!r} is not a participant in matchup "
-                        f"{vo.matchup_id!r} (expected one of {sorted(participants)})"
+                        f"winner_fighter_id {payload.winner_fighter_id!r} is not a participant in matchup "
+                        f"{payload.matchup_id!r} (expected one of {sorted(participants)})"
                     )
 
-                if vo.replacement_matchup_id is not None:
+                if payload.replacement_matchup_id is not None:
                     repl = conn.execute(
-                        "SELECT matchup_id FROM matchups WHERE matchup_id = ?",
-                        (vo.replacement_matchup_id,),
+                        "SELECT matchup_id, event_id, canonical_fighter_1_id, canonical_fighter_2_id FROM matchups WHERE matchup_id = ?",
+                        (payload.replacement_matchup_id,),
                     ).fetchone()
                     if repl is None:
                         raise MatchupNotFoundError(
-                            f"replacement_matchup_id {vo.replacement_matchup_id!r} does not exist in matchups"
+                            f"replacement_matchup_id {payload.replacement_matchup_id!r} does not exist in matchups"
+                        )
+                    if str(repl["event_id"]) != str(matchup_row["event_id"]):
+                        raise OutcomeValidationError(
+                            f"replacement_matchup_id {payload.replacement_matchup_id!r} belongs to event "
+                            f"{repl['event_id']!r}, expected same event as matchup {payload.matchup_id!r} "
+                            f"({matchup_row['event_id']!r})"
+                        )
+                    repl_participants = {
+                        str(repl["canonical_fighter_1_id"]),
+                        str(repl["canonical_fighter_2_id"]),
+                    }
+                    shared = participants & repl_participants
+                    if len(shared) != 1:
+                        raise OutcomeValidationError(
+                            f"replacement_matchup_id {payload.replacement_matchup_id!r} must share exactly one "
+                            f"fighter identity with matchup {payload.matchup_id!r} (shared={sorted(shared)})"
                         )
 
                 latest_row = conn.execute(
@@ -2438,20 +2699,21 @@ class ForecastLedger:
                     ORDER BY revision_number DESC
                     LIMIT 1
                     """,
-                    (vo.matchup_id,),
+                    (payload.matchup_id,),
                 ).fetchone()
 
-                if latest_row is not None and latest_row["dedup_fingerprint"] == vo.dedup_fingerprint:
+                if latest_row is not None and latest_row["dedup_fingerprint"] == payload.dedup_fingerprint:
                     return OutcomeWriteResult(
                         record=self._row_to_outcome(latest_row),
                         created=False,
                         deduplicated=True,
                     )
 
+                # Generate authoritative recording timestamp inside the acquired write lock.
+                now_iso = self._now_utc().isoformat()
                 outcome_id = f"oc_{uuid.uuid4().hex}"
                 revision_number = 1 if latest_row is None else int(latest_row["revision_number"]) + 1
                 supersedes_id = None if latest_row is None else str(latest_row["outcome_id"])
-                now_iso = vo.recorded_at_utc.isoformat()
 
                 conn.execute(
                     """
@@ -2464,19 +2726,19 @@ class ForecastLedger:
                     """,
                     (
                         outcome_id,
-                        vo.matchup_id,
+                        payload.matchup_id,
                         now_iso,
-                        vo.outcome_status.value,
-                        vo.winner_fighter_id,
-                        vo.outcome_method,
-                        vo.end_round,
-                        vo.replacement_matchup_id,
-                        vo.source_ref,
-                        vo.correction_reason,
-                        vo.notes,
+                        payload.outcome_status.value,
+                        payload.winner_fighter_id,
+                        payload.outcome_method,
+                        payload.end_round,
+                        payload.replacement_matchup_id,
+                        payload.source_ref,
+                        payload.correction_reason,
+                        payload.notes,
                         revision_number,
                         supersedes_id,
-                        vo.dedup_fingerprint,
+                        payload.dedup_fingerprint,
                     ),
                 )
 

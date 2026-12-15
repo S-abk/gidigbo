@@ -1697,3 +1697,858 @@ def test_integration_with_real_predictor_and_identity_resolution(tmp_path: Path,
     assert w_no_m.record.round_probs is None
     assert w_no_m.record.revision_number == 2
     assert w_no_m.record.model_artifact_fingerprint != w_pf.record.model_artifact_fingerprint
+
+
+# ------------------------------------------------------------------ 12. Independent review regressions (P1-1..P2-3)
+def test_p1_1_insert_or_replace_blocked_on_independent_connection(tmp_path: Path):
+    """P1-1: Independent sqlite3 connection (default recursive_triggers=OFF) cannot overwrite via INSERT OR REPLACE."""
+    db_path = tmp_path / "p1_1_replace.sqlite3"
+    ledger = ForecastLedger(db_path, clock=SteppableClock(datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)))
+    ledger.initialize()
+
+    fr = ledger.record_forecast(_sample_submission())
+    oc = ledger.record_outcome(
+        OutcomeSubmission(
+            matchup_id=fr.record.matchup_id,
+            outcome_status=OutcomeStatus.WIN,
+            winner_fighter_id=fr.record.fighter_a_id,
+            outcome_method="SUB",
+            end_round=2,
+            source_ref="ufcstats:p1_1",
+        )
+    )
+
+    # Independent connection with default SQLite settings (recursive_triggers = 0).
+    ext = sqlite3.connect(db_path)
+    try:
+        assert ext.execute("PRAGMA recursive_triggers").fetchone()[0] == 0
+
+        # 1. INSERT OR REPLACE on forecasts PK collision
+        with pytest.raises(sqlite3.IntegrityError):
+            ext.execute(
+                """
+                INSERT OR REPLACE INTO forecasts (
+                    forecast_id, forecast_format_version, recorded_at_utc,
+                    event_id, event_name, scheduled_date, event_start_utc, event_source_ref,
+                    matchup_id, fighter_a_id, fighter_b_id, fighter_a_name, fighter_b_name, original_orientation,
+                    fighter_a_resolution_status, fighter_b_resolution_status,
+                    fighter_a_prior_fights, fighter_b_prior_fights,
+                    fighter_a_history_cohort, fighter_b_history_cohort, matchup_cohort,
+                    weight_class, canonical_weight_class, scheduled_rounds, is_title,
+                    prob_a, prob_b,
+                    data_source_commit, latest_historical_fight_date, predictor_as_of_date,
+                    model_artifact_fingerprint, model_artifact_manifest_json,
+                    model_type, model_version,
+                    eligibility_status, exclusion_reason, eligibility_cutoff_utc, eligibility_cutoff_source,
+                    is_historical_replay,
+                    revision_number, supersedes_forecast_id, dedup_fingerprint
+                ) VALUES (
+                    ?, '1.0', '2026-12-16T13:00:00+00:00',
+                    ?, 'UFC 340', '2026-12-20', NULL, 'UFC 340',
+                    ?, ?, ?, 'Islam Makhachev', 'Ilia Topuria', 'canonical',
+                    'exact', 'exact',
+                    16, 8,
+                    'known_with_history', 'known_with_history', 'known_with_history',
+                    'Lightweight', 'Lightweight', 5, 1,
+                    0.99, 0.01,
+                    'commit1', '2026-12-12', '2026-12-13',
+                    ?, '[]',
+                    'logistic_regression', '1.0',
+                    'prospective_eligible', NULL, '2026-12-19T00:00:00+00:00', 'scheduled_date_prev_day_00_utc',
+                    0,
+                    1, NULL, ?
+                )
+                """,
+                (
+                    fr.record.forecast_id,
+                    fr.record.event_id,
+                    fr.record.matchup_id,
+                    fr.record.fighter_a_id,
+                    fr.record.fighter_b_id,
+                    "a" * 64,
+                    "f" * 64,
+                ),
+            )
+
+        # 2. INSERT OR REPLACE on forecasts UNIQUE (matchup_id, revision_number) collision with new forecast_id
+        with pytest.raises(sqlite3.IntegrityError):
+            ext.execute(
+                """
+                INSERT OR REPLACE INTO forecasts (
+                    forecast_id, forecast_format_version, recorded_at_utc,
+                    event_id, event_name, scheduled_date, event_start_utc, event_source_ref,
+                    matchup_id, fighter_a_id, fighter_b_id, fighter_a_name, fighter_b_name, original_orientation,
+                    fighter_a_resolution_status, fighter_b_resolution_status,
+                    fighter_a_prior_fights, fighter_b_prior_fights,
+                    fighter_a_history_cohort, fighter_b_history_cohort, matchup_cohort,
+                    weight_class, canonical_weight_class, scheduled_rounds, is_title,
+                    prob_a, prob_b,
+                    data_source_commit, latest_historical_fight_date, predictor_as_of_date,
+                    model_artifact_fingerprint, model_artifact_manifest_json,
+                    model_type, model_version,
+                    eligibility_status, exclusion_reason, eligibility_cutoff_utc, eligibility_cutoff_source,
+                    is_historical_replay,
+                    revision_number, supersedes_forecast_id, dedup_fingerprint
+                ) VALUES (
+                    'fc_hijack_root', '1.0', '2026-12-16T13:00:00+00:00',
+                    ?, 'UFC 340', '2026-12-20', NULL, 'UFC 340',
+                    ?, ?, ?, 'Islam Makhachev', 'Ilia Topuria', 'canonical',
+                    'exact', 'exact',
+                    16, 8,
+                    'known_with_history', 'known_with_history', 'known_with_history',
+                    'Lightweight', 'Lightweight', 5, 1,
+                    0.99, 0.01,
+                    'commit1', '2026-12-12', '2026-12-13',
+                    ?, '[]',
+                    'logistic_regression', '1.0',
+                    'prospective_eligible', NULL, '2026-12-19T00:00:00+00:00', 'scheduled_date_prev_day_00_utc',
+                    0,
+                    1, NULL, ?
+                )
+                """,
+                (
+                    fr.record.event_id,
+                    fr.record.matchup_id,
+                    fr.record.fighter_a_id,
+                    fr.record.fighter_b_id,
+                    "a" * 64,
+                    "e" * 64,
+                ),
+            )
+
+        # 3. INSERT OR REPLACE on outcomes PK and UNIQUE (matchup_id, revision_number)
+        with pytest.raises(sqlite3.IntegrityError):
+            ext.execute(
+                """
+                INSERT OR REPLACE INTO outcomes (
+                    outcome_id, matchup_id, recorded_at_utc, outcome_status, winner_fighter_id,
+                    source_ref, revision_number, supersedes_outcome_id, dedup_fingerprint
+                ) VALUES (?, ?, '2026-12-21T00:00:00+00:00', 'draw', NULL, 'tampered', 1, NULL, ?)
+                """,
+                (oc.record.outcome_id, fr.record.matchup_id, "d" * 64),
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            ext.execute(
+                """
+                INSERT OR REPLACE INTO outcomes (
+                    outcome_id, matchup_id, recorded_at_utc, outcome_status, winner_fighter_id,
+                    source_ref, revision_number, supersedes_outcome_id, dedup_fingerprint
+                ) VALUES ('oc_hijack', ?, '2026-12-21T00:00:00+00:00', 'draw', NULL, 'tampered', 1, NULL, ?)
+                """,
+                (fr.record.matchup_id, "c" * 64),
+            )
+
+        # 4. INSERT OR REPLACE on events and matchups (PK and UNIQUE pair)
+        with pytest.raises(sqlite3.IntegrityError):
+            ext.execute(
+                """
+                INSERT OR REPLACE INTO events (
+                    event_id, event_name, scheduled_date, event_start_utc, event_source_ref, created_at_utc
+                ) VALUES (?, 'Tampered Event', '2026-12-20', NULL, NULL, '2026-12-16T13:00:00+00:00')
+                """,
+                (fr.record.event_id,),
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            ext.execute(
+                """
+                INSERT OR REPLACE INTO matchups (
+                    matchup_id, event_id, canonical_fighter_1_id, canonical_fighter_2_id, created_at_utc
+                ) VALUES (?, ?, ?, ?, '2026-12-16T13:00:00+00:00')
+                """,
+                (fr.record.matchup_id, fr.record.event_id, fr.record.canonical_pair[0], fr.record.canonical_pair[1]),
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            ext.execute(
+                """
+                INSERT OR REPLACE INTO matchups (
+                    matchup_id, event_id, canonical_fighter_1_id, canonical_fighter_2_id, created_at_utc
+                ) VALUES ('mu_hijack', ?, ?, ?, '2026-12-16T13:00:00+00:00')
+                """,
+                (fr.record.event_id, fr.record.canonical_pair[0], fr.record.canonical_pair[1]),
+            )
+    finally:
+        ext.close()
+
+    # Original records, fingerprints, revision numbers and relationships must be preserved intact.
+    assert ledger.get_forecast(fr.record.forecast_id) == fr.record
+    assert ledger.get_matchup_forecasts(fr.record.matchup_id) == [fr.record]
+    assert ledger.get_outcome(oc.record.outcome_id) == oc.record
+    assert ledger.get_matchup_outcomes(fr.record.matchup_id) == [oc.record]
+    assert ledger.get_event(fr.record.event_id).event_name == fr.record.event_name  # type: ignore[union-attr]
+    assert ledger.get_matchup(fr.record.matchup_id) is not None
+
+    # Ledger-owned connections also enable recursive_triggers as defense-in-depth.
+    own = ledger._connect_existing()
+    try:
+        assert own.execute("PRAGMA recursive_triggers").fetchone()[0] == 1
+    finally:
+        own.close()
+
+    # Legitimate append-only revision 2 and idempotent retries still succeed cleanly.
+    fr2 = ledger.record_forecast(_sample_submission(context=BoutContext("Lightweight", 3, False)))
+    assert fr2.created and fr2.record.revision_number == 2
+    assert fr2.record.supersedes_forecast_id == fr.record.forecast_id
+    retry2 = ledger.record_forecast(_sample_submission(context=BoutContext("Lightweight", 3, False)))
+    assert retry2.deduplicated and retry2.record.forecast_id == fr2.record.forecast_id
+
+    # Independent connection also cannot replace rev 2 via supersedes_forecast_id, rowid, or UPSERT.
+    ext2 = sqlite3.connect(db_path)
+    try:
+        assert ext2.execute("PRAGMA recursive_triggers").fetchone()[0] == 0
+        with pytest.raises(sqlite3.IntegrityError):
+            ext2.execute(
+                """
+                INSERT OR REPLACE INTO forecasts (
+                    forecast_id, forecast_format_version, recorded_at_utc,
+                    event_id, event_name, scheduled_date, event_start_utc, event_source_ref,
+                    matchup_id, fighter_a_id, fighter_b_id, fighter_a_name, fighter_b_name, original_orientation,
+                    fighter_a_resolution_status, fighter_b_resolution_status,
+                    fighter_a_prior_fights, fighter_b_prior_fights,
+                    fighter_a_history_cohort, fighter_b_history_cohort, matchup_cohort,
+                    weight_class, canonical_weight_class, scheduled_rounds, is_title,
+                    prob_a, prob_b,
+                    data_source_commit, latest_historical_fight_date, predictor_as_of_date,
+                    model_artifact_fingerprint, model_artifact_manifest_json,
+                    model_type, model_version,
+                    eligibility_status, exclusion_reason, eligibility_cutoff_utc, eligibility_cutoff_source,
+                    is_historical_replay,
+                    revision_number, supersedes_forecast_id, dedup_fingerprint
+                ) VALUES (
+                    'fc_hijack_supersedes', '1.0', '2026-12-16T14:00:00+00:00',
+                    ?, 'UFC 340', '2026-12-20', NULL, 'UFC 340',
+                    ?, ?, ?, 'Islam Makhachev', 'Ilia Topuria', 'canonical',
+                    'exact', 'exact',
+                    16, 8,
+                    'known_with_history', 'known_with_history', 'known_with_history',
+                    'Lightweight', 'Lightweight', 3, 0,
+                    0.99, 0.01,
+                    'commit1', '2026-12-12', '2026-12-13',
+                    ?, '[]',
+                    'logistic_regression', '1.0',
+                    'prospective_eligible', NULL, '2026-12-19T00:00:00+00:00', 'scheduled_date_prev_day_00_utc',
+                    0,
+                    2, ?, ?
+                )
+                """,
+                (
+                    fr.record.event_id,
+                    fr.record.matchup_id,
+                    fr.record.fighter_a_id,
+                    fr.record.fighter_b_id,
+                    "a" * 64,
+                    fr.record.forecast_id,
+                    "9" * 64,
+                ),
+            )
+        # Explicit rowid collision on events via INSERT OR REPLACE
+        existing_rowid = ext2.execute(
+            "SELECT rowid FROM events WHERE event_id = ?", (fr.record.event_id,)
+        ).fetchone()[0]
+        with pytest.raises(sqlite3.IntegrityError):
+            ext2.execute(
+                """
+                INSERT OR REPLACE INTO events (
+                    rowid, event_id, event_name, scheduled_date, event_start_utc, event_source_ref, created_at_utc
+                ) VALUES (?, 'ev_rowid_hijack', 'Hijacked', '2026-12-20', NULL, NULL, '2026-12-16T14:00:00+00:00')
+                """,
+                (existing_rowid,),
+            )
+        # UPSERT (ON CONFLICT DO UPDATE) also blocked
+        with pytest.raises(sqlite3.IntegrityError):
+            ext2.execute(
+                """
+                INSERT INTO events (
+                    event_id, event_name, scheduled_date, event_start_utc, event_source_ref, created_at_utc
+                ) VALUES (?, 'Upserted', '2026-12-20', NULL, NULL, '2026-12-16T14:00:00+00:00')
+                ON CONFLICT(event_id) DO UPDATE SET event_name = excluded.event_name
+                """,
+                (fr.record.event_id,),
+            )
+    finally:
+        ext2.close()
+
+    assert [r.forecast_id for r in ledger.get_matchup_forecasts(fr.record.matchup_id)] == [
+        fr.record.forecast_id,
+        fr2.record.forecast_id,
+    ]
+
+
+def test_p1_1_schema_v1_to_v2_migration_preserves_records_and_enables_anti_replace(tmp_path: Path):
+    """P1-1 migration: existing v1 ledger databases migrate cleanly to v2 without mutating historical records."""
+    db_path = tmp_path / "v1_legacy.sqlite3"
+    clock = SteppableClock(datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc))
+    ledger = ForecastLedger(db_path, clock=clock)
+    ledger.initialize()
+    fr = ledger.record_forecast(_sample_submission())
+    oc = ledger.record_outcome(
+        OutcomeSubmission(
+            matchup_id=fr.record.matchup_id,
+            outcome_status=OutcomeStatus.WIN,
+            winner_fighter_id=fr.record.fighter_a_id,
+            outcome_method="DEC",
+            end_round=5,
+            source_ref="ufcstats:v1_legacy",
+        )
+    )
+
+    # Simulate an existing v1 database (schema_version=1, user_version=1, no v2 insert triggers).
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("DROP TRIGGER trg_events_validate_insert")
+        conn.execute("DROP TRIGGER trg_matchups_validate_insert")
+        conn.execute("UPDATE schema_meta SET schema_version = 1 WHERE id = 1")
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Opening v1 DB without initialize() must instruct migration rather than silently running with weaker rules.
+    reopened = ForecastLedger(db_path, clock=clock)
+    with pytest.raises(SchemaVersionError, match="initialize\\(\\)"):
+        reopened.list_forecasts()
+
+    # Explicit initialize() atomically migrates v1 -> v2 while preserving all records.
+    assert reopened.initialize() == SCHEMA_VERSION
+    assert reopened.schema_version() == SCHEMA_VERSION
+    assert reopened.get_forecast(fr.record.forecast_id) == fr.record
+    assert reopened.get_outcome(oc.record.outcome_id) == oc.record
+
+    # After migration, INSERT OR REPLACE is blocked even on an independent connection.
+    ext = sqlite3.connect(db_path)
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            ext.execute(
+                """
+                INSERT OR REPLACE INTO events (
+                    event_id, event_name, scheduled_date, event_start_utc, event_source_ref, created_at_utc
+                ) VALUES (?, 'Tampered After Migration', '2026-12-20', NULL, NULL, '2026-12-16T13:00:00+00:00')
+                """,
+                (fr.record.event_id,),
+            )
+    finally:
+        ext.close()
+
+    # Corrupted v1 database with an invalid cross-event replacement link must refuse migration atomically.
+    bad_v1_path = tmp_path / "v1_corrupt_repl.sqlite3"
+    bad_ledger = ForecastLedger(bad_v1_path, clock=clock)
+    bad_ledger.initialize()
+    ev1 = EventRef("UFC Mig 1", "2026-12-20", event_source_ref="UFC_Mig_1")
+    ev2 = EventRef("UFC Mig 2", "2026-12-27", event_source_ref="UFC_Mig_2")
+    f1 = bad_ledger.record_forecast(_sample_submission(event=ev1))
+    f2 = bad_ledger.record_forecast(_sample_submission(event=ev2))
+    conn2 = sqlite3.connect(bad_v1_path)
+    try:
+        # Downgrade to v1 trigger set and inject a cross-event replacement_matchup_id that v1 allowed.
+        conn2.execute("DROP TRIGGER trg_events_validate_insert")
+        conn2.execute("DROP TRIGGER trg_matchups_validate_insert")
+        conn2.execute("DROP TRIGGER trg_outcomes_validate_insert")
+        conn2.execute(
+            """
+            CREATE TRIGGER trg_outcomes_validate_insert BEFORE INSERT ON outcomes
+            BEGIN SELECT 1; END
+            """
+        )
+        conn2.execute(
+            """
+            INSERT INTO outcomes (
+                outcome_id, matchup_id, recorded_at_utc, outcome_status, winner_fighter_id,
+                replacement_matchup_id, source_ref, revision_number, supersedes_outcome_id, dedup_fingerprint
+            ) VALUES ('oc_bad_v1', ?, '2026-12-21T00:00:00+00:00', 'opponent_replaced', NULL,
+                      ?, 'legacy:bad', 1, NULL, ?)
+            """,
+            (f1.record.matchup_id, f2.record.matchup_id, "8" * 64),
+        )
+        conn2.execute("UPDATE schema_meta SET schema_version = 1 WHERE id = 1")
+        conn2.execute("PRAGMA user_version = 1")
+        conn2.commit()
+    finally:
+        conn2.close()
+
+    with pytest.raises(SchemaVersionError, match="invalid replacement_matchup_id"):
+        ForecastLedger(bad_v1_path, clock=clock).initialize()
+    conn3 = sqlite3.connect(bad_v1_path)
+    try:
+        assert conn3.execute("SELECT schema_version FROM schema_meta").fetchone()[0] == 1
+        assert conn3.execute("PRAGMA user_version").fetchone()[0] == 1
+    finally:
+        conn3.close()
+
+
+def test_p1_2_predictor_provenance_binding_detects_content_drift_on_old_predictor(tmp_path: Path):
+    """P1-2: Modifying any artifact on disk must NOT silently rebind an old Predictor; missing optional components supported."""
+    from src.forecast_ledger import get_predictor_provenance
+    from src.predict import Predictor
+
+    models_copy = tmp_path / "models_p1_2"
+    models_copy.mkdir()
+    for fname in ("model.joblib", "method_model.joblib", "round_split.json", "model_metadata.json"):
+        shutil.copy2(MODELS_DIR / fname, models_copy / fname)
+
+    old_predictor = Predictor(model_path=models_copy / "model.joblib", data_dir=PROCESSED_DIR)
+    prov_before = get_predictor_provenance(old_predictor, verify_disk=True)
+    assert prov_before == collect_model_provenance(models_copy, predictor=old_predictor, data_dir=PROCESSED_DIR)
+    assert old_predictor.artifact_fingerprint == prov_before.model_artifact_fingerprint
+
+    # Predictions match committed Predictor numerically (zero behavioral drift).
+    committed = Predictor()
+    fid_a, fid_b = committed.roster["fighter_id"].iloc[0], committed.roster["fighter_id"].iloc[1]
+    assert old_predictor.predict_ids(fid_a, fid_b) == committed.predict_ids(fid_a, fid_b)
+
+    # 1. Modify round_split.json with valid normalized probabilities (same filename & presence).
+    new_split = {
+        "3": [0.50, 0.30, 0.20],
+        "5": [0.35, 0.25, 0.20, 0.10, 0.10],
+    }
+    (models_copy / "round_split.json").write_text(json.dumps(new_split, indent=2), encoding="utf-8")
+    with pytest.raises(ModelProvenanceMismatchError, match="round_split.json"):
+        collect_model_provenance(models_copy, predictor=old_predictor, data_dir=PROCESSED_DIR)
+    with pytest.raises(ModelProvenanceMismatchError, match="round_split.json"):
+        get_predictor_provenance(old_predictor, verify_disk=True)
+    # The old predictor's immutable load-time binding still preserves its original fingerprint.
+    assert get_predictor_provenance(old_predictor, verify_disk=False).model_artifact_fingerprint == prov_before.model_artifact_fingerprint
+
+    # Freshly loaded Predictor from the modified directory matches the new provenance cleanly.
+    new_predictor = Predictor(model_path=models_copy / "model.joblib", data_dir=PROCESSED_DIR)
+    prov_after = get_predictor_provenance(new_predictor, verify_disk=True)
+    assert prov_after.model_artifact_fingerprint != prov_before.model_artifact_fingerprint
+    assert prov_after == collect_model_provenance(models_copy, predictor=new_predictor, data_dir=PROCESSED_DIR)
+
+    # 2. Detect content drift on model_metadata.json, model.joblib, and method_model.joblib (same filenames & presence).
+    for target_name in ("model_metadata.json", "model.joblib", "method_model.joblib"):
+        drift_dir = tmp_path / f"drift_{target_name.replace('.', '_')}"
+        drift_dir.mkdir()
+        for fname in ("model.joblib", "method_model.joblib", "round_split.json", "model_metadata.json"):
+            shutil.copy2(MODELS_DIR / fname, drift_dir / fname)
+        p_loaded = Predictor(model_path=drift_dir / "model.joblib", data_dir=PROCESSED_DIR)
+        if target_name == "model_metadata.json":
+            meta = json.loads((drift_dir / "model_metadata.json").read_text(encoding="utf-8"))
+            meta["note"] = "content_changed"
+            (drift_dir / "model_metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        else:
+            (drift_dir / target_name).write_bytes((drift_dir / target_name).read_bytes() + b"\x00")
+        with pytest.raises(ModelProvenanceMismatchError, match=target_name.replace(".", "\\.")):
+            collect_model_provenance(drift_dir, predictor=p_loaded, data_dir=PROCESSED_DIR)
+        with pytest.raises(ModelProvenanceMismatchError, match=target_name.replace(".", "\\.")):
+            get_predictor_provenance(p_loaded, verify_disk=True)
+
+    # 3. Support missing optional components (method_model.joblib and round_split.json absent).
+    min_dir = tmp_path / "models_minimal"
+    min_dir.mkdir()
+    shutil.copy2(MODELS_DIR / "model.joblib", min_dir / "model.joblib")
+    shutil.copy2(MODELS_DIR / "model_metadata.json", min_dir / "model_metadata.json")
+    p_min = Predictor(model_path=min_dir / "model.joblib", data_dir=PROCESSED_DIR)
+    assert p_min.method_model is None and p_min.round_split is None
+    min_prov = get_predictor_provenance(p_min, verify_disk=True)
+    min_map = {a.name: a for a in min_prov.artifacts}
+    assert min_map["model.joblib"].present is True
+    assert min_map["method_model.joblib"].present is False and min_map["method_model.joblib"].sha256 is None
+    assert min_map["round_split.json"].present is False and min_map["round_split.json"].sha256 is None
+
+    # Adding round_split.json on disk after load triggers drift detection on old minimal predictor.
+    shutil.copy2(MODELS_DIR / "round_split.json", min_dir / "round_split.json")
+    with pytest.raises(ModelProvenanceMismatchError, match="round_split.json"):
+        get_predictor_provenance(p_min, verify_disk=True)
+
+
+def test_p1_3_provenance_validation_rejects_empty_manifest_and_impossible_chronology(tmp_path: Path):
+    """P1-3: Validate manifest completeness/consistency and training-vs-historical-cutoff chronology."""
+    ledger = _init_ledger(tmp_path)
+    base_prov = _sample_provenance()
+
+    # 1. Empty, incomplete, duplicate, unexpected, missing mandatory, malformed digest/size, contradictory manifests -> REJECTED.
+    bad_manifests = [
+        (),  # empty manifest
+        (ArtifactDigest("model.joblib", True, 3715, "1" * 64),),  # missing expected entries
+        (
+            ArtifactDigest("model.joblib", True, 3715, "1" * 64),
+            ArtifactDigest("model.joblib", True, 3715, "1" * 64),
+            ArtifactDigest("round_split.json", True, 224, "3" * 64),
+            ArtifactDigest("model_metadata.json", True, 5075, "4" * 64),
+        ),  # duplicate entry
+        (
+            ArtifactDigest("model.joblib", True, 3715, "1" * 64),
+            ArtifactDigest("method_model.joblib", True, 4161, "2" * 64),
+            ArtifactDigest("round_split.json", True, 224, "3" * 64),
+            ArtifactDigest("unexpected.bin", True, 100, "4" * 64),
+        ),  # unexpected entry
+        (
+            ArtifactDigest("model.joblib", False, None, None),
+            ArtifactDigest("method_model.joblib", True, 4161, "2" * 64),
+            ArtifactDigest("round_split.json", True, 224, "3" * 64),
+            ArtifactDigest("model_metadata.json", True, 5075, "4" * 64),
+        ),  # mandatory model.joblib absent
+        (
+            ArtifactDigest("model.joblib", True, 0, "1" * 64),
+            ArtifactDigest("method_model.joblib", True, 4161, "2" * 64),
+            ArtifactDigest("round_split.json", True, 224, "3" * 64),
+            ArtifactDigest("model_metadata.json", True, 5075, "4" * 64),
+        ),  # mandatory model.joblib zero-byte size
+        (
+            ArtifactDigest("model.joblib", True, 3715, "not-a-sha"),
+            ArtifactDigest("method_model.joblib", True, 4161, "2" * 64),
+            ArtifactDigest("round_split.json", True, 224, "3" * 64),
+            ArtifactDigest("model_metadata.json", True, 5075, "4" * 64),
+        ),  # malformed sha256
+        (
+            ArtifactDigest("model.joblib", True, 3715, "1" * 64),
+            ArtifactDigest("method_model.joblib", False, 123, None),
+            ArtifactDigest("round_split.json", True, 224, "3" * 64),
+            ArtifactDigest("model_metadata.json", True, 5075, "4" * 64),
+        ),  # absent optional artifact with non-None size
+        (
+            ArtifactDigest("model.joblib", True, 3715, "1" * 64),
+            ArtifactDigest("method_model.joblib", False, None, "2" * 64),
+            ArtifactDigest("round_split.json", True, 224, "3" * 64),
+            ArtifactDigest("model_metadata.json", True, 5075, "4" * 64),
+        ),  # absent optional artifact with non-None sha256
+        (
+            ArtifactDigest("model.joblib", True, 3715, "1" * 64),
+            ArtifactDigest("method_model.joblib", True, -5, "2" * 64),
+            ArtifactDigest("round_split.json", True, 224, "3" * 64),
+            ArtifactDigest("model_metadata.json", True, 5075, "4" * 64),
+        ),  # negative size
+    ]
+    for bad_manifest in bad_manifests:
+        bad_prov = ModelProvenance(**{**base_prov.__dict__, "artifacts": bad_manifest})
+        with pytest.raises(ForecastValidationError):
+            ledger.record_forecast(_sample_submission(provenance=bad_prov, include_method=False, include_rounds=False))
+
+    # Contradictory manifest vs supplied optional predictions: method absent in manifest but method probs supplied!
+    no_method_prov = ModelProvenance(
+        **{
+            **base_prov.__dict__,
+            "artifacts": (
+                ArtifactDigest("model.joblib", True, 3715, "1" * 64),
+                ArtifactDigest("method_model.joblib", False, None, None),
+                ArtifactDigest("round_split.json", True, 224, "3" * 64),
+                ArtifactDigest("model_metadata.json", True, 5075, "4" * 64),
+            ),
+        }
+    )
+    with pytest.raises(ForecastValidationError, match="method_model.joblib"):
+        ledger.record_forecast(_sample_submission(provenance=no_method_prov, include_method=True, include_rounds=False))
+
+    # Round split absent in manifest but round probs supplied!
+    no_round_prov = ModelProvenance(
+        **{
+            **base_prov.__dict__,
+            "artifacts": (
+                ArtifactDigest("model.joblib", True, 3715, "1" * 64),
+                ArtifactDigest("method_model.joblib", True, 4161, "2" * 64),
+                ArtifactDigest("round_split.json", False, None, None),
+                ArtifactDigest("model_metadata.json", True, 5075, "4" * 64),
+            ),
+        }
+    )
+    with pytest.raises(ForecastValidationError, match="round_split.json"):
+        ledger.record_forecast(_sample_submission(provenance=no_round_prov, include_method=True, include_rounds=True))
+
+    # 2. Training timestamp in 2025 with claimed historical data cutoff in Dec 2026 MUST NOT qualify as prospective.
+    impossible_chrono_prov = _sample_provenance(
+        model_trained_at_utc="2025-06-01T00:00:00+00:00",
+        latest_historical_fight_date="2026-12-12",
+        predictor_as_of_date="2026-12-13",
+    )
+    res_chrono = ledger.record_forecast(_sample_submission(provenance=impossible_chrono_prov))
+    assert res_chrono.record.eligibility_status is EligibilityStatus.EXCLUDED
+    assert "model_trained_before_historical_data_cutoff" in res_chrono.record.exclusion_reasons
+
+    # Contradictory model_metadata.json on disk (2025 trained_at_utc vs Dec 2026 latest_fight_date) rejected by collect_model_provenance!
+    bad_meta_dir = tmp_path / "models_bad_chrono"
+    bad_meta_dir.mkdir()
+    for fname in ("model.joblib", "method_model.joblib", "round_split.json", "model_metadata.json"):
+        shutil.copy2(MODELS_DIR / fname, bad_meta_dir / fname)
+    meta = json.loads((bad_meta_dir / "model_metadata.json").read_text(encoding="utf-8"))
+    meta["trained_at_utc"] = "2025-06-01T00:00:00+00:00"
+    (bad_meta_dir / "model_metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    with pytest.raises(ModelProvenanceError, match="chronology"):
+        collect_model_provenance(bad_meta_dir, data_dir=None, predictor_as_of_date="2026-12-13", detect_git=False)
+
+    # 3. Missing optional training timestamp (None) remains valid and prospectively eligible!
+    no_train_ts_prov = _sample_provenance(model_trained_at_utc=None)
+    res_none_ts = ledger.record_forecast(
+        _sample_submission(
+            event=EventRef("UFC NoTrainTS", "2026-12-20", event_source_ref="UFC_NoTrainTS"),
+            provenance=no_train_ts_prov,
+        )
+    )
+    assert res_none_ts.created is True
+    assert res_none_ts.record.model_trained_at_utc is None
+    assert res_none_ts.record.eligibility_status is EligibilityStatus.PROSPECTIVE_ELIGIBLE
+
+
+def test_p2_1_opponent_replacement_validates_event_and_single_shared_fighter(tmp_path: Path):
+    """P2-1: replacement_matchup_id must be distinct, same event, and share exactly one fighter (and None still allowed)."""
+    ledger = _init_ledger(tmp_path)
+
+    ev1 = EventRef("UFC 360", "2026-12-20", event_source_ref="UFC 360")
+    ev2 = EventRef("UFC 361", "2026-12-27", event_source_ref="UFC 361")
+    fa = FighterEntry("f_001", "Fighter A", ResolutionStatus.EXACT, 10)
+    fb = FighterEntry("f_002", "Fighter B", ResolutionStatus.EXACT, 10)
+    fc = FighterEntry("f_003", "Fighter C", ResolutionStatus.EXACT, 10)
+    fd = FighterEntry("f_004", "Fighter D", ResolutionStatus.EXACT, 10)
+
+    orig = ledger.record_forecast(_sample_submission(event=ev1, fighter_a=fa, fighter_b=fb))
+    unrelated_same_event = ledger.record_forecast(_sample_submission(event=ev1, fighter_a=fc, fighter_b=fd))
+    same_pair_other_event = ledger.record_forecast(_sample_submission(event=ev2, fighter_a=fa, fighter_b=fb))
+    one_shared_other_event = ledger.record_forecast(_sample_submission(event=ev2, fighter_a=fa, fighter_b=fc))
+    valid_repl_reversed = ledger.record_forecast(_sample_submission(event=ev1, fighter_a=fc, fighter_b=fa))
+
+    # Reject unrelated matchup on same event (0 shared fighters).
+    with pytest.raises(OutcomeValidationError, match="exactly one"):
+        ledger.record_outcome(
+            OutcomeSubmission(
+                matchup_id=orig.record.matchup_id,
+                outcome_status=OutcomeStatus.OPPONENT_REPLACED,
+                replacement_matchup_id=unrelated_same_event.record.matchup_id,
+                source_ref="ufc:test",
+            )
+        )
+
+    # Reject same-pair matchup from another event.
+    with pytest.raises(OutcomeValidationError, match="same event"):
+        ledger.record_outcome(
+            OutcomeSubmission(
+                matchup_id=orig.record.matchup_id,
+                outcome_status=OutcomeStatus.OPPONENT_REPLACED,
+                replacement_matchup_id=same_pair_other_event.record.matchup_id,
+                source_ref="ufc:test",
+            )
+        )
+
+    # Reject 1-shared-fighter matchup from another event.
+    with pytest.raises(OutcomeValidationError, match="same event"):
+        ledger.record_outcome(
+            OutcomeSubmission(
+                matchup_id=orig.record.matchup_id,
+                outcome_status=OutcomeStatus.OPPONENT_REPLACED,
+                replacement_matchup_id=one_shared_other_event.record.matchup_id,
+                source_ref="ufc:test",
+            )
+        )
+
+    # Raw SQLite trigger also rejects invalid replacement_matchup_id (cross-event or unrelated).
+    ext = sqlite3.connect(ledger.db_path)
+    try:
+        with pytest.raises(sqlite3.IntegrityError, match="sharing exactly one fighter"):
+            ext.execute(
+                """
+                INSERT INTO outcomes (
+                    outcome_id, matchup_id, recorded_at_utc, outcome_status, winner_fighter_id,
+                    replacement_matchup_id, source_ref, revision_number, supersedes_outcome_id, dedup_fingerprint
+                ) VALUES ('oc_bad_repl', ?, '2026-12-20T00:00:00+00:00', 'opponent_replaced', NULL,
+                          ?, 'raw:test', 1, NULL, ?)
+                """,
+                (orig.record.matchup_id, unrelated_same_event.record.matchup_id, "7" * 64),
+            )
+    finally:
+        ext.close()
+
+    # Preserve recording opponent_replaced when replacement_matchup_id is not yet available (None).
+    pending_repl = ledger.record_outcome(
+        OutcomeSubmission(
+            matchup_id=orig.record.matchup_id,
+            outcome_status=OutcomeStatus.OPPONENT_REPLACED,
+            replacement_matchup_id=None,
+            source_ref="ufc:withdrawal_notice",
+            notes="Replacement opponent TBD",
+        )
+    )
+    assert pending_repl.created is True and pending_repl.record.replacement_matchup_id is None
+
+    # Accept valid replacement matchup on same event sharing 1 fighter (even in reversed orientation!) as rev 2.
+    ok = ledger.record_outcome(
+        OutcomeSubmission(
+            matchup_id=orig.record.matchup_id,
+            outcome_status=OutcomeStatus.OPPONENT_REPLACED,
+            replacement_matchup_id=valid_repl_reversed.record.matchup_id,
+            source_ref="ufc:replacement_announced",
+        )
+    )
+    assert ok.created is True and ok.record.revision_number == 2
+    assert ok.record.replacement_matchup_id == valid_repl_reversed.record.matchup_id
+
+
+def test_p2_2_conditional_and_overall_consistency_without_joint_and_distance(tmp_path: Path):
+    """P2-2: Validate overall[m] == prob_a*given_a[m] + prob_b*given_b[m] and distance without fabricating joint."""
+    ledger = _init_ledger(tmp_path)
+    base = _sample_submission(prob_a=0.6, prob_b=0.4, include_method=True, include_rounds=True)
+
+    # 1. Valid given_a + given_b + method_overall WITHOUT joint_a/joint_b succeeds and preserves joint=None!
+    valid_no_joint = ledger.record_forecast(
+        ForecastSubmission(
+            **{
+                **base.__dict__,
+                "joint_a": None,
+                "joint_b": None,
+            }
+        )
+    )
+    assert valid_no_joint.created is True
+    assert valid_no_joint.record.joint_a is None and valid_no_joint.record.joint_b is None
+    assert valid_no_joint.record.method_overall == base.method_overall
+    assert valid_no_joint.record.given_a_wins == base.given_a_wins
+
+    # 2. Valid given_a + given_b + rounds WITHOUT method_overall and WITHOUT joint succeeds and preserves None!
+    ev2 = EventRef("UFC CondOnly", "2026-12-20", event_source_ref="UFC_CondOnly")
+    valid_cond_rounds = ledger.record_forecast(
+        ForecastSubmission(
+            **{
+                **base.__dict__,
+                "event": ev2,
+                "method_overall": None,
+                "joint_a": None,
+                "joint_b": None,
+            }
+        )
+    )
+    assert valid_cond_rounds.created is True
+    assert valid_cond_rounds.record.method_overall is None
+    assert valid_cond_rounds.record.joint_a is None
+    assert valid_cond_rounds.record.round_distance_prob == base.round_distance_prob
+
+    # 3. Omit joint_a and joint_b, corrupt method_overall while keeping it summing to 1.0 -> REJECTED.
+    bad_overall = {"KO/TKO": 0.10, "SUB": 0.10, "DEC": 0.80}
+    with pytest.raises(ForecastValidationError, match="given|overall"):
+        ledger.record_forecast(
+            ForecastSubmission(
+                **{
+                    **base.__dict__,
+                    "joint_a": None,
+                    "joint_b": None,
+                    "method_overall": bad_overall,
+                    "round_distance_prob": None,
+                    "round_probs": None,
+                }
+            )
+        )
+
+    # 4. Omit joint_a, joint_b, AND method_overall, supply inconsistent round_distance_prob vs given_*['DEC'] -> REJECTED.
+    with pytest.raises(ForecastValidationError, match="round_distance_prob|DEC"):
+        ledger.record_forecast(
+            ForecastSubmission(
+                **{
+                    **base.__dict__,
+                    "joint_a": None,
+                    "joint_b": None,
+                    "method_overall": None,
+                    "round_distance_prob": 0.90,
+                    "round_probs": (0.02, 0.02, 0.02, 0.02, 0.02),
+                }
+            )
+        )
+
+
+def test_p2_3_authoritative_timestamp_generated_inside_write_transaction(tmp_path: Path):
+    """P2-3: Lock-waiting forecasts & outcomes use post-lock timestamps; retries keep originals; invalid inputs don't lock."""
+    db_path = tmp_path / "p2_3_lock_ts.sqlite3"
+    # Scheduled date 2026-12-20 -> conservative cutoff is 2026-12-19T00:00:00+00:00.
+    clock = SteppableClock(datetime(2026, 12, 18, 23, 59, 50, tzinfo=timezone.utc))
+    ledger = ForecastLedger(db_path, clock=clock)
+    ledger.initialize()
+
+    # Pre-store an eligible forecast so we can also verify retries preserve original pre-cutoff timestamp.
+    existing_ev = EventRef("UFC Retry Preserved", "2026-12-20", event_source_ref="UFC_Retry_Preserved")
+    existing_sub = _sample_submission(event=existing_ev)
+    pre_existing = ledger.record_forecast(existing_sub)
+    assert pre_existing.created is True
+    assert pre_existing.record.eligibility_status is EligibilityStatus.PROSPECTIVE_ELIGIBLE
+    orig_ts = pre_existing.record.recorded_at_utc
+
+    # 1. Hold a write lock using another SQLite connection.
+    locker = sqlite3.connect(db_path, isolation_level=None)
+    locker.execute("BEGIN IMMEDIATE")
+
+    # Non-temporal validation runs OUTSIDE the write lock (fails immediately without blocking on locker!).
+    bad_sub = ForecastSubmission(**{**_sample_submission(include_method=False).__dict__, "prob_a": float("nan")})
+    with pytest.raises(ForecastValidationError):
+        ledger.record_forecast(bad_sub)
+
+    sub = _sample_submission(
+        event=EventRef("UFC Lock Test", "2026-12-20", event_source_ref="UFC_Lock_Test")
+    )
+
+    started = threading.Event()
+    result_box: list = []
+    error_box: list = []
+
+    def _writer():
+        started.set()
+        try:
+            result_box.append(ledger.record_forecast(sub))
+        except BaseException as exc:
+            error_box.append(exc)
+
+    # 2. Begin recording before cutoff while external connection holds write lock.
+    t = threading.Thread(target=_writer)
+    t.start()
+    assert started.wait(timeout=5)
+    threading.Event().wait(0.25)
+    assert t.is_alive(), "Writer thread unexpectedly completed while write lock was held"
+
+    # 3. Advance injected clock beyond cutoff while writer is waiting.
+    post_cutoff = datetime(2026, 12, 19, 0, 0, 5, tzinfo=timezone.utc)
+    clock.current = post_cutoff
+
+    # 4. Release external write lock.
+    locker.execute("ROLLBACK")
+    locker.close()
+
+    t.join(timeout=15)
+    assert not t.is_alive()
+    assert not error_box, error_box
+    assert len(result_box) == 1
+
+    # 5. New forecast MUST carry the post-cutoff timestamp and be EXCLUDED.
+    wr = result_box[0]
+    assert wr.created is True
+    assert wr.record.recorded_at_utc == post_cutoff.isoformat()
+    assert wr.record.eligibility_status is EligibilityStatus.EXCLUDED
+    assert "recorded_at_or_after_cutoff" in wr.record.exclusion_reasons
+
+    # 6. Idempotent retry of previously stored pre-cutoff forecast preserves its original timestamp and eligibility.
+    retry_after_cutoff = ledger.record_forecast(existing_sub)
+    assert retry_after_cutoff.deduplicated is True
+    assert retry_after_cutoff.record.forecast_id == pre_existing.record.forecast_id
+    assert retry_after_cutoff.record.recorded_at_utc == orig_ts
+    assert retry_after_cutoff.record.eligibility_status is EligibilityStatus.PROSPECTIVE_ELIGIBLE
+
+    # 7. Outcome recording also stamps its authoritative recorded_at_utc inside the acquired write transaction.
+    locker2 = sqlite3.connect(db_path, isolation_level=None)
+    locker2.execute("BEGIN IMMEDIATE")
+    oc_sub = OutcomeSubmission(
+        matchup_id=pre_existing.record.matchup_id,
+        outcome_status=OutcomeStatus.WIN,
+        winner_fighter_id=pre_existing.record.fighter_a_id,
+        outcome_method="DEC",
+        end_round=5,
+        source_ref="ufcstats:lock_test",
+    )
+    oc_started = threading.Event()
+    oc_results: list = []
+    oc_errors: list = []
+
+    def _oc_writer():
+        oc_started.set()
+        try:
+            oc_results.append(ledger.record_outcome(oc_sub))
+        except BaseException as exc:
+            oc_errors.append(exc)
+
+    t_oc = threading.Thread(target=_oc_writer)
+    t_oc.start()
+    assert oc_started.wait(timeout=5)
+    threading.Event().wait(0.25)
+    assert t_oc.is_alive()
+
+    post_oc_ts = datetime(2026, 12, 21, 5, 0, 0, tzinfo=timezone.utc)
+    clock.current = post_oc_ts
+    locker2.execute("ROLLBACK")
+    locker2.close()
+
+    t_oc.join(timeout=15)
+    assert not t_oc.is_alive()
+    assert not oc_errors, oc_errors
+    assert len(oc_results) == 1
+    assert oc_results[0].created is True
+    assert oc_results[0].record.recorded_at_utc == post_oc_ts.isoformat()
