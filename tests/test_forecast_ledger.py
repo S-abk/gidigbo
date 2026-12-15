@@ -2552,3 +2552,515 @@ def test_p2_3_authoritative_timestamp_generated_inside_write_transaction(tmp_pat
     assert len(oc_results) == 1
     assert oc_results[0].created is True
     assert oc_results[0].record.recorded_at_utc == post_oc_ts.isoformat()
+
+
+# ------------------------------------------------------------------ 13. Focused review regressions (P1 & P2)
+def _copy_processed_dataset(dest: Path) -> Path:
+    dest.mkdir(parents=True, exist_ok=True)
+    for fname in ("fights.parquet", "appearances.parquet", "fighters.parquet", "SOURCE_COMMIT"):
+        shutil.copy2(PROCESSED_DIR / fname, dest / fname)
+    return dest
+
+
+def test_p1_dataset_provenance_rebinding_rejected_on_bound_predictor(tmp_path: Path):
+    """P1: Changing SOURCE_COMMIT on disk must not cause collect_model_provenance to rebind a loaded Predictor."""
+    from src.forecast_ledger import get_predictor_provenance
+    from src.predict import Predictor
+
+    tmp_data = _copy_processed_dataset(tmp_path / "processed_copy")
+    original_commit = (tmp_data / "SOURCE_COMMIT").read_text(encoding="utf-8").strip()
+
+    # Load Predictor against disposable processed data copy.
+    predictor = Predictor(data_dir=tmp_data)
+    orig_prov = get_predictor_provenance(predictor)
+    assert orig_prov.data_source_commit == original_commit
+    assert (
+        collect_model_provenance(predictor.models_dir, predictor=predictor, data_dir=tmp_data)
+        == orig_prov
+    )
+
+    # Change ONLY SOURCE_COMMIT on disk while predictor retains its original in-memory data.
+    new_commit = "1111111111111111111111111111111111111111"
+    assert new_commit != original_commit
+    (tmp_data / "SOURCE_COMMIT").write_text(new_commit + "\n", encoding="utf-8")
+
+    # 1. get_predictor_provenance preserves the immutable load-time dataset commit.
+    assert get_predictor_provenance(predictor).data_source_commit == original_commit
+
+    # 2. collect_model_provenance MUST NOT silently rebind to the changed SOURCE_COMMIT
+    # (whether data_dir is passed explicitly or defaulted via predictor.data_dir)!
+    with pytest.raises(ModelProvenanceMismatchError, match="data_source_commit|SOURCE_COMMIT"):
+        collect_model_provenance(predictor.models_dir, predictor=predictor, data_dir=tmp_data)
+    with pytest.raises(ModelProvenanceMismatchError, match="data_source_commit|SOURCE_COMMIT"):
+        collect_model_provenance(predictor.models_dir, predictor=predictor)
+
+    # Matching explicit overrides with data_dir=None verify and return the original bound provenance.
+    assert (
+        collect_model_provenance(
+            predictor.models_dir,
+            predictor=predictor,
+            data_dir=None,
+            data_source_commit=original_commit,
+            latest_historical_fight_date=orig_prov.latest_historical_fight_date,
+            predictor_as_of_date=orig_prov.predictor_as_of_date,
+        )
+        == orig_prov
+    )
+
+    # 3. Conflicting explicit provenance overrides against a bound predictor MUST be rejected.
+    with pytest.raises(ModelProvenanceMismatchError, match="data_source_commit"):
+        collect_model_provenance(
+            predictor.models_dir,
+            predictor=predictor,
+            data_dir=None,
+            data_source_commit=new_commit,
+        )
+    with pytest.raises(ModelProvenanceMismatchError, match="latest_historical_fight_date"):
+        collect_model_provenance(
+            predictor.models_dir,
+            predictor=predictor,
+            data_dir=None,
+            latest_historical_fight_date="2020-01-01",
+        )
+    with pytest.raises(ModelProvenanceMismatchError, match="predictor_as_of_date"):
+        collect_model_provenance(
+            predictor.models_dir,
+            predictor=predictor,
+            data_dir=None,
+            predictor_as_of_date="2020-01-02",
+        )
+    with pytest.raises(ModelProvenanceMismatchError, match="model_trained_at_utc"):
+        collect_model_provenance(
+            predictor.models_dir,
+            predictor=predictor,
+            data_dir=None,
+            model_trained_at_utc="2026-12-16T00:00:00+00:00",
+        )
+    with pytest.raises(ModelProvenanceMismatchError, match="model_type"):
+        collect_model_provenance(
+            predictor.models_dir,
+            predictor=predictor,
+            data_dir=None,
+            model_type="xgboost",
+        )
+    with pytest.raises(ModelProvenanceMismatchError, match="model_version"):
+        collect_model_provenance(
+            predictor.models_dir,
+            predictor=predictor,
+            data_dir=None,
+            model_version="9.9",
+        )
+    with pytest.raises(ModelProvenanceMismatchError, match="app_git_revision"):
+        collect_model_provenance(
+            predictor.models_dir,
+            predictor=predictor,
+            data_dir=None,
+            app_git_revision="0" * 40,
+        )
+
+    # Model artifact drift detection still fires alongside bound dataset protection.
+    tmp_models = tmp_path / "models_drift_p1"
+    tmp_models.mkdir()
+    for fname in ("model.joblib", "method_model.joblib", "round_split.json", "model_metadata.json"):
+        shutil.copy2(MODELS_DIR / fname, tmp_models / fname)
+    p_both = Predictor(model_path=tmp_models / "model.joblib", data_dir=tmp_data)
+    (tmp_models / "round_split.json").write_text(
+        json.dumps({"3": [0.5, 0.3, 0.2], "5": [0.35, 0.25, 0.2, 0.1, 0.1]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ModelProvenanceMismatchError, match="round_split.json"):
+        collect_model_provenance(tmp_models, predictor=p_both, data_dir=tmp_data)
+    with pytest.raises(ModelProvenanceMismatchError, match="round_split.json"):
+        get_predictor_provenance(p_both, verify_disk=True)
+
+    # 4. Standalone collection (no predictor) still reads the changed temporary directory cleanly.
+    standalone = collect_model_provenance(
+        predictor.models_dir,
+        data_dir=tmp_data,
+        predictor_as_of_date=orig_prov.predictor_as_of_date,
+    )
+    assert standalone.data_source_commit == new_commit
+
+    # 5. A newly loaded Predictor establishes a legitimate binding to the updated dataset directory.
+    reloaded = Predictor(data_dir=tmp_data)
+    reloaded_prov = get_predictor_provenance(reloaded)
+    assert reloaded_prov.data_source_commit == new_commit
+    assert (
+        collect_model_provenance(reloaded.models_dir, predictor=reloaded, data_dir=tmp_data)
+        == reloaded_prov
+    )
+
+
+def _create_genuine_v1_database(db_path: Path, *, seed_forecasts: list[dict]) -> None:
+    """Create a genuine v1 ledger database matching commit 8b82b9f schema & triggers."""
+    clock = SteppableClock(datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc))
+    ledger = ForecastLedger(db_path, clock=clock)
+    ledger.initialize()
+
+    # Downgrade schema triggers and version markers to genuine v1 (commit 8b82b9f).
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("DROP TRIGGER trg_events_validate_insert")
+        conn.execute("DROP TRIGGER trg_matchups_validate_insert")
+        conn.execute("DROP TRIGGER trg_forecasts_validate_insert")
+        conn.execute("DROP TRIGGER trg_outcomes_validate_insert")
+        conn.execute(
+            """
+            CREATE TRIGGER trg_forecasts_validate_insert
+            BEFORE INSERT ON forecasts
+            BEGIN
+                SELECT CASE
+                    WHEN NEW.supersedes_forecast_id IS NULL AND NEW.revision_number <> 1
+                    THEN RAISE(ABORT, 'root forecast revision must have revision_number = 1')
+                END;
+            END
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER trg_outcomes_validate_insert
+            BEFORE INSERT ON outcomes
+            BEGIN
+                SELECT CASE
+                    WHEN NEW.supersedes_outcome_id IS NULL AND NEW.revision_number <> 1
+                    THEN RAISE(ABORT, 'root outcome revision must have revision_number = 1')
+                END;
+            END
+            """
+        )
+
+        for row in seed_forecasts:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO events (
+                    event_id, event_name, scheduled_date, event_start_utc, event_source_ref, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row["event_id"],
+                    row["event_name"],
+                    row["scheduled_date"],
+                    row.get("event_start_utc"),
+                    row.get("event_source_ref"),
+                    row["recorded_at_utc"],
+                ),
+            )
+            c1, c2 = sorted((row["fighter_a_id"], row["fighter_b_id"]))
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO matchups (
+                    matchup_id, event_id, canonical_fighter_1_id, canonical_fighter_2_id, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (row["matchup_id"], row["event_id"], c1, c2, row["recorded_at_utc"]),
+            )
+            conn.execute(
+                """
+                INSERT INTO forecasts (
+                    forecast_id, forecast_format_version, recorded_at_utc,
+                    event_id, event_name, scheduled_date, event_start_utc, event_source_ref,
+                    matchup_id, fighter_a_id, fighter_b_id, fighter_a_name, fighter_b_name, original_orientation,
+                    fighter_a_resolution_status, fighter_b_resolution_status,
+                    fighter_a_resolution_reason, fighter_b_resolution_reason,
+                    fighter_a_prior_fights, fighter_b_prior_fights,
+                    fighter_a_history_cohort, fighter_b_history_cohort, matchup_cohort,
+                    weight_class, canonical_weight_class, scheduled_rounds, is_title,
+                    prob_a, prob_b,
+                    method_overall_ko_tko, method_overall_sub, method_overall_dec,
+                    joint_a_ko_tko, joint_a_sub, joint_a_dec,
+                    joint_b_ko_tko, joint_b_sub, joint_b_dec,
+                    given_a_ko_tko, given_a_sub, given_a_dec,
+                    given_b_ko_tko, given_b_sub, given_b_dec,
+                    round_distance_prob, round_probs_json,
+                    data_source_commit, latest_historical_fight_date, predictor_as_of_date,
+                    model_trained_at_utc, model_artifact_fingerprint, model_artifact_manifest_json,
+                    model_type, model_version, app_git_revision,
+                    eligibility_status, exclusion_reason, eligibility_cutoff_utc, eligibility_cutoff_source,
+                    is_historical_replay,
+                    revision_number, supersedes_forecast_id, dedup_fingerprint
+                ) VALUES (
+                    ?, '1.0', ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?,
+                    'exact', 'exact',
+                    'Exact match', 'Exact match',
+                    10, 8,
+                    'known_with_history', 'known_with_history', 'known_with_history',
+                    'Lightweight', 'Lightweight', 5, 1,
+                    ?, ?,
+                    ?, ?, ?,
+                    NULL, NULL, NULL,
+                    NULL, NULL, NULL,
+                    ?, ?, ?,
+                    ?, ?, ?,
+                    NULL, NULL,
+                    '32a944381ee622963a979cc40fa6a9c12d401f4e', '2026-12-12', '2026-12-13',
+                    ?, ?, ?,
+                    'logistic_regression', '1.0', '8b82b9f2bb65df3b9620f8a448587e60dc2b0ffc',
+                    ?, ?, '2026-12-19T00:00:00+00:00', 'scheduled_date_prev_day_00_utc',
+                    0,
+                    1, NULL, ?
+                )
+                """,
+                (
+                    row["forecast_id"],
+                    row["recorded_at_utc"],
+                    row["event_id"],
+                    row["event_name"],
+                    row["scheduled_date"],
+                    row.get("event_start_utc"),
+                    row.get("event_source_ref"),
+                    row["matchup_id"],
+                    row["fighter_a_id"],
+                    row["fighter_b_id"],
+                    row["fighter_a_name"],
+                    row["fighter_b_name"],
+                    "canonical" if row["fighter_a_id"] < row["fighter_b_id"] else "reversed",
+                    row["prob_a"],
+                    row["prob_b"],
+                    row.get("method_overall_ko_tko"),
+                    row.get("method_overall_sub"),
+                    row.get("method_overall_dec"),
+                    row.get("given_a_ko_tko"),
+                    row.get("given_a_sub"),
+                    row.get("given_a_dec"),
+                    row.get("given_b_ko_tko"),
+                    row.get("given_b_sub"),
+                    row.get("given_b_dec"),
+                    row["model_trained_at_utc"],
+                    "a" * 64,
+                    row["model_artifact_manifest_json"],
+                    row["eligibility_status"],
+                    row.get("exclusion_reason"),
+                    row["dedup_fingerprint"],
+                ),
+            )
+
+        conn.execute("UPDATE schema_meta SET schema_version = 1 WHERE id = 1")
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _base_v1_forecast_row(forecast_id: str, matchup_suffix: str) -> dict:
+    ev_id = derive_event_id("2026-12-20", "UFC Legacy V1", "UFC_Legacy_V1")
+    fa = f"f_a_{matchup_suffix}"
+    fb = f"f_b_{matchup_suffix}"
+    return {
+        "forecast_id": forecast_id,
+        "recorded_at_utc": "2026-12-16T12:00:00+00:00",
+        "event_id": ev_id,
+        "event_name": "UFC Legacy V1",
+        "scheduled_date": "2026-12-20",
+        "event_source_ref": "UFC_Legacy_V1",
+        "matchup_id": derive_matchup_id(ev_id, fa, fb),
+        "fighter_a_id": fa,
+        "fighter_b_id": fb,
+        "fighter_a_name": f"Fighter A {matchup_suffix}",
+        "fighter_b_name": f"Fighter B {matchup_suffix}",
+        "prob_a": 0.6,
+        "prob_b": 0.4,
+        "model_trained_at_utc": "2026-12-15T05:53:28+00:00",
+        "model_artifact_manifest_json": _sample_provenance().manifest_json(),
+        "eligibility_status": "prospective_eligible",
+        "exclusion_reason": None,
+        "dedup_fingerprint": "f" * 64,
+    }
+
+
+@pytest.mark.parametrize(
+    "case_name,mutator,expected_reason_fragment",
+    [
+        (
+            "empty_manifest",
+            lambda r: r.update({"model_artifact_manifest_json": "[]"}),
+            "manifest",
+        ),
+        (
+            "impossible_training_chronology",
+            lambda r: r.update({"model_trained_at_utc": "2025-06-01T00:00:00+00:00"}),
+            "model_trained_before_historical_data_cutoff",
+        ),
+        (
+            "contradictory_conditional_overall_without_joint",
+            lambda r: r.update({
+                "method_overall_ko_tko": 0.10,
+                "method_overall_sub": 0.10,
+                "method_overall_dec": 0.80,
+                "given_a_ko_tko": 0.25,
+                "given_a_sub": 0.45,
+                "given_a_dec": 0.30,
+                "given_b_ko_tko": 0.50,
+                "given_b_sub": 0.15,
+                "given_b_dec": 0.35,
+            }),
+            "method_overall",
+        ),
+    ],
+)
+def test_p2_v1_to_v2_migration_rejects_invalid_prospective_forecasts_and_rolls_back(
+    tmp_path: Path,
+    case_name: str,
+    mutator,
+    expected_reason_fragment: str,
+):
+    """P2: Invalid v1 prospective forecasts must block migration with actionable diagnostics and full rollback."""
+    db_path = tmp_path / f"v1_invalid_{case_name}.sqlite3"
+    bad_fid = f"fc_bad_{case_name}"
+    row = _base_v1_forecast_row(bad_fid, case_name)
+    mutator(row)
+    _create_genuine_v1_database(db_path, seed_forecasts=[row])
+
+    # Capture original v1 state before attempted migration.
+    before_conn = sqlite3.connect(db_path)
+    try:
+        before_triggers = sorted(
+            r[0] for r in before_conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall()
+        )
+        before_rows = before_conn.execute("SELECT * FROM forecasts").fetchall()
+    finally:
+        before_conn.close()
+
+    with pytest.raises(SchemaVersionError) as exc_info:
+        ForecastLedger(db_path).initialize()
+
+    msg = str(exc_info.value)
+    assert bad_fid in msg
+    assert expected_reason_fragment in msg
+
+    # Verify full rollback: schema version, triggers, and records are untouched.
+    after_conn = sqlite3.connect(db_path)
+    try:
+        assert after_conn.execute("SELECT schema_version FROM schema_meta").fetchone()[0] == 1
+        assert after_conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        after_triggers = sorted(
+            r[0] for r in after_conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall()
+        )
+        assert after_triggers == before_triggers
+        assert after_conn.execute("SELECT * FROM forecasts").fetchall() == before_rows
+    finally:
+        after_conn.close()
+
+
+def test_p2_v1_to_v2_migration_multi_violation_diagnostics_and_outcome_preservation(tmp_path: Path):
+    """P2: Multiple invalid v1 forecasts are all reported together; valid forecasts and outcomes remain intact."""
+    db_path = tmp_path / "v1_multi_bad.sqlite3"
+    valid_row = _base_v1_forecast_row("fc_valid_keep", "keep")
+    bad_empty = _base_v1_forecast_row("fc_bad_1_empty", "bad1")
+    bad_empty["model_artifact_manifest_json"] = "[]"
+    bad_chrono = _base_v1_forecast_row("fc_bad_2_chrono", "bad2")
+    bad_chrono["model_trained_at_utc"] = "2025-06-01T00:00:00+00:00"
+    bad_cond = _base_v1_forecast_row("fc_bad_3_cond", "bad3")
+    bad_cond.update({
+        "method_overall_ko_tko": 0.10,
+        "method_overall_sub": 0.10,
+        "method_overall_dec": 0.80,
+        "given_a_ko_tko": 0.25,
+        "given_a_sub": 0.45,
+        "given_a_dec": 0.30,
+        "given_b_ko_tko": 0.50,
+        "given_b_sub": 0.15,
+        "given_b_dec": 0.35,
+    })
+
+    _create_genuine_v1_database(db_path, seed_forecasts=[valid_row, bad_empty, bad_chrono, bad_cond])
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO outcomes (
+                outcome_id, matchup_id, recorded_at_utc, outcome_status, winner_fighter_id,
+                source_ref, revision_number, supersedes_outcome_id, dedup_fingerprint
+            ) VALUES ('oc_valid_keep', ?, '2026-12-21T00:00:00+00:00', 'win', ?,
+                      'ufcstats:keep', 1, NULL, ?)
+            """,
+            (valid_row["matchup_id"], valid_row["fighter_a_id"], "5" * 64),
+        )
+        conn.commit()
+        before_outcomes = conn.execute("SELECT * FROM outcomes").fetchall()
+        before_forecasts = conn.execute("SELECT * FROM forecasts").fetchall()
+    finally:
+        conn.close()
+
+    with pytest.raises(SchemaVersionError) as exc_info:
+        ForecastLedger(db_path).initialize()
+
+    msg = str(exc_info.value)
+    assert "fc_bad_1_empty" in msg
+    assert "fc_bad_2_chrono" in msg
+    assert "fc_bad_3_cond" in msg
+    assert "fc_valid_keep" not in msg
+
+    conn_after = sqlite3.connect(db_path)
+    try:
+        assert conn_after.execute("SELECT schema_version FROM schema_meta").fetchone()[0] == 1
+        assert conn_after.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn_after.execute("SELECT * FROM forecasts").fetchall() == before_forecasts
+        assert conn_after.execute("SELECT * FROM outcomes").fetchall() == before_outcomes
+    finally:
+        conn_after.close()
+
+
+def test_p2_v1_to_v2_valid_migration_preserves_excluded_rows_and_idempotent_retries(tmp_path: Path):
+    """P2: Valid v1 databases (incl. already-excluded 2025-trained rows) migrate cleanly and preserve idempotent retries."""
+    db_path = tmp_path / "v1_valid_retry.sqlite3"
+    clock = SteppableClock(datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc))
+    ledger = ForecastLedger(db_path, clock=clock)
+    ledger.initialize()
+
+    # Record a genuine valid prospective forecast + outcome, plus an already-excluded forecast (late, 2025 train ts).
+    valid_sub = _sample_submission(
+        event=EventRef("UFC Valid V1", "2026-12-20", event_source_ref="UFC_Valid_V1"),
+    )
+    fr_valid = ledger.record_forecast(valid_sub)
+    assert fr_valid.record.eligibility_status is EligibilityStatus.PROSPECTIVE_ELIGIBLE
+
+    clock_late = SteppableClock(datetime(2026, 12, 20, 10, 0, 0, tzinfo=timezone.utc))
+    ledger_late = ForecastLedger(db_path, clock=clock_late)
+    excl_sub = _sample_submission(
+        event=EventRef("UFC Valid V1", "2026-12-20", event_source_ref="UFC_Valid_V1"),
+        fighter_a=FighterEntry("f_010", "Late A", ResolutionStatus.EXACT, 5),
+        fighter_b=FighterEntry("f_011", "Late B", ResolutionStatus.EXACT, 5),
+        provenance=_sample_provenance(model_trained_at_utc="2025-06-01T00:00:00+00:00"),
+    )
+    fr_excl = ledger_late.record_forecast(excl_sub)
+    assert fr_excl.record.eligibility_status is EligibilityStatus.EXCLUDED
+
+    oc = ledger.record_outcome(
+        OutcomeSubmission(
+            matchup_id=fr_valid.record.matchup_id,
+            outcome_status=OutcomeStatus.WIN,
+            winner_fighter_id=fr_valid.record.fighter_a_id,
+            outcome_method="SUB",
+            end_round=2,
+            source_ref="ufcstats:v1_valid",
+        )
+    )
+
+    # Downgrade schema triggers/version to genuine v1.
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("DROP TRIGGER trg_events_validate_insert")
+        conn.execute("DROP TRIGGER trg_matchups_validate_insert")
+        conn.execute("UPDATE schema_meta SET schema_version = 1 WHERE id = 1")
+        conn.execute("PRAGMA user_version = 1")
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Migrate cleanly to v2.
+    migrated = ForecastLedger(db_path, clock=SteppableClock(datetime(2026, 12, 17, 12, 0, 0, tzinfo=timezone.utc)))
+    assert migrated.initialize() == SCHEMA_VERSION
+    assert migrated.schema_version() == SCHEMA_VERSION
+    assert migrated.get_forecast(fr_valid.record.forecast_id) == fr_valid.record
+    assert migrated.get_forecast(fr_excl.record.forecast_id) == fr_excl.record
+    assert migrated.get_outcome(oc.record.outcome_id) == oc.record
+
+    # Idempotent retry of the migrated forecast after upgrade preserves original forecast_id and timestamp!
+    retry = migrated.record_forecast(valid_sub)
+    assert retry.created is False and retry.deduplicated is True
+    assert retry.record.forecast_id == fr_valid.record.forecast_id
+    assert retry.record.recorded_at_utc == fr_valid.record.recorded_at_utc
+    assert len(migrated.get_matchup_forecasts(fr_valid.record.matchup_id)) == 1

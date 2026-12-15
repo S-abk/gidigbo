@@ -2162,9 +2162,126 @@ class ForecastLedger:
             )
         return meta_version
 
+    def _validate_existing_forecasts_for_v2_migration(self, conn: sqlite3.Connection) -> None:
+        """Validate existing v1 forecasts against v2 integrity and eligibility rules before upgrading.
+
+        Reuses ``_validate_forecast_payload`` and ``_evaluate_forecast_eligibility`` so no
+        invalid legacy forecast can silently retain prospective eligibility after migration.
+        Historical rows are never rewritten or deleted; any violation aborts the migration
+        transaction with actionable diagnostics naming all affected forecast IDs and reasons.
+        """
+        rows = conn.execute(
+            "SELECT * FROM forecasts ORDER BY recorded_at_utc ASC, forecast_id ASC"
+        ).fetchall()
+        violations: list[str] = []
+
+        for row in rows:
+            fid = str(row["forecast_id"])
+            stored_elig = str(row["eligibility_status"])
+            try:
+                raw_manifest = json.loads(row["model_artifact_manifest_json"])
+                if not isinstance(raw_manifest, list):
+                    raise ForecastValidationError("model_artifact_manifest_json must decode to a JSON array")
+                manifest_entries: list[ArtifactDigest] = []
+                for item in raw_manifest:
+                    if not isinstance(item, Mapping):
+                        raise ForecastValidationError("Artifact manifest entry must be a JSON object")
+                    manifest_entries.append(
+                        ArtifactDigest(
+                            name=item.get("name"),  # type: ignore[arg-type]
+                            present=item.get("present"),  # type: ignore[arg-type]
+                            size_bytes=item.get("size_bytes"),  # type: ignore[arg-type]
+                            sha256=item.get("sha256"),  # type: ignore[arg-type]
+                        )
+                    )
+                validated_manifest = validate_artifact_manifest(tuple(manifest_entries))
+
+                rec = self._row_to_forecast(row)
+                sub = ForecastSubmission(
+                    event=EventRef(
+                        event_name=rec.event_name,
+                        scheduled_date=rec.scheduled_date,
+                        event_start_utc=rec.event_start_utc,
+                        event_source_ref=rec.event_source_ref,
+                        event_id=rec.event_id,
+                    ),
+                    fighter_a=FighterEntry(
+                        fighter_id=rec.fighter_a_id,
+                        display_name=rec.fighter_a_name,
+                        resolution_status=rec.fighter_a_resolution_status,
+                        prior_fights=rec.fighter_a_prior_fights,
+                        resolution_reason=rec.fighter_a_resolution_reason,
+                    ),
+                    fighter_b=FighterEntry(
+                        fighter_id=rec.fighter_b_id,
+                        display_name=rec.fighter_b_name,
+                        resolution_status=rec.fighter_b_resolution_status,
+                        prior_fights=rec.fighter_b_prior_fights,
+                        resolution_reason=rec.fighter_b_resolution_reason,
+                    ),
+                    context=BoutContext(
+                        weight_class=rec.weight_class,
+                        scheduled_rounds=rec.scheduled_rounds,
+                        is_title=rec.is_title,
+                    ),
+                    prob_a=rec.prob_a,
+                    prob_b=rec.prob_b,
+                    provenance=ModelProvenance(
+                        model_artifact_fingerprint=rec.model_artifact_fingerprint,
+                        artifacts=validated_manifest,
+                        model_type=rec.model_type,
+                        model_version=rec.model_version,
+                        data_source_commit=rec.data_source_commit,
+                        latest_historical_fight_date=rec.latest_historical_fight_date,
+                        predictor_as_of_date=rec.predictor_as_of_date,
+                        model_trained_at_utc=rec.model_trained_at_utc,
+                        app_git_revision=rec.app_git_revision,
+                    ),
+                    method_overall=rec.method_overall,
+                    joint_a=rec.joint_a,
+                    joint_b=rec.joint_b,
+                    given_a_wins=rec.given_a_wins,
+                    given_b_wins=rec.given_b_wins,
+                    round_distance_prob=rec.round_distance_prob,
+                    round_probs=rec.round_probs,
+                    is_historical_replay=rec.is_historical_replay,
+                )
+
+                payload = _validate_forecast_payload(sub)
+                recorded_dt = _validate_aware_utc_datetime(rec.recorded_at_utc, "recorded_at_utc")
+                expected_status, expected_reason, _ = _evaluate_forecast_eligibility(payload, recorded_dt)
+                if (
+                    rec.eligibility_status is EligibilityStatus.PROSPECTIVE_ELIGIBLE
+                    and expected_status is not EligibilityStatus.PROSPECTIVE_ELIGIBLE
+                ):
+                    violations.append(
+                        f"{fid}: stored as 'prospective_eligible' but excluded under v2 rules ({expected_reason})"
+                    )
+            except (
+                ForecastValidationError,
+                ModelProvenanceError,
+                KeyError,
+                TypeError,
+                ValueError,
+                json.JSONDecodeError,
+            ) as exc:
+                kind = "prospective" if stored_elig == EligibilityStatus.PROSPECTIVE_ELIGIBLE.value else "historical"
+                violations.append(f"{fid}: invalid {kind} forecast ({exc})")
+
+        if violations:
+            detail = "; ".join(violations)
+            raise SchemaVersionError(
+                f"Cannot migrate v1 database at {self._db_path} to v2: "
+                f"{len(violations)} forecast record(s) fail v2 integrity/eligibility validation "
+                f"(historical records are immutable and were not modified): {detail}"
+            )
+
     def _migrate_v1_to_v2(self, conn: sqlite3.Connection, now_iso: str) -> None:
         """Atomically upgrade a validated v1 ledger database to v2 without mutating historical records."""
-        # Verify any existing opponent_replaced outcomes with replacement_matchup_id satisfy v2 invariants.
+        # 1. Verify existing historical forecasts satisfy v2 integrity and prospective eligibility rules.
+        self._validate_existing_forecasts_for_v2_migration(conn)
+
+        # 2. Verify any existing opponent_replaced outcomes with replacement_matchup_id satisfy v2 invariants.
         invalid_repl = conn.execute(
             """
             SELECT o.outcome_id

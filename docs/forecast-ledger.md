@@ -31,11 +31,21 @@ historical backtests or silent overwrites.
   database is a safe no-op that verifies all tables and integrity triggers remain intact.
   - **v1 → v2 migration:** Existing initialized v1 databases are detected explicitly.
     Direct read/write operations on an un-migrated v1 database raise `SchemaVersionError`
-    instructing callers to run `initialize()`. Calling `initialize()` validates existing
-    rows and triggers inside a single `BEGIN IMMEDIATE` transaction, upgrades the
-    `BEFORE INSERT` anti-replace and replacement-matchup triggers, and updates
-    `schema_meta` and `PRAGMA user_version` to `2` without mutating any historical
-    `events`, `matchups`, `forecasts`, or `outcomes` rows.
+    instructing callers to run `initialize()`. Calling `initialize()` runs inside a single
+    `BEGIN IMMEDIATE` transaction that:
+    1. Validates every existing historical forecast using the current v2 payload and
+       eligibility rules (`_validate_forecast_payload` and `_evaluate_forecast_eligibility`)
+       plus existing `outcomes.replacement_matchup_id` links.
+    2. **Rejects migration** with an actionable `SchemaVersionError` naming every affected
+       `forecast_id` and violation reason if any invalid historical forecast would
+       otherwise fail v2 structural checks or retain `prospective_eligible` status (for
+       example, empty/malformed manifests, impossible training-vs-cutoff chronology, or
+       contradictory conditional/overall probabilities). Existing immutable rows are never
+       silently rewritten or deleted; on rejection, the transaction rolls back completely,
+       preserving schema version `1`, v1 triggers, forecasts, and outcomes intact.
+    3. On clean validation, upgrades the `BEFORE INSERT` anti-replace and
+       replacement-matchup triggers and bumps `schema_meta` and `PRAGMA user_version` to
+       `2` while preserving all historical records and post-migration idempotent retries.
 - **Forward-version safety:** Opening or initializing a database whose `schema_version`
   or `PRAGMA user_version` exceeds `SCHEMA_VERSION` (`2`) fails loudly with
   `UnsupportedSchemaVersionError` without modifying the file. Calling read or write
@@ -279,27 +289,38 @@ Each artifact is encoded into SHA-256 with a versioned domain header
 A present file containing literal bytes such as `b"missing"` can never collide with an
 absent optional file, and filenames can never bleed into file content.
 
-### Load-Time Binding Lifecycle (for Future Integration)
-1. **Single-read load binding (`Predictor.__init__`):** When `Predictor(model_path=..., data_dir=...)`
-   loads artifacts from `model_path.parent`, `load_model_artifacts_snapshot` reads the
-   relevant artifact files into memory once and computes `(artifact_fingerprint, artifact_manifest)`
-   from those **exact bytes** before deserializing `model.joblib`, `method_model.joblib`,
-   `round_split.json`, and `model_metadata.json`. This eliminates TOCTOU drift during load
-   and binds `predictor.artifact_fingerprint`, `predictor.artifact_manifest`, and immutable
-   `predictor.provenance` directly to the in-memory model.
-2. **Drift detection, never silent rebinding:**
-   - Call `get_predictor_provenance(predictor, verify_disk=True)` before recording forecasts
-     (or `collect_model_provenance(models_dir, predictor=predictor)`). If any tracked
-     artifact on disk—including `model.joblib`, `method_model.joblib`, `round_split.json`,
-     or `model_metadata.json`—changed content, was added, or was removed (even while
-     keeping identical filenames and component presence), both calls raise
-     `ModelProvenanceMismatchError` identifying the exact changed file(s) instead of
-     silently attributing the old loaded `Predictor` to the new disk fingerprint.
-   - To record forecasts from updated artifacts, callers must instantiate a **new**
-     `Predictor` from disk so predictions and provenance come from the same loaded bytes.
-   - `get_predictor_provenance(predictor, verify_disk=False)` always returns the original
-     immutable load-time binding if a caller needs to inspect what the loaded instance
-     originally came from without re-hashing disk.
+### Load-Time Binding vs. Standalone Artifact Collection
+Gidigbo distinguishes two explicit provenance modes:
+
+1. **Load-time bound predictor provenance (preferred whenever a `Predictor` is loaded):**
+   - `Predictor(model_path=..., data_dir=...)` reads the artifact tuple once from
+     `model_path.parent` via `load_model_artifacts_snapshot`, hashes those **exact
+     in-memory bytes** before deserializing `model.joblib`, `method_model.joblib`,
+     `round_split.json`, and `model_metadata.json`, and binds immutable
+     `predictor.models_dir`, `predictor.data_dir`, `predictor.artifact_fingerprint`,
+     `predictor.artifact_manifest`, and `predictor.provenance` (including the load-time
+     `data_source_commit`, `latest_historical_fight_date`, and `predictor_as_of_date`).
+   - `get_predictor_provenance(predictor, verify_disk=True)` verifies on-disk model
+     artifacts in `models_dir` and live predictor state against that load-time binding,
+     and returns the immutable load-time `ModelProvenance`—preserving the predictor's
+     original dataset commit even if `SOURCE_COMMIT` changes on disk afterward.
+     Passing `verify_disk=False` returns the load-time binding without re-hashing disk.
+   - `collect_model_provenance(models_dir, predictor=predictor, ...)` verifies both model
+     artifacts in `models_dir` and dataset/metadata attribution (`data_dir`, defaulting to
+     `predictor.data_dir`, plus any explicit overrides such as `data_source_commit`,
+     `latest_historical_fight_date`, `predictor_as_of_date`, `model_trained_at_utc`,
+     `model_type`, `model_version`, or `app_git_revision`) against the bound predictor.
+     Any model drift, changed on-disk `SOURCE_COMMIT`, or conflicting override raises
+     `ModelProvenanceMismatchError`; when everything matches, the existing immutable
+     `predictor.provenance` is returned directly without rebinding.
+   - To record forecasts from updated model artifacts or a refreshed processed dataset,
+     callers must instantiate a **new** `Predictor` so in-memory predictions and
+     bound provenance come from the same loaded files.
+
+2. **Standalone artifact collection (`collect_model_provenance` with `predictor=None`):**
+   - Used for offline inspection, auditing, or CLI/tooling checks when no `Predictor`
+     instance is loaded. Reads `models_dir` and `data_dir` (default `PROCESSED_DIR`) from
+     disk, validates manifest/chronology rules, and constructs a fresh `ModelProvenance`.
 
 ---
 

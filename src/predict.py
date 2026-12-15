@@ -141,6 +141,11 @@ class Predictor:
         return self._models_dir
 
     @property
+    def data_dir(self) -> Path:
+        """Processed dataset directory from which this predictor's histories were loaded."""
+        return self._data_dir
+
+    @property
     def artifact_fingerprint(self) -> str:
         """Load-time SHA-256 fingerprint bound to the exact artifact bytes deserialized into memory."""
         return self._artifact_fingerprint

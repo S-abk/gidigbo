@@ -28,6 +28,7 @@ DEFAULT_MODEL_FORMAT_VERSION: str = "1.0"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _CHUNK_SIZE = 65536
+_UNSET: Any = object()
 
 
 class ModelProvenanceError(ValueError):
@@ -724,11 +725,138 @@ def _check_predictor_matches_disk(
         )
 
 
+def _check_predictor_live_data_matches_bounds(
+    predictor: Any,
+    *,
+    expected_latest: str | None,
+    expected_as_of: str | None,
+    expected_model_type: str | None,
+) -> None:
+    """Verify in-memory predictor data/model metadata agrees with expected provenance bounds."""
+    appearances = getattr(predictor, "appearances", None)
+    if expected_latest is not None and appearances is not None and len(appearances) > 0:
+        live_latest = str(appearances["event_date"].max().date())
+        if live_latest != expected_latest:
+            raise ModelProvenanceMismatchError(
+                f"latest_historical_fight_date ({expected_latest!r}) disagrees with loaded predictor "
+                f"appearances max date ({live_latest!r})"
+            )
+
+    as_of_val = getattr(predictor, "as_of", None)
+    if expected_as_of is not None and as_of_val is not None:
+        live_as_of = str(as_of_val.date()) if hasattr(as_of_val, "date") else str(as_of_val)
+        if live_as_of != expected_as_of:
+            raise ModelProvenanceMismatchError(
+                f"predictor_as_of_date ({expected_as_of!r}) disagrees with loaded predictor "
+                f"as_of date ({live_as_of!r})"
+            )
+
+    loaded_kind = getattr(getattr(predictor, "model", None), "kind", None)
+    if expected_model_type is not None and loaded_kind is not None and loaded_kind != expected_model_type:
+        raise ModelProvenanceMismatchError(
+            f"model_type ({expected_model_type!r}) disagrees with loaded predictor model.kind ({loaded_kind!r})"
+        )
+
+
+def _verify_bound_predictor_provenance_request(
+    bound_prov: ModelProvenance,
+    *,
+    predictor: Any,
+    data_dir: Path | str | None,
+    data_source_commit: str | None,
+    latest_historical_fight_date: date | str | None,
+    predictor_as_of_date: date | str | None,
+    model_trained_at_utc: datetime | str | None,
+    model_type: str | None,
+    model_version: str | None,
+    app_git_revision: str | None,
+) -> ModelProvenance:
+    """Verify disk dataset markers and explicit overrides against a bound predictor's provenance.
+
+    Never mutates or silently replaces the load-time bound provenance; raises
+    ``ModelProvenanceMismatchError`` on any conflicting marker or override and
+    returns the existing immutable ``bound_prov`` once verified.
+    """
+    _check_predictor_live_data_matches_bounds(
+        predictor,
+        expected_latest=bound_prov.latest_historical_fight_date,
+        expected_as_of=bound_prov.predictor_as_of_date,
+        expected_model_type=bound_prov.model_type,
+    )
+
+    if data_dir is not None:
+        disk_commit = _read_processed_source_commit(Path(data_dir))
+        if disk_commit is not None and disk_commit != bound_prov.data_source_commit:
+            raise ModelProvenanceMismatchError(
+                f"Loaded predictor data_source_commit ({bound_prov.data_source_commit!r}) disagrees with "
+                f"on-disk SOURCE_COMMIT in {Path(data_dir)} ({disk_commit!r}). "
+                "Reload Predictor from disk rather than rebinding an existing predictor to changed data."
+            )
+
+    if data_source_commit is not None:
+        override_commit = _require_non_empty_str(data_source_commit, "data_source_commit")
+        if override_commit != bound_prov.data_source_commit:
+            raise ModelProvenanceMismatchError(
+                f"Explicit data_source_commit ({override_commit!r}) contradicts bound predictor "
+                f"data_source_commit ({bound_prov.data_source_commit!r})"
+            )
+
+    if latest_historical_fight_date is not None:
+        override_latest = _validate_iso_date_str(latest_historical_fight_date, "latest_historical_fight_date")
+        if override_latest != bound_prov.latest_historical_fight_date:
+            raise ModelProvenanceMismatchError(
+                f"Explicit latest_historical_fight_date ({override_latest!r}) contradicts bound predictor "
+                f"latest_historical_fight_date ({bound_prov.latest_historical_fight_date!r})"
+            )
+
+    if predictor_as_of_date is not None:
+        override_as_of = _validate_iso_date_str(predictor_as_of_date, "predictor_as_of_date")
+        if override_as_of != bound_prov.predictor_as_of_date:
+            raise ModelProvenanceMismatchError(
+                f"Explicit predictor_as_of_date ({override_as_of!r}) contradicts bound predictor "
+                f"predictor_as_of_date ({bound_prov.predictor_as_of_date!r})"
+            )
+
+    if model_trained_at_utc is not None:
+        override_trained = _normalize_optional_utc_timestamp(model_trained_at_utc, "model_trained_at_utc")
+        if override_trained != bound_prov.model_trained_at_utc:
+            raise ModelProvenanceMismatchError(
+                f"Explicit model_trained_at_utc ({override_trained!r}) contradicts bound predictor "
+                f"model_trained_at_utc ({bound_prov.model_trained_at_utc!r})"
+            )
+
+    if model_type is not None:
+        override_type = _require_non_empty_str(model_type, "model_type")
+        if override_type != bound_prov.model_type:
+            raise ModelProvenanceMismatchError(
+                f"Explicit model_type ({override_type!r}) contradicts bound predictor "
+                f"model_type ({bound_prov.model_type!r})"
+            )
+
+    if model_version is not None:
+        override_version = _require_non_empty_str(model_version, "model_version")
+        if override_version != bound_prov.model_version:
+            raise ModelProvenanceMismatchError(
+                f"Explicit model_version ({override_version!r}) contradicts bound predictor "
+                f"model_version ({bound_prov.model_version!r})"
+            )
+
+    if app_git_revision is not None:
+        override_git = _require_non_empty_str(app_git_revision, "app_git_revision")
+        if override_git != bound_prov.app_git_revision:
+            raise ModelProvenanceMismatchError(
+                f"Explicit app_git_revision ({override_git!r}) contradicts bound predictor "
+                f"app_git_revision ({bound_prov.app_git_revision!r})"
+            )
+
+    return bound_prov
+
+
 def collect_model_provenance(
     models_dir: Path | str = MODELS_DIR,
     *,
     predictor: Any | None = None,
-    data_dir: Path | str | None = PROCESSED_DIR,
+    data_dir: Path | str | None = _UNSET,
     data_source_commit: str | None = None,
     latest_historical_fight_date: date | str | None = None,
     predictor_as_of_date: date | str | None = None,
@@ -741,12 +869,16 @@ def collect_model_provenance(
     artifacts: Sequence[str] = PREDICTION_ARTIFACTS,
     required_artifacts: Sequence[str] = REQUIRED_ARTIFACTS,
 ) -> ModelProvenance:
-    """Capture a validated, deterministic provenance snapshot from model artifacts.
+    """Capture or verify a deterministic provenance snapshot from model artifacts.
 
-    When ``predictor`` is passed, validates both the predictor's load-time bound
-    artifact fingerprint (when present) and its live component state against
-    ``models_dir`` so an already-loaded predictor is never silently attributed to
-    modified on-disk artifacts.
+    - **Standalone mode (``predictor is None``):** Hashes ``models_dir`` and reads
+      ``data_dir`` (default ``PROCESSED_DIR``) to construct a fresh ``ModelProvenance``.
+    - **Bound-predictor mode (``predictor is not None``):** Verifies both the
+      predictor's load-time model artifact binding and its load-time dataset/metadata
+      attribution against ``models_dir``, ``data_dir`` (defaulting to
+      ``predictor.data_dir``), and any explicit overrides. Any mismatch raises
+      ``ModelProvenanceMismatchError``; when consistent, the predictor's immutable
+      load-time ``ModelProvenance`` is returned directly without rebinding.
     """
     base_dir = Path(models_dir)
     raw_map, fingerprint, manifest = load_model_artifacts_snapshot(
@@ -759,6 +891,45 @@ def collect_model_provenance(
 
     if predictor is not None:
         _check_predictor_matches_disk(predictor, base_dir, fingerprint, manifest, metadata)
+        resolved_data_dir = getattr(predictor, "data_dir", PROCESSED_DIR) if data_dir is _UNSET else data_dir
+        bound_prov = getattr(predictor, "provenance", None)
+        if isinstance(bound_prov, ModelProvenance):
+            _validate_metadata_internal_chronology(metadata, bound_prov.model_trained_at_utc)
+            return _verify_bound_predictor_provenance_request(
+                bound_prov,
+                predictor=predictor,
+                data_dir=resolved_data_dir,
+                data_source_commit=data_source_commit,
+                latest_historical_fight_date=latest_historical_fight_date,
+                predictor_as_of_date=predictor_as_of_date,
+                model_trained_at_utc=model_trained_at_utc,
+                model_type=model_type,
+                model_version=model_version,
+                app_git_revision=app_git_revision,
+            )
+
+        # Unbound predictor fallback (e.g. test mock or predictor loaded without metadata/SOURCE_COMMIT):
+        # still reject explicit overrides that contradict the loaded predictor's in-memory state.
+        _check_predictor_live_data_matches_bounds(
+            predictor,
+            expected_latest=(
+                _validate_iso_date_str(latest_historical_fight_date, "latest_historical_fight_date")
+                if latest_historical_fight_date is not None
+                else None
+            ),
+            expected_as_of=(
+                _validate_iso_date_str(predictor_as_of_date, "predictor_as_of_date")
+                if predictor_as_of_date is not None
+                else None
+            ),
+            expected_model_type=(
+                _require_non_empty_str(model_type, "model_type")
+                if model_type is not None
+                else None
+            ),
+        )
+    else:
+        resolved_data_dir = PROCESSED_DIR if data_dir is _UNSET else data_dir
 
     return build_provenance_from_loaded_artifacts(
         fingerprint=fingerprint,
@@ -766,7 +937,7 @@ def collect_model_provenance(
         metadata_bytes=metadata_bytes,
         metadata_source_label=str(base_dir / "model_metadata.json"),
         predictor=predictor,
-        data_dir=data_dir,
+        data_dir=resolved_data_dir,
         data_source_commit=data_source_commit,
         latest_historical_fight_date=latest_historical_fight_date,
         predictor_as_of_date=predictor_as_of_date,
@@ -790,10 +961,11 @@ def get_predictor_provenance(
 ) -> ModelProvenance:
     """Return a loaded predictor's immutable load-time bound ``ModelProvenance``.
 
-    Never replaces the predictor's load-time binding with freshly hashed disk
-    provenance. When ``verify_disk=True`` (default), verifies that on-disk files
-    in ``models_dir`` (or ``predictor.models_dir``) still match the bound snapshot
-    and raises ``ModelProvenanceMismatchError`` if any artifact drifted.
+    Never replaces the predictor's load-time model or dataset binding with freshly
+    hashed disk values. When ``verify_disk=True`` (default), verifies that on-disk
+    model artifacts in ``models_dir`` (or ``predictor.models_dir``) and live
+    in-memory predictor state still match the bound snapshot, raising
+    ``ModelProvenanceMismatchError`` if model artifacts drifted.
     """
     bound_prov = getattr(predictor, "provenance", None)
     if not isinstance(bound_prov, ModelProvenance):
@@ -807,6 +979,13 @@ def get_predictor_provenance(
         raise ModelProvenanceMismatchError(
             "Predictor artifact_fingerprint disagrees with its bound provenance"
         )
+
+    _check_predictor_live_data_matches_bounds(
+        predictor,
+        expected_latest=bound_prov.latest_historical_fight_date,
+        expected_as_of=bound_prov.predictor_as_of_date,
+        expected_model_type=bound_prov.model_type,
+    )
 
     if verify_disk:
         target_dir = Path(models_dir) if models_dir is not None else getattr(predictor, "models_dir", None)
