@@ -1,0 +1,1699 @@
+"""Comprehensive regression, negative, concurrency, and integration tests for M5A.1.
+
+All tests use temporary SQLite databases exclusively and never modify committed
+model artifacts or touch data/local/.
+"""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta, timezone
+import json
+import math
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.config import MODELS_DIR, PROCESSED_DIR
+from src.forecast_ledger import (
+    DEFAULT_LEDGER_PATH,
+    FORECAST_FORMAT_VERSION,
+    PROBABILITY_TOLERANCE,
+    SCHEMA_VERSION,
+    ArtifactDigest,
+    BoutContext,
+    CutoffSource,
+    EligibilityStatus,
+    EventRef,
+    FighterCohort,
+    FighterEntry,
+    FighterOrientation,
+    ForecastLedger,
+    ForecastSubmission,
+    ForecastValidationError,
+    LedgerError,
+    LedgerNotInitializedError,
+    MatchupCohort,
+    MatchupNotFoundError,
+    ModelProvenance,
+    ModelProvenanceError,
+    ModelProvenanceMismatchError,
+    OutcomeStatus,
+    OutcomeSubmission,
+    OutcomeValidationError,
+    SchemaVersionError,
+    UnsupportedSchemaVersionError,
+    collect_model_provenance,
+    compute_artifact_fingerprint,
+    compute_eligibility_cutoff,
+    derive_event_id,
+    derive_matchup_id,
+    verify_model_provenance,
+)
+from src.identity import ResolutionStatus, resolve_card, resolve_fighter
+
+
+# ------------------------------------------------------------------ test fixtures & helpers
+class SteppableClock:
+    """Deterministic timezone-aware UTC clock for testing timestamps and retries."""
+
+    def __init__(self, start: datetime):
+        self.current = start
+
+    def __call__(self) -> datetime:
+        return self.current
+
+    def advance(self, **kwargs) -> datetime:
+        self.current = self.current + timedelta(**kwargs)
+        return self.current
+
+
+def _sample_provenance(
+    *,
+    fingerprint: str = "a" * 64,
+    data_source_commit: str = "32a944381ee622963a979cc40fa6a9c12d401f4e",
+    latest_historical_fight_date: str = "2026-12-12",
+    predictor_as_of_date: str = "2026-12-13",
+    model_trained_at_utc: str | None = "2026-12-15T05:53:28+00:00",
+    model_type: str = "logistic_regression",
+    model_version: str = "1.0",
+    app_git_revision: str | None = "ff15711e21714bccae61854a561c4cdea8fbedae",
+) -> ModelProvenance:
+    return ModelProvenance(
+        model_artifact_fingerprint=fingerprint,
+        artifacts=(
+            ArtifactDigest("model.joblib", True, 3715, "1" * 64),
+            ArtifactDigest("method_model.joblib", True, 4161, "2" * 64),
+            ArtifactDigest("round_split.json", True, 224, "3" * 64),
+            ArtifactDigest("model_metadata.json", True, 5075, "4" * 64),
+        ),
+        model_type=model_type,
+        model_version=model_version,
+        data_source_commit=data_source_commit,
+        latest_historical_fight_date=latest_historical_fight_date,
+        predictor_as_of_date=predictor_as_of_date,
+        model_trained_at_utc=model_trained_at_utc,
+        app_git_revision=app_git_revision,
+    )
+
+
+def _sample_submission(
+    *,
+    event: EventRef | None = None,
+    fighter_a: FighterEntry | None = None,
+    fighter_b: FighterEntry | None = None,
+    context: BoutContext | None = None,
+    prob_a: float = 0.625,
+    prob_b: float | None = None,
+    provenance: ModelProvenance | None = None,
+    include_method: bool = True,
+    include_rounds: bool = True,
+    is_historical_replay: bool = False,
+) -> ForecastSubmission:
+    ev = event or EventRef(
+        event_name="UFC 340: Makhachev vs. Topuria",
+        scheduled_date="2026-12-20",
+        event_start_utc=None,
+        event_source_ref="UFC 340",
+    )
+    fa = fighter_a or FighterEntry(
+        fighter_id="f_001_makhachev",
+        display_name="Islam Makhachev",
+        resolution_status=ResolutionStatus.EXACT,
+        prior_fights=16,
+        resolution_reason="Exact match to Islam Makhachev.",
+    )
+    fb = fighter_b or FighterEntry(
+        fighter_id="f_002_topuria",
+        display_name="Ilia Topuria",
+        resolution_status=ResolutionStatus.EXACT,
+        prior_fights=8,
+        resolution_reason="Exact match to Ilia Topuria.",
+    )
+    ctx = context or BoutContext(weight_class="Lightweight", scheduled_rounds=5, is_title=True)
+    pb = (1.0 - prob_a) if prob_b is None else prob_b
+    prov = provenance or _sample_provenance()
+
+    method_overall = None
+    joint_a = None
+    joint_b = None
+    given_a = None
+    given_b = None
+    round_distance = None
+    round_probs = None
+
+    if include_method:
+        given_a = {"KO/TKO": 0.25, "SUB": 0.45, "DEC": 0.30}
+        given_b = {"KO/TKO": 0.50, "SUB": 0.15, "DEC": 0.35}
+        joint_a = {m: prob_a * given_a[m] for m in ("KO/TKO", "SUB", "DEC")}
+        joint_b = {m: pb * given_b[m] for m in ("KO/TKO", "SUB", "DEC")}
+        method_overall = {m: joint_a[m] + joint_b[m] for m in ("KO/TKO", "SUB", "DEC")}
+        if include_rounds:
+            round_distance = method_overall["DEC"]
+            finish_prob = 1.0 - round_distance
+            if ctx.scheduled_rounds == 5:
+                weights = (0.36, 0.27, 0.17, 0.11, 0.09)
+            else:
+                weights = (0.52, 0.32, 0.16)
+            round_probs = tuple(finish_prob * w for w in weights)
+
+    return ForecastSubmission(
+        event=ev,
+        fighter_a=fa,
+        fighter_b=fb,
+        context=ctx,
+        prob_a=prob_a,
+        prob_b=pb,
+        provenance=prov,
+        method_overall=method_overall,
+        joint_a=joint_a,
+        joint_b=joint_b,
+        given_a_wins=given_a,
+        given_b_wins=given_b,
+        round_distance_prob=round_distance,
+        round_probs=round_probs,
+        is_historical_replay=is_historical_replay,
+    )
+
+
+def _init_ledger(tmp_path: Path, clock: SteppableClock | None = None, name: str = "ledger.sqlite3") -> ForecastLedger:
+    clk = clock or SteppableClock(datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc))
+    ledger = ForecastLedger(tmp_path / name, clock=clk)
+    ledger.initialize()
+    return ledger
+
+
+# ------------------------------------------------------------------ 1. opt-in, init, reopen, schema versions
+def test_no_import_time_or_instantiation_database_creation(tmp_path: Path):
+    """Importing modules or constructing ForecastLedger must create no files or directories."""
+    custom_db = tmp_path / "nested" / "dir" / "forecasts.sqlite3"
+    ledger = ForecastLedger(custom_db)
+    assert not custom_db.exists()
+    assert not custom_db.parent.exists()
+
+    with pytest.raises(LedgerNotInitializedError):
+        ledger.list_forecasts()
+    assert not custom_db.exists()
+
+    # Subprocess clean-import check verifying DEFAULT_LEDGER_PATH is untouched.
+    before_default = DEFAULT_LEDGER_PATH.exists()
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import src.model_provenance, src.forecast_ledger; "
+            "from src.forecast_ledger import DEFAULT_LEDGER_PATH, ForecastLedger; "
+            "ForecastLedger(DEFAULT_LEDGER_PATH)",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0
+    assert DEFAULT_LEDGER_PATH.exists() == before_default
+
+
+def test_initialize_repeatable_and_reopen_preserves_records(tmp_path: Path):
+    db_path = tmp_path / "sub" / "forecasts.sqlite3"
+    clock = SteppableClock(datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc))
+    ledger = ForecastLedger(db_path, clock=clock)
+    assert ledger.initialize() == SCHEMA_VERSION
+    assert db_path.is_file()
+    assert ledger.schema_version() == SCHEMA_VERSION
+
+    res = ledger.record_forecast(_sample_submission())
+    assert res.created is True
+
+    # Repeatable initialize() must preserve existing rows cleanly.
+    assert ledger.initialize() == SCHEMA_VERSION
+
+    # Reopen with a brand-new ForecastLedger instance.
+    reopened = ForecastLedger(db_path, clock=clock)
+    assert reopened.schema_version() == SCHEMA_VERSION
+    fetched = reopened.get_forecast(res.record.forecast_id)
+    assert fetched == res.record
+
+
+def test_reject_memory_path(tmp_path: Path):
+    with pytest.raises(LedgerError):
+        ForecastLedger(":memory:")
+
+
+def test_schema_version_handling_rejects_newer_and_corrupt_databases(tmp_path: Path):
+    # 1. Newer schema_meta.schema_version must be rejected without modifying the file.
+    db_newer_meta = tmp_path / "newer_meta.sqlite3"
+    ledger = _init_ledger(tmp_path, name="newer_meta.sqlite3")
+    conn = sqlite3.connect(db_newer_meta)
+    try:
+        conn.execute("UPDATE schema_meta SET schema_version = ?", (SCHEMA_VERSION + 1,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    before_bytes = db_newer_meta.read_bytes()
+    with pytest.raises(UnsupportedSchemaVersionError):
+        ForecastLedger(db_newer_meta).initialize()
+    with pytest.raises(UnsupportedSchemaVersionError):
+        ForecastLedger(db_newer_meta).list_forecasts()
+    assert db_newer_meta.read_bytes() == before_bytes
+
+    # 2. Newer PRAGMA user_version must be rejected without modifying the file.
+    db_newer_pragma = tmp_path / "newer_pragma.sqlite3"
+    conn = sqlite3.connect(db_newer_pragma)
+    try:
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 5}")
+        conn.commit()
+    finally:
+        conn.close()
+    before_pragma_bytes = db_newer_pragma.read_bytes()
+    with pytest.raises(UnsupportedSchemaVersionError):
+        ForecastLedger(db_newer_pragma).initialize()
+    assert db_newer_pragma.read_bytes() == before_pragma_bytes
+
+    # 3. Non-ledger SQLite database with unrelated tables must fail cleanly.
+    db_foreign = tmp_path / "unrelated.sqlite3"
+    conn = sqlite3.connect(db_foreign)
+    try:
+        conn.execute("CREATE TABLE other_app (id INTEGER PRIMARY KEY)")
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(SchemaVersionError):
+        ForecastLedger(db_foreign).initialize()
+
+    # 4. Dropped immutability trigger must be detected on open/initialize.
+    db_tampered = tmp_path / "missing_trigger.sqlite3"
+    _init_ledger(tmp_path, name="missing_trigger.sqlite3")
+    conn = sqlite3.connect(db_tampered)
+    try:
+        conn.execute("DROP TRIGGER trg_forecasts_no_delete")
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(SchemaVersionError, match="missing required integrity/immutability triggers"):
+        ForecastLedger(db_tampered).list_forecasts()
+
+    # 5. Empty existing 0-byte file fails reads until explicitly initialized.
+    db_empty = tmp_path / "empty.sqlite3"
+    db_empty.touch()
+    with pytest.raises(LedgerNotInitializedError):
+        ForecastLedger(db_empty).list_forecasts()
+    assert ForecastLedger(db_empty).initialize() == SCHEMA_VERSION
+
+
+# ------------------------------------------------------------------ 2. foreign keys & transaction rollback
+def test_foreign_keys_enforced_and_transaction_rollback_atomic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    ledger = _init_ledger(tmp_path)
+
+    # Verify foreign-key enforcement directly on ledger connection.
+    conn = ledger._connect_existing()
+    try:
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                """
+                INSERT INTO matchups (matchup_id, event_id, canonical_fighter_1_id, canonical_fighter_2_id, created_at_utc)
+                VALUES ('mu_orphan', 'ev_does_not_exist', 'a', 'b', '2026-12-16T00:00:00+00:00')
+                """
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                """
+                INSERT INTO outcomes (
+                    outcome_id, matchup_id, recorded_at_utc, outcome_status, winner_fighter_id,
+                    source_ref, revision_number, supersedes_outcome_id, dedup_fingerprint
+                ) VALUES ('oc_orphan', 'mu_missing', '2026-12-21T00:00:00+00:00', 'draw', NULL,
+                          'manual:test', 1, NULL, ?)
+                """,
+                ("b" * 64,),
+            )
+    finally:
+        conn.close()
+
+    # Verify transaction rollback: inject failure after events/matchups insert, before forecasts commit.
+    orig_uuid4 = sys.modules["src.forecast_ledger"].uuid.uuid4
+
+    def _boom():
+        raise RuntimeError("simulated mid-transaction failure")
+
+    monkeypatch.setattr(sys.modules["src.forecast_ledger"].uuid, "uuid4", _boom)
+    with pytest.raises(RuntimeError, match="simulated mid-transaction failure"):
+        ledger.record_forecast(_sample_submission())
+    monkeypatch.setattr(sys.modules["src.forecast_ledger"].uuid, "uuid4", orig_uuid4)
+
+    # Zero orphaned events, matchups, or forecasts remain after rollback.
+    conn = ledger._connect_existing()
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM matchups").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM forecasts").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+# ------------------------------------------------------------------ 3. insertion, retrieval & full-precision round trips
+def test_forecast_insertion_retrieval_and_full_precision_round_trip(tmp_path: Path):
+    clock = SteppableClock(datetime(2026, 12, 16, 12, 34, 56, 789123, tzinfo=timezone.utc))
+    ledger = _init_ledger(tmp_path, clock=clock)
+
+    # Tricky IEEE-754 float64 values that display rounding would corrupt.
+    pa = 0.6123456789012345
+    pb = 1.0 - pa
+    ga = {"KO/TKO": 0.21345678901234568, "SUB": 0.43219876543219877, "DEC": 1.0 - 0.21345678901234568 - 0.43219876543219877}
+    gb = {"KO/TKO": 0.5123456789012346, "SUB": 0.14321987654321988, "DEC": 1.0 - 0.5123456789012346 - 0.14321987654321988}
+    ja = {m: pa * ga[m] for m in ("KO/TKO", "SUB", "DEC")}
+    jb = {m: pb * gb[m] for m in ("KO/TKO", "SUB", "DEC")}
+    ov = {m: ja[m] + jb[m] for m in ("KO/TKO", "SUB", "DEC")}
+    dist = ov["DEC"]
+    split = (0.5238095238095238, 0.3169734151329243, 0.15921706105755185)
+    rprobs = tuple((1.0 - dist) * s for s in split)
+
+    sub = ForecastSubmission(
+        event=EventRef("UFC Fight Night: Exact", "2026-12-20", event_source_ref="UFC_FN_Exact"),
+        fighter_a=FighterEntry("f_alpha", "Alpha Fighter", ResolutionStatus.EXACT, 10, "Exact match"),
+        fighter_b=FighterEntry("f_beta", "Beta Fighter", ResolutionStatus.ALIAS, 5, "Alias match"),
+        context=BoutContext("Welterweight", 3, False),
+        prob_a=pa,
+        prob_b=pb,
+        provenance=_sample_provenance(),
+        method_overall=ov,
+        joint_a=ja,
+        joint_b=jb,
+        given_a_wins=ga,
+        given_b_wins=gb,
+        round_distance_prob=dist,
+        round_probs=rprobs,
+    )
+
+    wr = ledger.record_forecast(sub)
+    assert wr.created is True
+    assert wr.deduplicated is False
+    rec = wr.record
+
+    assert rec.forecast_format_version == FORECAST_FORMAT_VERSION
+    assert rec.recorded_at_utc == "2026-12-16T12:34:56.789123+00:00"
+    assert rec.original_orientation is FighterOrientation.CANONICAL
+    assert rec.eligibility_status is EligibilityStatus.PROSPECTIVE_ELIGIBLE
+    assert rec.exclusion_reason is None
+    assert rec.eligibility_cutoff_source is CutoffSource.SCHEDULED_DATE_PREV_DAY_00_UTC
+    assert rec.eligibility_cutoff_utc == "2026-12-19T00:00:00+00:00"
+    assert rec.revision_number == 1
+    assert rec.supersedes_forecast_id is None
+
+    # Exact bit-for-bit IEEE-754 double round-trip (no display rounding!).
+    fetched = ledger.get_forecast(rec.forecast_id)
+    assert fetched is not None
+    assert fetched.prob_a == pa
+    assert fetched.prob_b == pb
+    assert fetched.method_overall == ov
+    assert fetched.joint_a == ja
+    assert fetched.joint_b == jb
+    assert fetched.given_a_wins == ga
+    assert fetched.given_b_wins == gb
+    assert fetched.round_distance_prob == dist
+    assert fetched.round_probs == rprobs
+    assert fetched.probability_for("f_alpha") == pa
+    assert fetched.probability_for("f_beta") == pb
+    with pytest.raises(KeyError):
+        fetched.probability_for("f_unknown")
+
+    # Query helpers work cleanly.
+    assert ledger.get_event(rec.event_id) is not None
+    assert ledger.get_matchup(rec.matchup_id) is not None
+    assert len(ledger.list_matchups(event_id=rec.event_id)) == 1
+    assert ledger.get_latest_forecast(rec.matchup_id) == fetched
+    assert ledger.list_forecasts(event_id=rec.event_id) == [fetched]
+    assert ledger.list_forecasts(eligibility_status=EligibilityStatus.PROSPECTIVE_ELIGIBLE) == [fetched]
+    assert ledger.list_forecasts(matchup_cohort=MatchupCohort.KNOWN_WITH_HISTORY) == [fetched]
+
+    # Tiny unrounded probability shift (1e-12, identical at 1-decimal % display) MUST produce rev 2!
+    pa2 = pa + 1e-12
+    pb2 = 1.0 - pa2
+    sub2 = _sample_submission(
+        event=sub.event,
+        fighter_a=sub.fighter_a,
+        fighter_b=sub.fighter_b,
+        context=sub.context,
+        prob_a=pa2,
+        prob_b=pb2,
+        include_method=False,
+    )
+    wr2 = ledger.record_forecast(sub2)
+    assert wr2.created is True
+    assert wr2.record.revision_number == 2
+    assert wr2.record.supersedes_forecast_id == rec.forecast_id
+    assert wr2.record.prob_a == pa2
+
+
+# ------------------------------------------------------------------ 4. deduplication, concurrency & revision chains
+def test_duplicate_submissions_ignore_timestamp_and_random_id(tmp_path: Path):
+    clock = SteppableClock(datetime(2026, 12, 16, 10, 0, 0, tzinfo=timezone.utc))
+    ledger = _init_ledger(tmp_path, clock=clock)
+
+    sub = _sample_submission()
+    first = ledger.record_forecast(sub)
+    assert first.created is True and first.deduplicated is False
+
+    # Advance clock by hours: identical retry MUST deduplicate against rev 1.
+    clock.advance(hours=6, minutes=15)
+    retry = ledger.record_forecast(sub)
+    assert retry.created is False and retry.deduplicated is True
+    assert retry.record.forecast_id == first.record.forecast_id
+    assert retry.record.recorded_at_utc == first.record.recorded_at_utc
+    assert len(ledger.get_matchup_forecasts(first.record.matchup_id)) == 1
+
+
+def test_concurrent_duplicate_submissions_deduplicate_atomically(tmp_path: Path):
+    db_path = tmp_path / "concurrent.sqlite3"
+    clock = SteppableClock(datetime(2026, 12, 16, 10, 0, 0, tzinfo=timezone.utc))
+    ledger = ForecastLedger(db_path, clock=clock)
+    ledger.initialize()
+
+    n_workers = 8
+    barrier = threading.Barrier(n_workers)
+    sub = _sample_submission()
+
+    def _submit(i: int):
+        worker_clock = SteppableClock(datetime(2026, 12, 16, 10, 0, i, tzinfo=timezone.utc))
+        worker_ledger = ForecastLedger(db_path, clock=worker_clock)
+        barrier.wait()
+        return worker_ledger.record_forecast(sub)
+
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        results = list(pool.map(_submit, range(n_workers)))
+
+    created_count = sum(1 for r in results if r.created)
+    dedup_count = sum(1 for r in results if r.deduplicated)
+    assert created_count == 1
+    assert dedup_count == n_workers - 1
+    ids = {r.record.forecast_id for r in results}
+    assert len(ids) == 1
+    assert len(ledger.get_matchup_forecasts(results[0].record.matchup_id)) == 1
+
+
+def test_concurrent_distinct_revisions_form_clean_linear_chain(tmp_path: Path):
+    db_path = tmp_path / "concurrent_revs.sqlite3"
+    base_ledger = ForecastLedger(db_path, clock=SteppableClock(datetime(2026, 12, 16, 10, 0, 0, tzinfo=timezone.utc)))
+    base_ledger.initialize()
+
+    n_workers = 6
+    barrier = threading.Barrier(n_workers)
+
+    def _submit(i: int):
+        worker_ledger = ForecastLedger(
+            db_path,
+            clock=SteppableClock(datetime(2026, 12, 16, 10, i, 0, tzinfo=timezone.utc)),
+        )
+        sub = _sample_submission(prob_a=0.50 + 0.01 * i)
+        barrier.wait()
+        return worker_ledger.record_forecast(sub)
+
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        results = list(pool.map(_submit, range(n_workers)))
+
+    assert all(r.created for r in results)
+    revs = base_ledger.get_matchup_forecasts(results[0].record.matchup_id)
+    assert [r.revision_number for r in revs] == list(range(1, n_workers + 1))
+    assert revs[0].supersedes_forecast_id is None
+    for prev, cur in zip(revs, revs[1:]):
+        assert cur.supersedes_forecast_id == prev.forecast_id
+
+
+def test_context_model_dataset_and_a_to_b_to_a_revisions(tmp_path: Path):
+    clock = SteppableClock(datetime(2026, 12, 16, 8, 0, 0, tzinfo=timezone.utc))
+    ledger = _init_ledger(tmp_path, clock=clock)
+
+    sub_a = _sample_submission(context=BoutContext("Lightweight", 3, False))
+    r1 = ledger.record_forecast(sub_a)
+    assert r1.created and r1.record.revision_number == 1
+
+    # Context change (3 rounds -> 5 rounds title) -> rev 2.
+    clock.advance(hours=1)
+    sub_b = _sample_submission(context=BoutContext("Lightweight", 5, True))
+    r2 = ledger.record_forecast(sub_b)
+    assert r2.created and r2.record.revision_number == 2
+    assert r2.record.supersedes_forecast_id == r1.record.forecast_id
+    assert r2.record.matchup_id == r1.record.matchup_id
+
+    # Legitimate A -> B -> A revert -> MUST create rev 3 superseding rev 2!
+    clock.advance(hours=1)
+    r3 = ledger.record_forecast(sub_a)
+    assert r3.created and r3.deduplicated is False
+    assert r3.record.revision_number == 3
+    assert r3.record.supersedes_forecast_id == r2.record.forecast_id
+    assert r3.record.dedup_fingerprint == r1.record.dedup_fingerprint
+
+    # Retry of A immediately after rev 3 -> deduplicates against rev 3.
+    clock.advance(minutes=10)
+    r3_retry = ledger.record_forecast(sub_a)
+    assert r3_retry.deduplicated and r3_retry.record.forecast_id == r3.record.forecast_id
+
+    # Model artifact change -> rev 4.
+    clock.advance(hours=1)
+    sub_model = _sample_submission(
+        context=BoutContext("Lightweight", 3, False),
+        provenance=_sample_provenance(fingerprint="b" * 64),
+    )
+    r4 = ledger.record_forecast(sub_model)
+    assert r4.created and r4.record.revision_number == 4
+    assert r4.record.supersedes_forecast_id == r3.record.forecast_id
+
+    # Dataset source commit change -> rev 5.
+    clock.advance(hours=1)
+    sub_data = _sample_submission(
+        context=BoutContext("Lightweight", 3, False),
+        provenance=_sample_provenance(
+            fingerprint="b" * 64,
+            data_source_commit="9999999999999999999999999999999999999999",
+        ),
+    )
+    r5 = ledger.record_forecast(sub_data)
+    assert r5.created and r5.record.revision_number == 5
+    assert r5.record.supersedes_forecast_id == r4.record.forecast_id
+
+    chain = ledger.get_matchup_forecasts(r1.record.matchup_id)
+    assert [r.revision_number for r in chain] == [1, 2, 3, 4, 5]
+
+
+# ------------------------------------------------------------------ 5. reversal, card reordering, replacements
+def test_fighter_reversal_and_card_reordering_preserve_matchup_identity(tmp_path: Path):
+    clock = SteppableClock(datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc))
+    ledger = _init_ledger(tmp_path, clock=clock)
+
+    ev = EventRef("UFC 341", "2026-12-20", event_source_ref="UFC 341")
+    fa = FighterEntry("f_001", "Fighter One", ResolutionStatus.EXACT, 10)
+    fb = FighterEntry("f_002", "Fighter Two", ResolutionStatus.EXACT, 8)
+    fc = FighterEntry("f_003", "Fighter Three", ResolutionStatus.EXACT, 6)
+    fd = FighterEntry("f_004", "Fighter Four", ResolutionStatus.EXACT, 4)
+
+    # Canonical orientation (f_001 vs f_002)
+    s_ab = _sample_submission(event=ev, fighter_a=fa, fighter_b=fb, prob_a=0.62, prob_b=0.38, include_method=False)
+    r_ab = ledger.record_forecast(s_ab)
+    assert r_ab.record.original_orientation is FighterOrientation.CANONICAL
+
+    # Reversed orientation (f_002 vs f_001): MUST map to the EXACT same matchup_id!
+    s_ba = _sample_submission(event=ev, fighter_a=fb, fighter_b=fa, prob_a=0.38, prob_b=0.62, include_method=False)
+    r_ba = ledger.record_forecast(s_ba)
+    assert r_ba.record.matchup_id == r_ab.record.matchup_id
+    assert r_ba.record.original_orientation is FighterOrientation.REVERSED
+    assert r_ba.record.fighter_a_id == "f_002"
+    assert r_ba.record.fighter_b_id == "f_001"
+    assert r_ba.record.probability_for("f_001") == r_ab.record.probability_for("f_001")
+    assert len(ledger.list_matchups(event_id=r_ab.record.event_id)) == 1
+
+    # Card reordering: submit two bouts in order [B1, B2], then re-submit in reversed order [B2, B1].
+    s_b2 = _sample_submission(event=ev, fighter_a=fc, fighter_b=fd, prob_a=0.55, prob_b=0.45, include_method=False)
+    r_b2_first = ledger.record_forecast(s_b2)
+    assert r_b2_first.created
+
+    # Reversed card submission order produces identical matchup IDs and deduplicates both.
+    r_b2_again = ledger.record_forecast(s_b2)
+    r_ba_again = ledger.record_forecast(s_ba)
+    assert r_b2_again.deduplicated and r_b2_again.record.matchup_id == r_b2_first.record.matchup_id
+    assert r_ba_again.deduplicated and r_ba_again.record.matchup_id == r_ab.record.matchup_id
+    assert len(ledger.list_matchups(event_id=r_ab.record.event_id)) == 2
+
+
+def test_opponent_replacement_creates_distinct_matchup_and_links_outcome(tmp_path: Path):
+    clock = SteppableClock(datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc))
+    ledger = _init_ledger(tmp_path, clock=clock)
+
+    ev = EventRef("UFC 342", "2026-12-20", event_source_ref="UFC 342")
+    fa = FighterEntry("f_001", "Fighter One", ResolutionStatus.EXACT, 10)
+    fb = FighterEntry("f_002", "Original Opponent", ResolutionStatus.EXACT, 8)
+    fc = FighterEntry("f_003", "Short Notice Replacement", ResolutionStatus.EXACT, 4)
+
+    orig = ledger.record_forecast(_sample_submission(event=ev, fighter_a=fa, fighter_b=fb))
+    repl = ledger.record_forecast(_sample_submission(event=ev, fighter_a=fa, fighter_b=fc, prob_a=0.72))
+
+    assert orig.record.event_id == repl.record.event_id
+    assert orig.record.matchup_id != repl.record.matchup_id
+    assert len(ledger.list_matchups(event_id=orig.record.event_id)) == 2
+
+    oc = ledger.record_outcome(
+        OutcomeSubmission(
+            matchup_id=orig.record.matchup_id,
+            outcome_status=OutcomeStatus.OPPONENT_REPLACED,
+            replacement_matchup_id=repl.record.matchup_id,
+            source_ref="ufc:official_card_update",
+            notes="f_002 withdrew due to injury",
+        )
+    )
+    assert oc.created is True
+    assert oc.record.outcome_status is OutcomeStatus.OPPONENT_REPLACED
+    assert oc.record.replacement_matchup_id == repl.record.matchup_id
+    assert oc.record.winner_fighter_id is None
+
+
+# ------------------------------------------------------------------ 6. cohorts, unknown, zero-history, ambiguous & placeholders
+def test_unknown_external_and_known_zero_history_cohorts_kept_distinct(tmp_path: Path):
+    ledger = _init_ledger(tmp_path)
+    ev = EventRef("UFC 343", "2026-12-20", event_source_ref="UFC 343")
+
+    vet = FighterEntry("f_vet", "Veteran Fighter", ResolutionStatus.EXACT, 12)
+    known_zero = FighterEntry("f_known_zero", "Known Prospect", ResolutionStatus.EXACT, 0)
+    unknown_ext = FighterEntry("new_zzyzxexternal", "Zzyzx External", ResolutionStatus.UNKNOWN, 0)
+
+    r_hist = ledger.record_forecast(_sample_submission(event=ev, fighter_a=vet, fighter_b=FighterEntry("f_vet2", "Veteran Two", ResolutionStatus.MANUAL, 7)))
+    assert r_hist.record.fighter_a_history_cohort is FighterCohort.KNOWN_WITH_HISTORY
+    assert r_hist.record.fighter_b_history_cohort is FighterCohort.KNOWN_WITH_HISTORY
+    assert r_hist.record.matchup_cohort is MatchupCohort.KNOWN_WITH_HISTORY
+
+    r_zero = ledger.record_forecast(_sample_submission(event=ev, fighter_a=vet, fighter_b=known_zero))
+    assert r_zero.record.fighter_a_history_cohort is FighterCohort.KNOWN_WITH_HISTORY
+    assert r_zero.record.fighter_b_history_cohort is FighterCohort.KNOWN_ZERO_HISTORY
+    assert r_zero.record.fighter_b_resolution_status is ResolutionStatus.EXACT
+    assert r_zero.record.fighter_b_prior_fights == 0
+    assert r_zero.record.matchup_cohort is MatchupCohort.KNOWN_ZERO_HISTORY
+    assert r_zero.record.eligibility_status is EligibilityStatus.PROSPECTIVE_ELIGIBLE
+
+    r_unk = ledger.record_forecast(_sample_submission(event=ev, fighter_a=vet, fighter_b=unknown_ext))
+    assert r_unk.record.fighter_b_history_cohort is FighterCohort.UNKNOWN_EXTERNAL
+    assert r_unk.record.fighter_b_resolution_status is ResolutionStatus.UNKNOWN
+    assert r_unk.record.fighter_b_id == "new_zzyzxexternal"
+    assert r_unk.record.matchup_cohort is MatchupCohort.UNKNOWN_EXTERNAL
+    assert r_unk.record.eligibility_status is EligibilityStatus.PROSPECTIVE_ELIGIBLE
+
+    # Separate cohort queries distinguish them cleanly.
+    assert [r.forecast_id for r in ledger.list_forecasts(matchup_cohort=MatchupCohort.KNOWN_WITH_HISTORY)] == [r_hist.record.forecast_id]
+    assert [r.forecast_id for r in ledger.list_forecasts(matchup_cohort=MatchupCohort.KNOWN_ZERO_HISTORY)] == [r_zero.record.forecast_id]
+    assert [r.forecast_id for r in ledger.list_forecasts(matchup_cohort=MatchupCohort.UNKNOWN_EXTERNAL)] == [r_unk.record.forecast_id]
+
+    # Negative cross-checks: unknown with prior_fights > 0 or non-'new_' ID rejected; known with 'new_' ID rejected.
+    with pytest.raises(ForecastValidationError):
+        ledger.record_forecast(_sample_submission(event=ev, fighter_b=FighterEntry("new_bad", "Bad Unknown", ResolutionStatus.UNKNOWN, 2)))
+    with pytest.raises(ForecastValidationError):
+        ledger.record_forecast(_sample_submission(event=ev, fighter_b=FighterEntry("f_not_new", "Bad Unknown", ResolutionStatus.UNKNOWN, 0)))
+    with pytest.raises(ForecastValidationError):
+        ledger.record_forecast(_sample_submission(event=ev, fighter_b=FighterEntry("new_pretend", "Pretend Known", ResolutionStatus.EXACT, 0)))
+
+
+@pytest.mark.parametrize(
+    "bad_fighter",
+    [
+        FighterEntry("f_002", "Bruno Silva", ResolutionStatus.AMBIGUOUS, 5),
+        FighterEntry("f_002", "Bad Fighter", ResolutionStatus.INVALID, 0),
+        FighterEntry("f_002", "Unknown Status", "guessed", 0),
+        FighterEntry("new_tbd", "TBD", ResolutionStatus.UNKNOWN, 0),
+        FighterEntry("new_tba", "TBA", ResolutionStatus.UNKNOWN, 0),
+        FighterEntry("new_tbc", "TBC", ResolutionStatus.UNKNOWN, 0),
+        FighterEntry("new_tobedetermined", "To Be Determined", ResolutionStatus.UNKNOWN, 0),
+        FighterEntry("new_tobeannounced", "To Be Announced", ResolutionStatus.UNKNOWN, 0),
+        FighterEntry("new_tobeconfirmed", "To Be Confirmed", ResolutionStatus.UNKNOWN, 0),
+        FighterEntry("f_002", "TBD", ResolutionStatus.EXACT, 0),
+        FighterEntry("amb_bruno_123", "Bruno Silva", ResolutionStatus.EXACT, 1),
+        FighterEntry("", "Missing ID", ResolutionStatus.EXACT, 1),
+        FighterEntry("f_002", "   ", ResolutionStatus.EXACT, 1),
+        FighterEntry("f_001_makhachev", "Duplicate Fighter", ResolutionStatus.EXACT, 16),  # same as fighter_a
+    ],
+)
+def test_reject_ambiguous_invalid_placeholder_missing_and_duplicate_identities(tmp_path: Path, bad_fighter: FighterEntry):
+    ledger = _init_ledger(tmp_path)
+    with pytest.raises(ForecastValidationError):
+        ledger.record_forecast(_sample_submission(fighter_b=bad_fighter))
+    assert ledger.list_forecasts() == []
+
+
+def test_identity_resolution_adapter_rejects_ambiguous_and_placeholders():
+    fighters = pd.DataFrame([
+        {"fighter_id": "f1", "name": "Alex Twin", "tott_weight_lbs": 155.0, "name_norm": "alextwin", "synthetic": False},
+        {"fighter_id": "f2", "name": "Alex Twin", "tott_weight_lbs": 155.0, "name_norm": "alextwin", "synthetic": False},
+    ])
+    roster = pd.DataFrame(columns=["fighter_id", "name", "last_fight", "last_weight_class", "n_fights", "display_name"])
+
+    amb = resolve_fighter("Alex Twin", "Lightweight", fighters, roster)
+    assert amb.status is ResolutionStatus.AMBIGUOUS
+    with pytest.raises(ForecastValidationError, match="ambiguous"):
+        FighterEntry.from_identity_resolution(amb)
+
+    tbd = resolve_fighter("TBD", "Lightweight", fighters, roster)
+    assert tbd.is_unannounced_placeholder
+    with pytest.raises(ForecastValidationError, match="placeholder"):
+        FighterEntry.from_identity_resolution(tbd)
+
+    blank = resolve_fighter("   ", "Lightweight", fighters, roster)
+    assert blank.status is ResolutionStatus.INVALID
+    with pytest.raises(ForecastValidationError, match="invalid"):
+        FighterEntry.from_identity_resolution(blank)
+
+
+# ------------------------------------------------------------------ 7. missing optional outputs & numerical validation
+def test_missing_optional_method_and_round_outputs_preserved_as_null(tmp_path: Path):
+    ledger = _init_ledger(tmp_path)
+    ev = EventRef("UFC 344", "2026-12-20", event_source_ref="UFC 344")
+
+    # No method model -> all method, joint, given, and round fields MUST be None.
+    r_win_only = ledger.record_forecast(_sample_submission(event=ev, include_method=False, include_rounds=False))
+    rec = r_win_only.record
+    assert rec.method_overall is None
+    assert rec.joint_a is None
+    assert rec.joint_b is None
+    assert rec.given_a_wins is None
+    assert rec.given_b_wins is None
+    assert rec.round_distance_prob is None
+    assert rec.round_probs is None
+
+    # Method model present, round_split absent -> method fields present, round fields None.
+    r_no_rounds = ledger.record_forecast(
+        _sample_submission(
+            event=ev,
+            fighter_b=FighterEntry("f_003", "Third Fighter", ResolutionStatus.EXACT, 4),
+            include_method=True,
+            include_rounds=False,
+        )
+    )
+    rec2 = r_no_rounds.record
+    assert rec2.method_overall is not None
+    assert rec2.joint_a is not None
+    assert rec2.joint_b is not None
+    assert rec2.given_a_wins is not None
+    assert rec2.given_b_wins is not None
+    assert rec2.round_distance_prob is None
+    assert rec2.round_probs is None
+
+    # Partial optional distributions (joint_a without joint_b, round_distance without round_probs) rejected.
+    base = _sample_submission(event=ev, include_method=True, include_rounds=True)
+    with pytest.raises(ForecastValidationError):
+        ledger.record_forecast(ForecastSubmission(**{**base.__dict__, "joint_b": None}))
+    with pytest.raises(ForecastValidationError):
+        ledger.record_forecast(ForecastSubmission(**{**base.__dict__, "given_b_wins": None}))
+    with pytest.raises(ForecastValidationError):
+        ledger.record_forecast(ForecastSubmission(**{**base.__dict__, "round_probs": None}))
+
+
+@pytest.mark.parametrize(
+    "bad_prob_a,bad_prob_b",
+    [
+        (float("nan"), 0.5),
+        (0.5, float("nan")),
+        (float("inf"), 0.5),
+        (float("-inf"), 0.5),
+        (True, False),
+        (np.bool_(True), np.bool_(False)),
+        ("0.5", "0.5"),
+        (-0.01, 1.01),
+        (1.01, -0.01),
+        (0.6, 0.6),  # fails normalization
+        (0.4, 0.4),  # fails normalization
+        (0.5 + 1e-6, 0.5),  # exceeds PROBABILITY_TOLERANCE (1e-9)
+    ],
+)
+def test_reject_invalid_numerical_win_probabilities(tmp_path: Path, bad_prob_a, bad_prob_b):
+    ledger = _init_ledger(tmp_path)
+    sub = _sample_submission(prob_a=0.5, prob_b=0.5, include_method=False)
+    bad = ForecastSubmission(**{**sub.__dict__, "prob_a": bad_prob_a, "prob_b": bad_prob_b})
+    with pytest.raises(ForecastValidationError):
+        ledger.record_forecast(bad)
+
+
+def test_reject_invalid_method_joint_given_round_distributions_and_context(tmp_path: Path):
+    ledger = _init_ledger(tmp_path)
+    base = _sample_submission(include_method=True, include_rounds=True)
+
+    # Bad scheduled rounds & booleans
+    for bad_rounds in (1, 2, 4, 6, 0, -3, True, False, 3.0, "3"):
+        bad_ctx = BoutContext("Lightweight", bad_rounds, False)  # type: ignore[arg-type]
+        with pytest.raises(ForecastValidationError):
+            ledger.record_forecast(ForecastSubmission(**{**base.__dict__, "context": bad_ctx, "round_distance_prob": None, "round_probs": None}))
+
+    # Non-bool is_title
+    with pytest.raises(ForecastValidationError):
+        ledger.record_forecast(ForecastSubmission(**{**base.__dict__, "context": BoutContext("Lightweight", 5, 1)}))  # type: ignore[arg-type]
+
+    # Method overall fails normalization
+    with pytest.raises(ForecastValidationError):
+        ledger.record_forecast(ForecastSubmission(**{**base.__dict__, "method_overall": {"KO/TKO": 0.5, "SUB": 0.5, "DEC": 0.5}}))
+
+    # Missing method key
+    with pytest.raises(ForecastValidationError):
+        ledger.record_forecast(ForecastSubmission(**{**base.__dict__, "method_overall": {"KO/TKO": 0.5, "SUB": 0.5}}))
+
+    # Joint marginal != prob_a
+    bad_ja = dict(base.joint_a)  # type: ignore[arg-type]
+    bad_ja["DEC"] += 0.05
+    bad_jb = dict(base.joint_b)  # type: ignore[arg-type]
+    bad_jb["DEC"] -= 0.05
+    with pytest.raises(ForecastValidationError, match="marginal"):
+        ledger.record_forecast(ForecastSubmission(**{**base.__dict__, "joint_a": bad_ja, "joint_b": bad_jb}))
+
+    # Joint sum by method disagrees with method_overall
+    bad_ov = {"KO/TKO": base.method_overall["KO/TKO"] + 0.05, "SUB": base.method_overall["SUB"] - 0.05, "DEC": base.method_overall["DEC"]}  # type: ignore[index]
+    with pytest.raises(ForecastValidationError, match="method_overall"):
+        ledger.record_forecast(ForecastSubmission(**{**base.__dict__, "method_overall": bad_ov}))
+
+    # Conditional given_a_wins disagrees with joint_a
+    bad_ga = {"KO/TKO": 0.80, "SUB": 0.10, "DEC": 0.10}
+    with pytest.raises(ForecastValidationError, match="given_a_wins"):
+        ledger.record_forecast(ForecastSubmission(**{**base.__dict__, "given_a_wins": bad_ga}))
+
+    # Round probs length != scheduled_rounds (3 entries on 5-round bout)
+    with pytest.raises(ForecastValidationError, match="round_probs length"):
+        ledger.record_forecast(ForecastSubmission(**{**base.__dict__, "round_probs": (0.2, 0.2, 0.2), "round_distance_prob": 0.4}))
+
+    # Round probs + distance != 1.0
+    bad_rp = list(base.round_probs)  # type: ignore[arg-type]
+    bad_rp[0] += 0.05
+    with pytest.raises(ForecastValidationError, match="round_distance_prob"):
+        ledger.record_forecast(ForecastSubmission(**{**base.__dict__, "round_probs": tuple(bad_rp)}))
+
+    # Round distance disagrees with method_overall['DEC']
+    bad_dist = base.round_distance_prob + 0.05  # type: ignore[operator]
+    rem = 1.0 - bad_dist
+    with pytest.raises(ForecastValidationError, match="DEC"):
+        ledger.record_forecast(
+            ForecastSubmission(**{**base.__dict__, "round_distance_prob": bad_dist, "round_probs": (rem / 5,) * 5})
+        )
+
+
+# ------------------------------------------------------------------ 8. UTC cutoffs, late/same-day & leakage
+def test_utc_cutoff_boundaries_with_and_without_event_start(tmp_path: Path):
+    # Case A: Date-only scheduled_date = 2026-12-20 -> conservative cutoff = 2026-12-19T00:00:00+00:00
+    ev_date_only = EventRef("UFC DateOnly", "2026-12-20", event_start_utc=None, event_source_ref="UFC_DateOnly")
+
+    cutoff_dt, cutoff_src = compute_eligibility_cutoff(date(2026, 12, 20), None)
+    assert cutoff_dt == datetime(2026, 12, 19, 0, 0, 0, tzinfo=timezone.utc)
+    assert cutoff_src is CutoffSource.SCHEDULED_DATE_PREV_DAY_00_UTC
+
+    # 1 microsecond BEFORE cutoff -> prospective_eligible
+    l_before = _init_ledger(
+        tmp_path,
+        clock=SteppableClock(datetime(2026, 12, 18, 23, 59, 59, 999999, tzinfo=timezone.utc)),
+        name="date_before.sqlite3",
+    )
+    r_before = l_before.record_forecast(_sample_submission(event=ev_date_only))
+    assert r_before.record.eligibility_status is EligibilityStatus.PROSPECTIVE_ELIGIBLE
+    assert r_before.record.eligibility_cutoff_utc == "2026-12-19T00:00:00+00:00"
+    assert r_before.record.eligibility_cutoff_source is CutoffSource.SCHEDULED_DATE_PREV_DAY_00_UTC
+
+    # EXACT cutoff -> excluded (must be strictly before)
+    l_exact = _init_ledger(
+        tmp_path,
+        clock=SteppableClock(datetime(2026, 12, 19, 0, 0, 0, tzinfo=timezone.utc)),
+        name="date_exact.sqlite3",
+    )
+    r_exact = l_exact.record_forecast(_sample_submission(event=ev_date_only))
+    assert r_exact.record.eligibility_status is EligibilityStatus.EXCLUDED
+    assert "recorded_at_or_after_cutoff" in r_exact.record.exclusion_reasons
+
+    # Same-day forecast (no event_start_utc) -> stored with explicit exclusion
+    l_same_day = _init_ledger(
+        tmp_path,
+        clock=SteppableClock(datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)),
+        name="date_sameday.sqlite3",
+    )
+    r_same_day = l_same_day.record_forecast(_sample_submission(event=ev_date_only))
+    assert r_same_day.record.eligibility_status is EligibilityStatus.EXCLUDED
+    assert r_same_day.record.exclusion_reason == "recorded_at_or_after_cutoff"
+
+    # Case B: Authoritative timezone-aware event_start_utc (non-UTC offset converted cleanly to UTC)
+    # 2026-12-20 17:00:00-05:00 == 2026-12-20T22:00:00+00:00
+    ev_with_start = EventRef(
+        "UFC Timed",
+        "2026-12-20",
+        event_start_utc="2026-12-20T17:00:00-05:00",
+        event_source_ref="UFC_Timed",
+    )
+
+    l_start_before = _init_ledger(
+        tmp_path,
+        clock=SteppableClock(datetime(2026, 12, 20, 21, 59, 59, 999999, tzinfo=timezone.utc)),
+        name="start_before.sqlite3",
+    )
+    r_sb = l_start_before.record_forecast(_sample_submission(event=ev_with_start))
+    assert r_sb.record.eligibility_status is EligibilityStatus.PROSPECTIVE_ELIGIBLE
+    assert r_sb.record.event_start_utc == "2026-12-20T22:00:00+00:00"
+    assert r_sb.record.eligibility_cutoff_utc == "2026-12-20T22:00:00+00:00"
+    assert r_sb.record.eligibility_cutoff_source is CutoffSource.EVENT_START_UTC
+
+    l_start_exact = _init_ledger(
+        tmp_path,
+        clock=SteppableClock(datetime(2026, 12, 20, 22, 0, 0, tzinfo=timezone.utc)),
+        name="start_exact.sqlite3",
+    )
+    r_se = l_start_exact.record_forecast(_sample_submission(event=ev_with_start))
+    assert r_se.record.eligibility_status is EligibilityStatus.EXCLUDED
+    assert "recorded_at_or_after_cutoff" in r_se.record.exclusion_reasons
+
+
+def test_reject_invalid_dates_and_naive_timestamps(tmp_path: Path):
+    ledger = _init_ledger(tmp_path)
+
+    # Naive event_start_utc string and datetime
+    for bad_start in ("2026-12-20T22:00:00", datetime(2026, 12, 20, 22, 0, 0)):
+        with pytest.raises(ForecastValidationError, match="timezone-aware"):
+            ledger.record_forecast(
+                _sample_submission(event=EventRef("UFC Naive", "2026-12-20", event_start_utc=bad_start))
+            )
+
+    # event_start_utc wildly inconsistent with scheduled_date (> 1 calendar day)
+    with pytest.raises(ForecastValidationError, match="calendar day"):
+        ledger.record_forecast(
+            _sample_submission(
+                event=EventRef("UFC Mismatch", "2026-12-20", event_start_utc="2026-12-25T22:00:00+00:00")
+            )
+        )
+
+    # Invalid calendar dates and datetime passed where date expected
+    for bad_date in ("2026-02-30", "2026-13-01", "not-a-date", "", datetime(2026, 12, 20, 0, 0)):
+        with pytest.raises(ForecastValidationError):
+            ledger.record_forecast(_sample_submission(event=EventRef("UFC BadDate", bad_date)))  # type: ignore[arg-type]
+
+    # Naive model_trained_at_utc
+    with pytest.raises(ForecastValidationError, match="timezone-aware"):
+        ledger.record_forecast(
+            _sample_submission(provenance=_sample_provenance(model_trained_at_utc="2026-12-15T05:53:28"))
+        )
+
+    # Naive custom clock rejected
+    bad_clock_ledger = ForecastLedger(tmp_path / "bad_clock.sqlite3", clock=lambda: datetime(2026, 12, 16, 12, 0, 0))
+    with pytest.raises(ForecastValidationError, match="timezone-aware"):
+        bad_clock_ledger.initialize()
+
+
+def test_historical_data_leakage_and_temporal_provenance_exclusions(tmp_path: Path):
+    clock = SteppableClock(datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc))
+    ledger = _init_ledger(tmp_path, clock=clock)
+
+    # 1. Historical data reaches target event date (2026-12-12 == 2026-12-12) -> excluded + replay
+    ev_same = EventRef("UFC Past", "2026-12-12", event_source_ref="UFC_Past")
+    r_leak_eq = ledger.record_forecast(_sample_submission(event=ev_same))
+    assert r_leak_eq.record.eligibility_status is EligibilityStatus.EXCLUDED
+    assert r_leak_eq.record.is_historical_replay is True
+    assert "historical_data_reaches_or_exceeds_event_date" in r_leak_eq.record.exclusion_reasons
+
+    # 2. Historical data exceeds target event date (even if clock were backdated!) -> excluded + replay
+    backdated_ledger = _init_ledger(
+        tmp_path,
+        clock=SteppableClock(datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)),
+        name="backdated.sqlite3",
+    )
+    ev_dec10 = EventRef("UFC Dec10", "2026-12-10", event_source_ref="UFC_Dec10")
+    r_leak_gt = backdated_ledger.record_forecast(_sample_submission(event=ev_dec10))
+    assert r_leak_gt.record.eligibility_status is EligibilityStatus.EXCLUDED
+    assert r_leak_gt.record.is_historical_replay is True
+    assert "historical_data_reaches_or_exceeds_event_date" in r_leak_gt.record.exclusion_reasons
+    assert "historical_data_after_recording_date" in r_leak_gt.record.exclusion_reasons
+    assert "model_trained_after_recording" in r_leak_gt.record.exclusion_reasons
+
+    # 3. Future-dated model_trained_at_utc relative to recording clock -> excluded
+    r_future_train = ledger.record_forecast(
+        _sample_submission(
+            event=EventRef("UFC FutureTrain", "2026-12-20", event_source_ref="UFC_FT"),
+            provenance=_sample_provenance(model_trained_at_utc="2026-12-17T00:00:00+00:00"),
+        )
+    )
+    assert r_future_train.record.eligibility_status is EligibilityStatus.EXCLUDED
+    assert "model_trained_after_recording" in r_future_train.record.exclusion_reasons
+
+    # 4. predictor_as_of_date > scheduled_date (even if latest fight < scheduled_date) -> excluded
+    r_as_of_after = ledger.record_forecast(
+        _sample_submission(
+            event=EventRef("UFC AsOfAfter", "2026-12-20", event_source_ref="UFC_AsOf"),
+            provenance=_sample_provenance(
+                latest_historical_fight_date="2026-12-12",
+                predictor_as_of_date="2026-12-21",
+            ),
+        )
+    )
+    assert r_as_of_after.record.eligibility_status is EligibilityStatus.EXCLUDED
+    assert "predictor_as_of_after_event_date" in r_as_of_after.record.exclusion_reasons
+
+    # 5. Explicit historical replay flag -> never prospective_eligible
+    r_explicit_replay = ledger.record_forecast(
+        _sample_submission(
+            event=EventRef("UFC ExplicitReplay", "2026-12-20", event_source_ref="UFC_ER"),
+            is_historical_replay=True,
+        )
+    )
+    assert r_explicit_replay.record.eligibility_status is EligibilityStatus.EXCLUDED
+    assert r_explicit_replay.record.is_historical_replay is True
+    assert "historical_replay" in r_explicit_replay.record.exclusion_reasons
+
+    # 6. Structurally impossible provenance: predictor_as_of_date < latest_historical_fight_date -> REJECTED
+    with pytest.raises(ForecastValidationError, match="Inconsistent temporal provenance"):
+        ledger.record_forecast(
+            _sample_submission(
+                provenance=_sample_provenance(
+                    latest_historical_fight_date="2026-12-12",
+                    predictor_as_of_date="2026-12-11",
+                )
+            )
+        )
+
+    # 7. Missing required provenance fields -> REJECTED
+    with pytest.raises(ForecastValidationError):
+        ledger.record_forecast(_sample_submission(provenance=_sample_provenance(data_source_commit="")))
+    with pytest.raises(ForecastValidationError):
+        ledger.record_forecast(_sample_submission(provenance=_sample_provenance(fingerprint="not-a-sha256")))
+    with pytest.raises(ForecastValidationError):
+        ledger.record_forecast(_sample_submission(provenance=_sample_provenance(model_type="")))
+
+
+# ------------------------------------------------------------------ 9. database-level immutability & outcomes
+def test_database_level_immutability_blocks_update_and_delete(tmp_path: Path):
+    ledger = _init_ledger(tmp_path)
+    fr = ledger.record_forecast(_sample_submission())
+    oc = ledger.record_outcome(
+        OutcomeSubmission(
+            matchup_id=fr.record.matchup_id,
+            outcome_status=OutcomeStatus.WIN,
+            winner_fighter_id=fr.record.fighter_a_id,
+            outcome_method="SUB",
+            end_round=2,
+            source_ref="ufcstats:fight_001",
+        )
+    )
+
+    conn = ledger._connect_existing()
+    try:
+        # UPDATE and DELETE must abort on forecasts, outcomes, matchups, and events.
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("UPDATE forecasts SET prob_a = 0.99 WHERE forecast_id = ?", (fr.record.forecast_id,))
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("DELETE FROM forecasts WHERE forecast_id = ?", (fr.record.forecast_id,))
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("UPDATE outcomes SET outcome_status = 'draw' WHERE outcome_id = ?", (oc.record.outcome_id,))
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("DELETE FROM outcomes WHERE outcome_id = ?", (oc.record.outcome_id,))
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("UPDATE matchups SET event_id = 'x' WHERE matchup_id = ?", (fr.record.matchup_id,))
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("DELETE FROM matchups WHERE matchup_id = ?", (fr.record.matchup_id,))
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("UPDATE events SET event_name = 'Tampered' WHERE event_id = ?", (fr.record.event_id,))
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("DELETE FROM events WHERE event_id = ?", (fr.record.event_id,))
+
+        # Raw SQL attempt to insert a non-participant winner MUST fail at the DB trigger level too.
+        with pytest.raises(sqlite3.IntegrityError, match="not a participant"):
+            conn.execute(
+                """
+                INSERT INTO outcomes (
+                    outcome_id, matchup_id, recorded_at_utc, outcome_status, winner_fighter_id,
+                    source_ref, revision_number, supersedes_outcome_id, dedup_fingerprint
+                ) VALUES ('oc_bad_winner', ?, '2026-12-21T00:00:00+00:00', 'win', 'f_intruder',
+                          'manual:raw', 2, ?, ?)
+                """,
+                (fr.record.matchup_id, oc.record.outcome_id, "c" * 64),
+            )
+    finally:
+        conn.close()
+
+    # Original forecast and outcome remain completely untouched.
+    assert ledger.get_forecast(fr.record.forecast_id) == fr.record
+    assert ledger.get_outcome(oc.record.outcome_id) == oc.record
+
+
+def test_database_triggers_block_invalid_revision_chains_and_replays_in_raw_sql(tmp_path: Path):
+    ledger = _init_ledger(tmp_path)
+    fr = ledger.record_forecast(_sample_submission())
+
+    conn = ledger._connect_existing()
+    try:
+        # 1. Second root forecast for same matchup blocked by partial unique index.
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                """
+                INSERT INTO forecasts (
+                    forecast_id, forecast_format_version, recorded_at_utc,
+                    event_id, event_name, scheduled_date, event_start_utc, event_source_ref,
+                    matchup_id, fighter_a_id, fighter_b_id, fighter_a_name, fighter_b_name, original_orientation,
+                    fighter_a_resolution_status, fighter_b_resolution_status,
+                    fighter_a_prior_fights, fighter_b_prior_fights,
+                    fighter_a_history_cohort, fighter_b_history_cohort, matchup_cohort,
+                    weight_class, canonical_weight_class, scheduled_rounds, is_title,
+                    prob_a, prob_b,
+                    data_source_commit, latest_historical_fight_date, predictor_as_of_date,
+                    model_artifact_fingerprint, model_artifact_manifest_json,
+                    model_type, model_version,
+                    eligibility_status, exclusion_reason, eligibility_cutoff_utc, eligibility_cutoff_source,
+                    is_historical_replay,
+                    revision_number, supersedes_forecast_id, dedup_fingerprint
+                ) VALUES (
+                    'fc_second_root', '1.0', '2026-12-16T13:00:00+00:00',
+                    ?, 'UFC 340', '2026-12-20', NULL, 'UFC 340',
+                    ?, ?, ?, 'Islam Makhachev', 'Ilia Topuria', 'canonical',
+                    'exact', 'exact',
+                    16, 8,
+                    'known_with_history', 'known_with_history', 'known_with_history',
+                    'Lightweight', 'Lightweight', 5, 1,
+                    0.5, 0.5,
+                    'commit1', '2026-12-12', '2026-12-13',
+                    ?, '[]',
+                    'logistic_regression', '1.0',
+                    'prospective_eligible', NULL, '2026-12-19T00:00:00+00:00', 'scheduled_date_prev_day_00_utc',
+                    0,
+                    1, NULL, ?
+                )
+                """,
+                (fr.record.event_id, fr.record.matchup_id, fr.record.fighter_a_id, fr.record.fighter_b_id, "a" * 64, "d" * 64),
+            )
+
+        # 2. Consecutive duplicate fingerprint on rev 2 blocked by BEFORE INSERT trigger.
+        with pytest.raises(sqlite3.IntegrityError, match="distinct fingerprint"):
+            conn.execute(
+                """
+                INSERT INTO forecasts (
+                    forecast_id, forecast_format_version, recorded_at_utc,
+                    event_id, event_name, scheduled_date, event_start_utc, event_source_ref,
+                    matchup_id, fighter_a_id, fighter_b_id, fighter_a_name, fighter_b_name, original_orientation,
+                    fighter_a_resolution_status, fighter_b_resolution_status,
+                    fighter_a_prior_fights, fighter_b_prior_fights,
+                    fighter_a_history_cohort, fighter_b_history_cohort, matchup_cohort,
+                    weight_class, canonical_weight_class, scheduled_rounds, is_title,
+                    prob_a, prob_b,
+                    data_source_commit, latest_historical_fight_date, predictor_as_of_date,
+                    model_artifact_fingerprint, model_artifact_manifest_json,
+                    model_type, model_version,
+                    eligibility_status, exclusion_reason, eligibility_cutoff_utc, eligibility_cutoff_source,
+                    is_historical_replay,
+                    revision_number, supersedes_forecast_id, dedup_fingerprint
+                ) VALUES (
+                    'fc_dup_rev2', '1.0', '2026-12-16T13:00:00+00:00',
+                    ?, 'UFC 340', '2026-12-20', NULL, 'UFC 340',
+                    ?, ?, ?, 'Islam Makhachev', 'Ilia Topuria', 'canonical',
+                    'exact', 'exact',
+                    16, 8,
+                    'known_with_history', 'known_with_history', 'known_with_history',
+                    'Lightweight', 'Lightweight', 5, 1,
+                    0.625, 0.375,
+                    'commit1', '2026-12-12', '2026-12-13',
+                    ?, '[]',
+                    'logistic_regression', '1.0',
+                    'prospective_eligible', NULL, '2026-12-19T00:00:00+00:00', 'scheduled_date_prev_day_00_utc',
+                    0,
+                    2, ?, ?
+                )
+                """,
+                (
+                    fr.record.event_id,
+                    fr.record.matchup_id,
+                    fr.record.fighter_a_id,
+                    fr.record.fighter_b_id,
+                    "a" * 64,
+                    fr.record.forecast_id,
+                    fr.record.dedup_fingerprint,
+                ),
+            )
+
+        # 3. Historical replay marked prospective_eligible blocked by table CHECK constraint.
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                """
+                INSERT INTO forecasts (
+                    forecast_id, forecast_format_version, recorded_at_utc,
+                    event_id, event_name, scheduled_date, event_start_utc, event_source_ref,
+                    matchup_id, fighter_a_id, fighter_b_id, fighter_a_name, fighter_b_name, original_orientation,
+                    fighter_a_resolution_status, fighter_b_resolution_status,
+                    fighter_a_prior_fights, fighter_b_prior_fights,
+                    fighter_a_history_cohort, fighter_b_history_cohort, matchup_cohort,
+                    weight_class, canonical_weight_class, scheduled_rounds, is_title,
+                    prob_a, prob_b,
+                    data_source_commit, latest_historical_fight_date, predictor_as_of_date,
+                    model_artifact_fingerprint, model_artifact_manifest_json,
+                    model_type, model_version,
+                    eligibility_status, exclusion_reason, eligibility_cutoff_utc, eligibility_cutoff_source,
+                    is_historical_replay,
+                    revision_number, supersedes_forecast_id, dedup_fingerprint
+                ) VALUES (
+                    'fc_bad_replay', '1.0', '2026-12-16T13:00:00+00:00',
+                    ?, 'UFC 340', '2026-12-20', NULL, 'UFC 340',
+                    ?, ?, ?, 'Islam Makhachev', 'Ilia Topuria', 'canonical',
+                    'exact', 'exact',
+                    16, 8,
+                    'known_with_history', 'known_with_history', 'known_with_history',
+                    'Lightweight', 'Lightweight', 5, 1,
+                    0.5, 0.5,
+                    'commit1', '2026-12-12', '2026-12-13',
+                    ?, '[]',
+                    'logistic_regression', '1.0',
+                    'prospective_eligible', NULL, '2026-12-19T00:00:00+00:00', 'scheduled_date_prev_day_00_utc',
+                    1,
+                    2, ?, ?
+                )
+                """,
+                (
+                    fr.record.event_id,
+                    fr.record.matchup_id,
+                    fr.record.fighter_a_id,
+                    fr.record.fighter_b_id,
+                    "a" * 64,
+                    fr.record.forecast_id,
+                    "e" * 64,
+                ),
+            )
+    finally:
+        conn.close()
+
+
+def test_concurrent_duplicate_outcomes_and_event_id_stability(tmp_path: Path):
+    db_path = tmp_path / "concurrent_outcomes.sqlite3"
+    ledger = ForecastLedger(db_path, clock=SteppableClock(datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)))
+    ledger.initialize()
+
+    # Same source ref + date with headline update yields identical event_id.
+    ev1 = EventRef("UFC 350", "2026-12-20", event_source_ref="UFC 350")
+    ev2 = EventRef("UFC 350: Headline Announced", "2026-12-20", event_source_ref="UFC 350")
+    assert derive_event_id(ev1.scheduled_date, ev1.event_name, ev1.event_source_ref) == derive_event_id(
+        ev2.scheduled_date, ev2.event_name, ev2.event_source_ref
+    )
+
+    fr = ledger.record_forecast(_sample_submission(event=ev1))
+    # Explicit conflicting scheduled_date on the same event_id must fail cleanly.
+    with pytest.raises(ForecastValidationError, match="conflicting date"):
+        ledger.record_forecast(
+            _sample_submission(
+                event=EventRef("UFC 350", "2026-12-27", event_id=fr.record.event_id)
+            )
+        )
+
+    n_workers = 6
+    barrier = threading.Barrier(n_workers)
+    oc_sub = OutcomeSubmission(
+        matchup_id=fr.record.matchup_id,
+        outcome_status=OutcomeStatus.WIN,
+        winner_fighter_id=fr.record.fighter_a_id,
+        outcome_method="DEC",
+        end_round=5,
+        source_ref="ufcstats:concurrent_test",
+    )
+
+    def _submit(i: int):
+        worker = ForecastLedger(
+            db_path,
+            clock=SteppableClock(datetime(2026, 12, 21, 10, 0, i, tzinfo=timezone.utc)),
+        )
+        barrier.wait()
+        return worker.record_outcome(oc_sub)
+
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        results = list(pool.map(_submit, range(n_workers)))
+
+    assert sum(1 for r in results if r.created) == 1
+    assert sum(1 for r in results if r.deduplicated) == n_workers - 1
+    assert len({r.record.outcome_id for r in results}) == 1
+    assert len(ledger.get_matchup_outcomes(fr.record.matchup_id)) == 1
+
+
+def test_outcomes_wins_orientation_independence_corrections_and_non_win_statuses(tmp_path: Path):
+    clock = SteppableClock(datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc))
+    ledger = _init_ledger(tmp_path, clock=clock)
+
+    ev = EventRef("UFC 345", "2026-12-20", event_source_ref="UFC 345")
+    fa = FighterEntry("f_001", "Fighter Alpha", ResolutionStatus.EXACT, 10)
+    fb = FighterEntry("f_002", "Fighter Beta", ResolutionStatus.EXACT, 10)
+
+    # Record both canonical and reversed forecast revisions for the same matchup.
+    r_canon = ledger.record_forecast(_sample_submission(event=ev, fighter_a=fa, fighter_b=fb, prob_a=0.60, include_method=False))
+    r_rev = ledger.record_forecast(_sample_submission(event=ev, fighter_a=fb, fighter_b=fa, prob_a=0.40, include_method=False))
+    assert r_canon.record.matchup_id == r_rev.record.matchup_id
+    mid = r_canon.record.matchup_id
+
+    # 1. Fighter B win associated by fighter_id (independent of display orientation).
+    clock.advance(days=5)
+    oc1 = ledger.record_outcome(
+        OutcomeSubmission(
+            matchup_id=mid,
+            outcome_status=OutcomeStatus.WIN,
+            winner_fighter_id="f_002",
+            outcome_method="KO/TKO",
+            end_round=1,
+            source_ref="ufcstats:fight_345_1",
+        )
+    )
+    assert oc1.created is True and oc1.deduplicated is False
+    assert oc1.record.revision_number == 1
+    assert oc1.record.winner_fighter_id == "f_002"
+    assert oc1.record.winner_side_for(r_canon.record) == "B"
+    assert oc1.record.winner_side_for(r_rev.record) == "A"
+
+    # 2. Repeated identical outcome submission at a later timestamp -> idempotent.
+    clock.advance(hours=3)
+    oc1_retry = ledger.record_outcome(
+        OutcomeSubmission(
+            matchup_id=mid,
+            outcome_status=OutcomeStatus.WIN,
+            winner_fighter_id="f_002",
+            outcome_method="KO/TKO",
+            end_round=1,
+            source_ref="ufcstats:fight_345_1",
+        )
+    )
+    assert oc1_retry.created is False and oc1_retry.deduplicated is True
+    assert oc1_retry.record.outcome_id == oc1.record.outcome_id
+    assert oc1_retry.record.recorded_at_utc == oc1.record.recorded_at_utc
+
+    # 3. Commission overturns result to No Contest -> appends rev 2 preserving rev 1.
+    clock.advance(days=14)
+    oc2 = ledger.record_outcome(
+        OutcomeSubmission(
+            matchup_id=mid,
+            outcome_status=OutcomeStatus.NO_CONTEST,
+            source_ref="nsac:order_2027_01",
+            correction_reason="overturned_to_nc_post_fight_test",
+        )
+    )
+    assert oc2.created is True and oc2.record.revision_number == 2
+    assert oc2.record.supersedes_outcome_id == oc1.record.outcome_id
+    assert oc2.record.winner_fighter_id is None
+    assert oc2.record.winner_side_for(r_canon.record) is None
+
+    # 4. Appeal reinstates Fighter A win -> appends rev 3 preserving rev 1 & rev 2.
+    clock.advance(days=30)
+    oc3 = ledger.record_outcome(
+        OutcomeSubmission(
+            matchup_id=mid,
+            outcome_status=OutcomeStatus.WIN,
+            winner_fighter_id="f_001",
+            outcome_method="DEC",
+            end_round=5,
+            source_ref="nsac:appeal_2027_02",
+            correction_reason="clerical_scoring_correction",
+        )
+    )
+    assert oc3.created is True and oc3.record.revision_number == 3
+    assert oc3.record.supersedes_outcome_id == oc2.record.outcome_id
+    assert oc3.record.winner_side_for(r_canon.record) == "A"
+    assert oc3.record.winner_side_for(r_rev.record) == "B"
+
+    history = ledger.get_matchup_outcomes(mid)
+    assert [o.outcome_id for o in history] == [oc1.record.outcome_id, oc2.record.outcome_id, oc3.record.outcome_id]
+    assert ledger.get_latest_outcome(mid) == oc3.record
+
+    # 5. Draw and Cancellation on separate matchups.
+    f_draw = ledger.record_forecast(
+        _sample_submission(event=ev, fighter_a=FighterEntry("f_010", "Draw A", ResolutionStatus.EXACT, 5), fighter_b=FighterEntry("f_011", "Draw B", ResolutionStatus.EXACT, 5))
+    )
+    oc_draw = ledger.record_outcome(
+        OutcomeSubmission(
+            matchup_id=f_draw.record.matchup_id,
+            outcome_status=OutcomeStatus.DRAW,
+            outcome_method="DEC",
+            end_round=3,
+            source_ref="ufcstats:fight_draw",
+        )
+    )
+    assert oc_draw.record.outcome_status is OutcomeStatus.DRAW and oc_draw.record.winner_fighter_id is None
+
+    f_cancel = ledger.record_forecast(
+        _sample_submission(event=ev, fighter_a=FighterEntry("f_012", "Cancel A", ResolutionStatus.EXACT, 5), fighter_b=FighterEntry("f_013", "Cancel B", ResolutionStatus.EXACT, 5))
+    )
+    oc_cancel = ledger.record_outcome(
+        OutcomeSubmission(
+            matchup_id=f_cancel.record.matchup_id,
+            outcome_status=OutcomeStatus.CANCELLED,
+            source_ref="ufc:official_announcement",
+            notes="Cancelled on weigh-in day",
+        )
+    )
+    assert oc_cancel.record.outcome_status is OutcomeStatus.CANCELLED
+    assert oc_cancel.record.outcome_method is None and oc_cancel.record.end_round is None
+
+    # 6. Negative outcome validation checks.
+    with pytest.raises(MatchupNotFoundError):
+        ledger.record_outcome(OutcomeSubmission("mu_unknown", OutcomeStatus.DRAW, "manual:test"))
+    with pytest.raises(OutcomeValidationError, match="not a participant"):
+        ledger.record_outcome(OutcomeSubmission(mid, OutcomeStatus.WIN, "manual:test", winner_fighter_id="f_outsider"))
+    with pytest.raises(OutcomeValidationError, match="required"):
+        ledger.record_outcome(OutcomeSubmission(mid, OutcomeStatus.WIN, "manual:test", winner_fighter_id=None))
+    with pytest.raises(OutcomeValidationError, match="must be None"):
+        ledger.record_outcome(OutcomeSubmission(mid, OutcomeStatus.DRAW, "manual:test", winner_fighter_id="f_001"))
+    with pytest.raises(OutcomeValidationError):
+        ledger.record_outcome(OutcomeSubmission(mid, OutcomeStatus.CANCELLED, "manual:test", outcome_method="KO/TKO"))
+    with pytest.raises(OutcomeValidationError):
+        ledger.record_outcome(OutcomeSubmission(mid, OutcomeStatus.CANCELLED, "manual:test", end_round=1))
+    with pytest.raises(OutcomeValidationError):
+        ledger.record_outcome(OutcomeSubmission(mid, OutcomeStatus.WIN, "", winner_fighter_id="f_001"))
+    with pytest.raises(OutcomeValidationError):
+        ledger.record_outcome(OutcomeSubmission(mid, OutcomeStatus.OPPONENT_REPLACED, "manual:test", replacement_matchup_id=mid))
+    with pytest.raises(OutcomeValidationError):
+        ledger.record_outcome(OutcomeSubmission(mid, OutcomeStatus.DRAW, "manual:test", replacement_matchup_id=f_draw.record.matchup_id))
+
+
+# ------------------------------------------------------------------ 10. model artifact provenance & drift
+def test_artifact_digest_reproducibility_framing_and_change_detection(tmp_path: Path):
+    models_copy = tmp_path / "models_copy"
+    models_copy.mkdir()
+    for fname in ("model.joblib", "method_model.joblib", "round_split.json", "model_metadata.json"):
+        shutil.copy2(MODELS_DIR / fname, models_copy / fname)
+
+    fp1, manifest1 = compute_artifact_fingerprint(models_copy)
+    fp2, manifest2 = compute_artifact_fingerprint(models_copy)
+    assert fp1 == fp2
+    assert len(fp1) == 64
+    assert manifest1 == manifest2
+    assert all(item.present for item in manifest1)
+
+    prov1 = collect_model_provenance(
+        models_copy,
+        data_dir=None,
+        predictor_as_of_date="2026-12-13",
+        detect_git=False,
+    )
+    assert prov1.model_artifact_fingerprint == fp1
+    verify_model_provenance(prov1, models_copy)  # passes while unchanged
+
+    # Modify one byte of round_split.json -> fingerprint MUST change and verify MUST fail.
+    (models_copy / "round_split.json").write_bytes((models_copy / "round_split.json").read_bytes() + b"\n")
+    fp_mod, _ = compute_artifact_fingerprint(models_copy)
+    assert fp_mod != fp1
+    with pytest.raises(ModelProvenanceMismatchError, match="round_split.json"):
+        verify_model_provenance(prov1, models_copy)
+
+    # Restore round_split.json and remove optional method_model.joblib -> explicit ABSENT marker.
+    shutil.copy2(MODELS_DIR / "round_split.json", models_copy / "round_split.json")
+    (models_copy / "method_model.joblib").unlink()
+    fp_absent, manifest_absent = compute_artifact_fingerprint(models_copy)
+    assert fp_absent != fp1
+    method_entry = next(m for m in manifest_absent if m.name == "method_model.joblib")
+    assert method_entry.present is False and method_entry.sha256 is None and method_entry.size_bytes is None
+    with pytest.raises(ModelProvenanceMismatchError, match="method_model.joblib \\(removed\\)"):
+        verify_model_provenance(prov1, models_copy)
+
+    # A file literally containing b"missing" MUST NOT collide with an absent optional artifact!
+    (models_copy / "method_model.joblib").write_bytes(b"missing")
+    fp_literal_missing, _ = compute_artifact_fingerprint(models_copy)
+    assert fp_literal_missing != fp_absent
+
+    # Missing required model.joblib MUST fail loudly.
+    (models_copy / "model.joblib").unlink()
+    with pytest.raises(ModelProvenanceError, match="Required model artifact is missing"):
+        compute_artifact_fingerprint(models_copy)
+
+
+# ------------------------------------------------------------------ 11. real Predictor integration (no model mutation)
+def test_integration_with_real_predictor_and_identity_resolution(tmp_path: Path, predictor):
+    """Exercise actual Predictor.predict_ids, predict_fight, resolve_card, and real provenance."""
+    # Capture real provenance from committed models + processed dataset without mutating anything.
+    provenance = collect_model_provenance(
+        MODELS_DIR,
+        predictor=predictor,
+        data_dir=PROCESSED_DIR,
+    )
+    assert len(provenance.model_artifact_fingerprint) == 64
+    assert provenance.model_type == predictor.model.kind
+    assert provenance.predictor_as_of_date == str(predictor.as_of.date())
+    assert provenance.latest_historical_fight_date == str(predictor.appearances["event_date"].max().date())
+    verify_model_provenance(provenance, MODELS_DIR)
+
+    # Schedule an event strictly after latest historical fight date and recording clock.
+    latest_dt = date.fromisoformat(provenance.latest_historical_fight_date)
+    event_date = latest_dt + timedelta(days=14)
+    # Ensure recording clock is >= model_trained_at_utc AND < event_date - 1 day 00:00 UTC.
+    trained_dt = datetime.fromisoformat(provenance.model_trained_at_utc) if provenance.model_trained_at_utc else datetime(2026, 12, 15, 6, 0, 0, tzinfo=timezone.utc)
+    rec_dt = max(
+        trained_dt + timedelta(hours=1),
+        datetime(latest_dt.year, latest_dt.month, latest_dt.day, 12, 0, 0, tzinfo=timezone.utc) + timedelta(days=2),
+    )
+    if rec_dt >= datetime(event_date.year, event_date.month, event_date.day, 0, 0, 0, tzinfo=timezone.utc) - timedelta(days=1):
+        event_date = (rec_dt + timedelta(days=7)).date()
+
+    clock = SteppableClock(rec_dt)
+    ledger = _init_ledger(tmp_path, clock=clock)
+    ev = EventRef("UFC Integration Night", event_date, event_source_ref="UFC_Integration_Night")
+
+    # 1. Real predict_ids + resolve_card covering known fighter, alias, and unknown external fighter.
+    card = pd.DataFrame([
+        {"segment": "Main card", "weight_class": "Featherweight", "fighter_1": "Andre Fili", "fighter_2": "Kai Kamaka III"},
+        {"segment": "Prelims", "weight_class": "Lightweight", "fighter_1": "Andre Fili", "fighter_2": "Zzyzx Notarealfighter"},
+    ])
+    bouts, stale = resolve_card(card, predictor.fighters, predictor.roster, event_key="ev_int")
+    assert stale == []
+    assert all(b.predictable for b in bouts)
+
+    # Record bout 0 (5-round main event)
+    b0 = bouts[0]
+    ctx0 = BoutContext("Featherweight", 5, False)
+    pred0 = predictor.predict_ids(
+        b0.res_1.prediction_fighter_id,
+        b0.res_2.prediction_fighter_id,
+        weight_class=ctx0.weight_class,
+        scheduled_rounds=ctx0.scheduled_rounds,
+        is_title=ctx0.is_title,
+    )
+    sub0 = ForecastSubmission.from_prediction(
+        event=ev,
+        fighter_a=b0.res_1,
+        fighter_b=b0.res_2,
+        context=ctx0,
+        prediction=pred0,
+        provenance=provenance,
+    )
+    w0 = ledger.record_forecast(sub0)
+    assert w0.created is True
+    assert w0.record.eligibility_status is EligibilityStatus.PROSPECTIVE_ELIGIBLE
+    assert w0.record.matchup_cohort is MatchupCohort.KNOWN_WITH_HISTORY
+    assert w0.record.fighter_b_resolution_status is ResolutionStatus.ALIAS
+    assert w0.record.prob_a == pred0["prob_a"]
+    assert w0.record.prob_b == pred0["prob_b"]
+    assert w0.record.round_probs is not None and len(w0.record.round_probs) == 5
+
+    # Reversed real Predictor call maps to the exact same matchup_id!
+    pred0_rev = predictor.predict_ids(
+        b0.res_2.prediction_fighter_id,
+        b0.res_1.prediction_fighter_id,
+        weight_class=ctx0.weight_class,
+        scheduled_rounds=ctx0.scheduled_rounds,
+        is_title=ctx0.is_title,
+    )
+    sub0_rev = ForecastSubmission.from_prediction(
+        event=ev,
+        fighter_a=b0.res_2,
+        fighter_b=b0.res_1,
+        context=ctx0,
+        prediction=pred0_rev,
+        provenance=provenance,
+    )
+    w0_rev = ledger.record_forecast(sub0_rev)
+    assert w0_rev.record.matchup_id == w0.record.matchup_id
+    assert math.isclose(
+        w0_rev.record.probability_for(b0.res_1.prediction_fighter_id),
+        w0.record.probability_for(b0.res_1.prediction_fighter_id),
+        abs_tol=1e-12,
+    )
+
+    # Record bout 1 (unknown external fighter cohort)
+    b1 = bouts[1]
+    ctx1 = BoutContext("Lightweight", 3, False)
+    pred1 = predictor.predict_ids(
+        b1.res_1.prediction_fighter_id,
+        b1.res_2.prediction_fighter_id,
+        weight_class=ctx1.weight_class,
+        scheduled_rounds=ctx1.scheduled_rounds,
+        is_title=ctx1.is_title,
+    )
+    sub1 = ForecastSubmission.from_prediction(
+        event=ev,
+        fighter_a=b1.res_1,
+        fighter_b=b1.res_2,
+        context=ctx1,
+        prediction=pred1,
+        provenance=provenance,
+    )
+    w1 = ledger.record_forecast(sub1)
+    assert w1.created is True
+    assert w1.record.matchup_cohort is MatchupCohort.UNKNOWN_EXTERNAL
+    assert w1.record.fighter_b_history_cohort is FighterCohort.UNKNOWN_EXTERNAL
+    assert w1.record.fighter_b_id.startswith("new_")
+    assert w1.record.round_probs is not None and len(w1.record.round_probs) == 3
+
+    # Record a real known zero-history fighter from fighters.parquet (absent from roster)
+    roster_ids = set(predictor.roster["fighter_id"])
+    name_counts = predictor.fighters["name_norm"].value_counts()
+    unique_norms = set(name_counts[name_counts == 1].index)
+    zero_hist = predictor.fighters[
+        ~predictor.fighters["fighter_id"].isin(roster_ids)
+        & ~predictor.fighters["fighter_id"].str.startswith("amb_")
+        & predictor.fighters["name_norm"].isin(unique_norms)
+    ]
+    assert not zero_hist.empty
+    zero_row = zero_hist.iloc[0]
+    res_zero = resolve_fighter(zero_row["name"], "Lightweight", predictor.fighters, predictor.roster)
+    assert res_zero.status is ResolutionStatus.EXACT and res_zero.is_known_zero_history
+    pred_zero = predictor.predict_ids(
+        b0.res_1.prediction_fighter_id,
+        res_zero.prediction_fighter_id,
+        weight_class="Lightweight",
+        scheduled_rounds=3,
+        is_title=False,
+    )
+    sub_zero = ForecastSubmission.from_prediction(
+        event=ev,
+        fighter_a=b0.res_1,
+        fighter_b=res_zero,
+        context=BoutContext("Lightweight", 3, False),
+        prediction=pred_zero,
+        provenance=provenance,
+    )
+    w_zero = ledger.record_forecast(sub_zero)
+    assert w_zero.created is True
+    assert w_zero.record.matchup_cohort is MatchupCohort.KNOWN_ZERO_HISTORY
+    assert w_zero.record.fighter_b_history_cohort is FighterCohort.KNOWN_ZERO_HISTORY
+    assert w_zero.record.fighter_b_id == zero_row["fighter_id"]
+    assert w_zero.record.fighter_b_prior_fights == 0
+
+    # 2. Real predict_fight output integration.
+    fid_a, fid_b = predictor.roster["fighter_id"].iloc[0], predictor.roster["fighter_id"].iloc[1]
+    ctx_pf = BoutContext("Welterweight", 5, True)
+    pf = predictor.predict_fight(
+        fid_a, fid_b, explain=False,
+        weight_class=ctx_pf.weight_class,
+        scheduled_rounds=ctx_pf.scheduled_rounds,
+        is_title=ctx_pf.is_title,
+    )
+    sub_pf = ForecastSubmission.from_prediction(
+        event=ev,
+        fighter_a=FighterEntry(pf["fighter_a"]["fighter_id"], pf["fighter_a"]["display_name"], ResolutionStatus.EXACT, pf["fighter_a"]["n_fights"]),
+        fighter_b=FighterEntry(pf["fighter_b"]["fighter_id"], pf["fighter_b"]["display_name"], ResolutionStatus.EXACT, pf["fighter_b"]["n_fights"]),
+        context=ctx_pf,
+        prediction=pf,
+        provenance=provenance,
+    )
+    w_pf = ledger.record_forecast(sub_pf)
+    assert w_pf.created is True
+    assert w_pf.record.prob_a == pf["prob_a"]
+    assert w_pf.record.method_overall == pf["method"]["overall"]
+
+    # 3. Real predictor with missing method_model (temporarily swapped in-memory only) stores NULL method fields.
+    orig_method = predictor.method_model
+    try:
+        predictor.method_model = None
+        # Provenance mismatch detection when disk still has method_model.joblib while predictor has None!
+        with pytest.raises(ModelProvenanceMismatchError, match="method_model"):
+            collect_model_provenance(MODELS_DIR, predictor=predictor, data_dir=PROCESSED_DIR)
+
+        pred_no_m = predictor.predict_ids(fid_a, fid_b, weight_class="Welterweight", scheduled_rounds=3, is_title=False)
+        assert pred_no_m["method"] is None
+    finally:
+        predictor.method_model = orig_method
+
+    # Build a temp models dir without method_model.joblib so provenance genuinely matches.
+    models_no_m = tmp_path / "models_no_method"
+    models_no_m.mkdir()
+    shutil.copy2(MODELS_DIR / "model.joblib", models_no_m / "model.joblib")
+    shutil.copy2(MODELS_DIR / "model_metadata.json", models_no_m / "model_metadata.json")
+    prov_no_m = collect_model_provenance(
+        models_no_m,
+        data_dir=PROCESSED_DIR,
+        predictor_as_of_date=str(predictor.as_of.date()),
+    )
+    sub_no_m = ForecastSubmission.from_prediction(
+        event=ev,
+        fighter_a=FighterEntry(pf["fighter_a"]["fighter_id"], pf["fighter_a"]["display_name"], ResolutionStatus.EXACT, pf["fighter_a"]["n_fights"]),
+        fighter_b=FighterEntry(pf["fighter_b"]["fighter_id"], pf["fighter_b"]["display_name"], ResolutionStatus.EXACT, pf["fighter_b"]["n_fights"]),
+        context=BoutContext("Welterweight", 3, False),
+        prediction=pred_no_m,
+        provenance=prov_no_m,
+    )
+    w_no_m = ledger.record_forecast(sub_no_m)
+    assert w_no_m.created is True
+    assert w_no_m.record.method_overall is None
+    assert w_no_m.record.round_probs is None
+    assert w_no_m.record.revision_number == 2
+    assert w_no_m.record.model_artifact_fingerprint != w_pf.record.model_artifact_fingerprint
