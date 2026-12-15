@@ -530,44 +530,117 @@ def cached_card(page: str) -> pd.DataFrame:
     return fetch_fight_card(page)
 
 
-def card_predictions(card: pd.DataFrame) -> pd.DataFrame:
-    from src.upcoming import match_fighter
-    names = roster.set_index("fighter_id")["display_name"]
+def _on_identity_select(slot_key: str, widget_key: str) -> None:
+    """Persist or clear a manual fighter identity choice in scoped session state."""
+    val = st.session_state.get(widget_key, "")
+    overrides = st.session_state.setdefault("card_identity_overrides", {})
+    if val:
+        overrides[slot_key] = val
+    else:
+        overrides.pop(slot_key, None)
+
+
+def _clear_identity_override(slot_key: str, widget_key: str) -> None:
+    """Clear a manual fighter identity override and reset its selection widget."""
+    st.session_state.setdefault("card_identity_overrides", {}).pop(slot_key, None)
+    st.session_state[widget_key] = ""
+
+
+def card_predictions(
+    card: pd.DataFrame,
+    *,
+    event_key: str = "",
+    manual_overrides: dict[str, str] | None = None,
+) -> tuple[pd.DataFrame, list, list[str]]:
+    from src.identity import ResolutionStatus, resolve_card
+
+    bouts, stale_keys = resolve_card(
+        card, predictor.fighters, roster, event_key=event_key, manual_overrides=manual_overrides,
+    )
     rows = []
-    for r in card.itertuples():
-        ids, notes = [], []
-        for name in (r.fighter_1, r.fighter_2):
-            fid, how = match_fighter(name, r.weight_class, predictor.fighters, roster)
-            ids.append(fid)
-            if fid.startswith("new_"):
-                notes.append(f"{name}: not in UFCStats data")
-        is_title = "championship" in (r.notes or "").lower()
+    for r, bout in zip(card.itertuples(), bouts):
+        res_1, res_2 = bout.res_1, bout.res_2
+        notes = []
+        for raw_name, res in ((r.fighter_1, res_1), (r.fighter_2, res_2)):
+            shown_name = str(raw_name).strip() if raw_name is not None and not pd.isna(raw_name) else ""
+            label_name = shown_name or "(missing name)"
+            if res.status is ResolutionStatus.INVALID:
+                notes.append(f"{label_name}: invalid fighter name")
+            elif res.status is ResolutionStatus.AMBIGUOUS:
+                notes.append(f"{label_name}: multiple fighters match — select below")
+            elif res.status is ResolutionStatus.UNKNOWN:
+                notes.append(f"{label_name}: not in UFCStats data (neutral profile; limited data)")
+            elif res.status is ResolutionStatus.INFERRED:
+                cand = res.resolved_candidate
+                target = cand.display_name if cand else res.fighter_id
+                if res.match_route == "suffix":
+                    notes.append(f"{label_name}: inferred via suffix ({target})")
+                else:
+                    notes.append(f"{label_name}: inferred ({target})")
+            elif res.status is ResolutionStatus.MANUAL:
+                cand = res.resolved_candidate
+                target = cand.display_name if cand else res.fighter_id
+                notes.append(f"{label_name}: selected manually ({target})")
+            elif res.status is ResolutionStatus.ALIAS:
+                cand = res.resolved_candidate
+                target = cand.display_name if cand else res.fighter_id
+                notes.append(f"{label_name}: matched via alias ({target})")
+
+        is_title = "championship" in (str(r.notes or "")).lower()
         five = is_title or r.Index == 0  # main event (first bout listed) or title fight
-        p = predictor.predict_ids(*ids, weight_class=r.weight_class, scheduled_rounds=5 if five else 3,
-                                  is_title=is_title)
-        m = p["method"]
-        for name, fid, n in ((r.fighter_1, ids[0], p["a_prior_fights"]), (r.fighter_2, ids[1], p["b_prior_fights"])):
-            if fid.startswith("new_"):
-                continue
-            if n == 0:
-                notes.append(f"{name}: UFC debut")
-            elif n < 3:
-                notes.append(f"{name}: {n} UFC fight{'s' if n > 1 else ''}")
+        scheduled_rounds = 5 if five else 3
+
+        if not bout.predictable:
+            prob_a = float("nan")
+            prob_b = float("nan")
+            method_overall = None
+            ko_sub_dec = "—"
+            if bout.block_reason and "same fighter" in bout.block_reason.lower():
+                notes.append("Duplicate fighter assignment — prediction withheld")
+                most_likely = "Invalid bout (same fighter)"
+            elif res_1.is_invalid or res_2.is_invalid:
+                most_likely = "Invalid bout"
+            else:
+                most_likely = "Select fighter to predict"
+        else:
+            pid_1, pid_2 = res_1.prediction_fighter_id, res_2.prediction_fighter_id
+            p = predictor.predict_ids(pid_1, pid_2, weight_class=r.weight_class,
+                                      scheduled_rounds=scheduled_rounds, is_title=is_title)
+            prob_a, prob_b = p["prob_a"], p["prob_b"]
+            m = p["method"]
+            method_overall = dict(m["overall"]) if m else None
+            for raw_name, res, n in ((r.fighter_1, res_1, p["a_prior_fights"]),
+                                     (r.fighter_2, res_2, p["b_prior_fights"])):
+                if res.is_unknown_external:
+                    continue
+                if n == 0:
+                    notes.append(f"{raw_name}: known in UFCStats (0 prior UFC fights)")
+                elif n < 3:
+                    notes.append(f"{raw_name}: {n} UFC fight{'s' if n > 1 else ''}")
+            most_likely = (f"{r.fighter_1 if m['most_likely']['winner'] == 'A' else r.fighter_2} by "
+                           f"{METHOD_LABELS[m['most_likely']['method']]} ({m['most_likely']['prob']:.0%})"
+                           if m else "—")
+            ko_sub_dec = (" / ".join(f"{m['overall'][k]:.0%}" for k in METHOD_LABELS) if m else "—")
+
+        card_note = str(r.notes).strip() if r.notes is not None and not pd.isna(r.notes) else ""
         rows.append({
             "segment": r.segment, "Weight class": r.weight_class,
-            "Fighter 1": r.fighter_1, "F1 win": p["prob_a"], "F2 win": p["prob_b"], "Fighter 2": r.fighter_2,
-            "Most likely result": (f"{r.fighter_1 if m['most_likely']['winner'] == 'A' else r.fighter_2} by "
-                                   f"{METHOD_LABELS[m['most_likely']['method']]} ({m['most_likely']['prob']:.0%})"
-                                   if m else "—"),
-            "KO / Sub / Dec": (" / ".join(f"{m['overall'][k]:.0%}" for k in METHOD_LABELS) if m else "—"),
-            "Bout": f"{r.weight_class} · {5 if five else 3} rds" + (" · title" if is_title else ""),
+            "Fighter 1": r.fighter_1, "F1 win": prob_a, "F2 win": prob_b, "Fighter 2": r.fighter_2,
+            "Most likely result": most_likely,
+            "KO / Sub / Dec": ko_sub_dec,
+            "Bout": f"{r.weight_class} · {scheduled_rounds} rds" + (" · title" if is_title else ""),
             # structured bout context, kept for the Open-in-Predict callback (never parsed from "Bout")
-            "scheduled_rounds": 5 if five else 3, "is_title": is_title,
-            "Notes": "; ".join([n for n in notes] + ([r.notes] if r.notes else [])) or "—",
-            "id_1": ids[0], "id_2": ids[1],
-            "display_1": names.get(ids[0]), "display_2": names.get(ids[1]),
+            "scheduled_rounds": scheduled_rounds, "is_title": is_title,
+            "Notes": "; ".join(notes + ([card_note] if card_note else [])) or "—",
+            "id_1": res_1.prediction_fighter_id, "id_2": res_2.prediction_fighter_id,
+            "display_1": res_1.display_name, "display_2": res_2.display_name,
+            "status_1": res_1.status.value, "status_2": res_2.status.value,
+            "reason_1": res_1.reason, "reason_2": res_2.reason,
+            "slot_key_1": bout.slot_key_1, "slot_key_2": bout.slot_key_2,
+            "predictable": bout.predictable, "block_reason": bout.block_reason,
+            "method_overall": method_overall,
         })
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows), bouts, stale_keys
 
 
 def _open_bout(display_a: str, display_b: str, weight_class: str, scheduled_rounds: int, is_title: bool):
@@ -581,6 +654,12 @@ def _open_bout(display_a: str, display_b: str, weight_class: str, scheduled_roun
         "result": result,
     })
     _sync_method_controls(result)
+
+
+def _bout_open_label(row: pd.Series) -> str:
+    f1 = row["display_1"] if row["status_1"] in ("inferred", "manual") and row["display_1"] else row["Fighter 1"]
+    f2 = row["display_2"] if row["status_2"] in ("inferred", "manual") and row["display_2"] else row["Fighter 2"]
+    return f"{f1} vs. {f2}"
 
 
 with tab_card:
@@ -599,6 +678,8 @@ with tab_card:
         if events is not None and events.empty:
             st.info("No scheduled events found.")
         elif events is not None:
+            if st.session_state.get("card_event") not in range(len(events)):
+                st.session_state.pop("card_event", None)
             c_ev, c_refresh = st.columns([5, 1], vertical_alignment="bottom")
             with c_ev:
                 ev_i = st.selectbox("Event", range(len(events)), key="card_event",
@@ -617,10 +698,75 @@ with tab_card:
             if card is not None and card.empty:
                 st.info("No bouts announced on Wikipedia for this event yet.")
             elif card is not None:
-                preds = card_predictions(card)
+                from src.identity import ResolutionStatus, make_event_key
+
+                event_key = make_event_key(event.page, event.event, event.date)
+                overrides = st.session_state.setdefault("card_identity_overrides", {})
+                preds, bouts, stale_keys = card_predictions(
+                    card, event_key=event_key, manual_overrides=overrides,
+                )
+                for sk in stale_keys:
+                    overrides.pop(sk, None)
+                    st.session_state[f"id_pick_{sk}"] = ""
+
+                st.session_state["card_state"] = {
+                    "event_key": event_key,
+                    "event": event.event,
+                    "stale_keys_cleared": list(stale_keys),
+                    "bouts": [
+                        {
+                            "bout_index": int(idx),
+                            "weight_class": row["Weight class"],
+                            "fighter_1": row["Fighter 1"],
+                            "fighter_2": row["Fighter 2"],
+                            "slot_key_1": bout.slot_key_1,
+                            "slot_key_2": bout.slot_key_2,
+                            "id_1": bout.res_1.prediction_fighter_id,
+                            "id_2": bout.res_2.prediction_fighter_id,
+                            "display_1": bout.res_1.display_name,
+                            "display_2": bout.res_2.display_name,
+                            "status_1": bout.res_1.status.value,
+                            "status_2": bout.res_2.status.value,
+                            "predictable": bool(bout.predictable),
+                            "block_reason": bout.block_reason,
+                            "prob_a": None if pd.isna(row["F1 win"]) else float(row["F1 win"]),
+                            "prob_b": None if pd.isna(row["F2 win"]) else float(row["F2 win"]),
+                            "method_overall": row["method_overall"],
+                            "scheduled_rounds": int(row["scheduled_rounds"]),
+                            "is_title": bool(row["is_title"]),
+                        }
+                        for (idx, row), bout in zip(preds.iterrows(), bouts)
+                    ],
+                }
+
                 days = (event.date - pd.Timestamp.today().date()).days
                 when = "today" if days == 0 else f"in {days} day{'s' if days != 1 else ''}"
                 st.markdown(f"**{event.event}** · {event.date:%A %d %B %Y} ({when}) · {len(preds)} bouts")
+
+                n_ambig = sum(1 for b in bouts if b.res_1.is_ambiguous or b.res_2.is_ambiguous)
+                n_invalid = sum(
+                    1 for b in bouts
+                    if (not b.predictable) and not (b.res_1.is_ambiguous or b.res_2.is_ambiguous)
+                )
+                inferred_msgs = []
+                for idx, b in enumerate(bouts):
+                    bout_title = f"{preds.at[idx, 'Fighter 1']} vs. {preds.at[idx, 'Fighter 2']}"
+                    for res in (b.res_1, b.res_2):
+                        if res.status is ResolutionStatus.INFERRED:
+                            inferred_msgs.append(f"{res.input_name} ({bout_title}): {res.reason}")
+                if n_ambig:
+                    st.warning(
+                        f"{n_ambig} bout{'s have' if n_ambig != 1 else ' has'} ambiguous fighter "
+                        "identities. Predictions are withheld until you select the intended fighter below."
+                    )
+                if n_invalid:
+                    st.error(
+                        f"{n_invalid} bout{'s were' if n_invalid != 1 else ' was'} withheld because of a "
+                        "missing/unusable fighter name or duplicate fighter assignment."
+                    )
+                if inferred_msgs:
+                    st.info("Inferred fighter identities: " + " · ".join(inferred_msgs))
+
                 show_cols = ["Bout", "Fighter 1", "F1 win", "F2 win", "Fighter 2", "Most likely result",
                              "KO / Sub / Dec", "Notes"]
                 pct = dict(format="percent", min_value=0.0, max_value=1.0)
@@ -638,21 +784,75 @@ with tab_card:
                             "Notes": st.column_config.TextColumn(width="medium"),
                         })
 
-                openable = preds[preds["display_1"].notna() & preds["display_2"].notna()]
+                resolution_slots = []
+                for idx, b in enumerate(bouts):
+                    bout_title = f"{preds.at[idx, 'Fighter 1']} vs. {preds.at[idx, 'Fighter 2']} ({preds.at[idx, 'Weight class']})"
+                    dup_err = (not b.predictable and b.block_reason and "same fighter" in b.block_reason.lower())
+                    corners = []
+                    for side_num, raw_name, sk, auto_res, eff_res in (
+                        (1, preds.at[idx, "Fighter 1"], b.slot_key_1, b.auto_1, b.res_1),
+                        (2, preds.at[idx, "Fighter 2"], b.slot_key_2, b.auto_2, b.res_2),
+                    ):
+                        if auto_res.has_alternatives:
+                            corners.append((side_num, raw_name, sk, auto_res, eff_res))
+                    if corners or dup_err:
+                        resolution_slots.append((bout_title, b, dup_err, corners))
+
+                if resolution_slots:
+                    st.markdown("##### Fighter identity resolution")
+                    for bout_title, b, dup_err, corners in resolution_slots:
+                        if dup_err:
+                            st.error(f"**{bout_title}**: {b.block_reason} Choose a different candidate or clear a selection.")
+                        for side_num, raw_name, sk, auto_res, eff_res in corners:
+                            wkey = f"id_pick_{sk}"
+                            st.session_state[wkey] = overrides.get(sk, "")
+                            opts = [""] + [c.fighter_id for c in auto_res.candidates]
+                            if auto_res.is_ambiguous:
+                                default_lbl = "— Select fighter —"
+                                prompt = f"Resolve {raw_name} ({bout_title}, corner {side_num})"
+                            else:
+                                auto_cand = auto_res.resolved_candidate
+                                auto_lbl = auto_cand.label if auto_cand else str(auto_res.fighter_id)
+                                default_lbl = f"Auto (inferred): {auto_lbl}"
+                                prompt = f"Override inferred {raw_name} ({bout_title}, corner {side_num})"
+                            opt_labels = {"": default_lbl, **{c.fighter_id: c.label for c in auto_res.candidates}}
+                            c_pick, c_clr = st.columns([5, 1], vertical_alignment="bottom")
+                            with c_pick:
+                                st.selectbox(
+                                    prompt, opts, key=wkey, format_func=opt_labels.get,
+                                    on_change=_on_identity_select, args=(sk, wkey),
+                                )
+                            with c_clr:
+                                st.button(
+                                    "Clear", key=f"id_clear_{sk}", width="stretch",
+                                    disabled=sk not in overrides,
+                                    on_click=_clear_identity_override, args=(sk, wkey),
+                                )
+                            st.caption(eff_res.reason)
+
+                openable = preds[
+                    preds["predictable"]
+                    & preds["display_1"].notna()
+                    & preds["display_2"].notna()
+                    & (preds["id_1"] != preds["id_2"])
+                ]
                 if len(openable):
+                    if st.session_state.get("card_bout") not in openable.index:
+                        st.session_state.pop("card_bout", None)
                     c_bout, c_open = st.columns([5, 2], vertical_alignment="bottom")
                     with c_bout:
                         b_i = st.selectbox("Full breakdown for a bout", openable.index, key="card_bout",
-                                           format_func=lambda i: f"{preds.at[i, 'Fighter 1']} vs. "
-                                                                 f"{preds.at[i, 'Fighter 2']}")
+                                           format_func=lambda i: _bout_open_label(preds.loc[i]))
                     with c_open:
                         st.button("Open in Predict tab", icon=":material/open_in_new:", width="stretch",
                                   on_click=_open_bout,
                                   args=(openable.at[b_i, "display_1"], openable.at[b_i, "display_2"],
                                         openable.at[b_i, "Weight class"], int(openable.at[b_i, "scheduled_rounds"]),
                                         bool(openable.at[b_i, "is_title"])))
-                st.markdown(f'<p class="fp-disclaimer">{DISCLAIMER} Fighters not in the UFCStats data are '
-                            "scored as debutants with neutral (league-average) profiles.</p>",
+                st.markdown(f'<p class="fp-disclaimer">{DISCLAIMER} Fighters not found in UFCStats are '
+                            "scored with neutral (league-average) profiles due to limited UFC data — they are not "
+                            "necessarily confirmed UFC debutants. Bouts with ambiguous or invalid identities are "
+                            "held until resolved.</p>",
                             unsafe_allow_html=True)
 
 
