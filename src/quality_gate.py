@@ -38,9 +38,11 @@ SUPPORTED_ROUND_COUNTS = (3, 5)
 # - round_split.json stores unrounded floats normalized to sum to 1.0.
 # - method_model test_mean_predicted / test_actual_share are rounded to 4 decimals (max sum drift <= 1.5e-4).
 # - evaluation.test_results rounds metrics to 4 decimals via results_table().round(4) (max diff <= 5e-5).
+# - non-refit releases deploy the evaluated model itself, so agreement is exact up to float precision.
 ROUND_SPLIT_SUM_TOLERANCE = 1e-6
 METHOD_SHARE_SUM_TOLERANCE = 1e-3
 METRIC_ROUNDING_TOLERANCE = 1e-4
+NON_REFIT_AGREEMENT_TOLERANCE = 1e-9
 
 # The seven release artifacts committed by the automated refresh workflow.
 # Deployment release gates require all seven files (distinct from runtime Predictor,
@@ -58,13 +60,26 @@ REQUIRED_RELEASE_ARTIFACTS = (
 _MISSING = object()
 _UNSET = object()
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 # ---------------------------------------------------------------------------
 # Low-level field validators
 # ---------------------------------------------------------------------------
-def _is_finite_number(value: Any) -> bool:
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+def _to_finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        fval = float(value)
+    except OverflowError:
+        return None
+    return fval if math.isfinite(fval) else None
+
+
+def _fmt_int(value: int) -> str:
+    if value.bit_length() > 256:
+        return f"<{'-' if value < 0 else '+'}int ({value.bit_length()} bits)>"
+    return str(value)
 
 
 def _validate_finite_float(
@@ -84,10 +99,18 @@ def _validate_finite_float(
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         fails.append(f"{field}: got {value!r} (expected {expected_desc})")
         return None
-    if not math.isfinite(value):
-        fails.append(f"{field}: got non-finite value {value!r} (expected {expected_desc})")
+    try:
+        fval = float(value)
+    except OverflowError:
+        sign = "-" if value < 0 else "+"
+        fails.append(
+            f"{field}: got extreme numeric value overflowing finite float "
+            f"(sign {sign}, {value.bit_length()} bits; expected {expected_desc})"
+        )
         return None
-    fval = float(value)
+    if not math.isfinite(fval):
+        fails.append(f"{field}: got non-finite value {fval!r} (expected {expected_desc})")
+        return None
     if min_value is not None:
         if (min_inclusive and fval < min_value) or (not min_inclusive and fval <= min_value):
             fails.append(f"{field}: got {fval!r} (expected {expected_desc})")
@@ -124,7 +147,7 @@ def _validate_int(value: Any, field: str, fails: list[str], *, min_value: int = 
         fails.append(f"{field}: got {value!r} (expected {expected})")
         return None
     if value < min_value:
-        fails.append(f"{field}: got {value} (expected {expected})")
+        fails.append(f"{field}: got {_fmt_int(value)} (expected {expected})")
         return None
     return value
 
@@ -147,6 +170,14 @@ def _validate_non_empty_str(value: Any, field: str, fails: list[str]) -> str | N
         fails.append(f"{field}: got {value!r} (expected non-empty string)")
         return None
     return value
+
+
+def _validate_selected_model_name(value: Any, field: str, fails: list[str]) -> str | None:
+    name = _validate_non_empty_str(value, field, fails)
+    if name is not None and name.startswith("baseline_"):
+        fails.append(f"{field}: got {name!r} (expected a trained model name, not a baseline)")
+        return None
+    return name
 
 
 def _parse_iso_date(value: Any, field: str, fails: list[str]) -> date | None:
@@ -300,6 +331,12 @@ def _check_data_source(
                 f"{prefix}.n_binary_outcome_fights: got {n_binary} > {prefix}.n_fights ({n_fights}) "
                 f"(expected <= {n_fights})"
             )
+        if "commit" in ds and ds["commit"] is not None:
+            commit = ds["commit"]
+            if not isinstance(commit, str) or not _GIT_SHA_RE.match(commit):
+                fails.append(
+                    f"{prefix}.commit: got {commit!r} (expected 40-character lowercase hex git SHA or null)"
+                )
     latest_date = _parse_iso_date(ds.get("latest_fight_date", _MISSING), f"{prefix}.latest_fight_date", fails)
     return n_fights, n_binary, latest_date
 
@@ -329,7 +366,7 @@ def _check_periods(
         parsed[split_name] = {"start": start, "end": end, "n_fights": count}
 
     if "min_train_date" in periods:
-        _parse_iso_date(periods["min_train_date"], f"{prefix}.min_train_date", fails)
+        parsed["min_train_date"] = _parse_iso_date(periods["min_train_date"], f"{prefix}.min_train_date", fails)
 
     train_end = parsed.get("train", {}).get("end")
     val_start = parsed.get("validation", {}).get("start")
@@ -370,7 +407,12 @@ def _check_periods(
 
 
 def _parse_test_results(
-    evaluation: dict, prefix: str, fails: list[str], *, validate_all_metrics: bool
+    evaluation: dict,
+    prefix: str,
+    fails: list[str],
+    *,
+    validate_all_metrics: bool,
+    validate_n: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], int | None]:
     raw_rows = _get_list(evaluation, "test_results", prefix, fails, non_empty=True)
     if raw_rows is None:
@@ -391,14 +433,16 @@ def _parse_test_results(
         row_prefix = f"{prefix}[{name}]"
         ll = _validate_log_loss(row.get("log_loss", _MISSING), f"{row_prefix}.log_loss", fails)
         parsed: dict[str, Any] = {"log_loss": ll}
-        if validate_all_metrics:
+        if validate_all_metrics or validate_n:
             n_val = _validate_int(row.get("n", _MISSING), f"{row_prefix}.n", fails, min_value=1)
+            parsed["n"] = n_val
+            if n_val is not None:
+                sample_sizes[name] = n_val
+        if validate_all_metrics:
             acc = _validate_unit_interval(row.get("accuracy", _MISSING), f"{row_prefix}.accuracy", fails)
             brier = _validate_unit_interval(row.get("brier", _MISSING), f"{row_prefix}.brier", fails)
             auc = _validate_unit_interval(row.get("roc_auc", _MISSING), f"{row_prefix}.roc_auc", fails)
-            parsed.update({"n": n_val, "accuracy": acc, "brier": brier, "roc_auc": auc})
-            if n_val is not None:
-                sample_sizes[name] = n_val
+            parsed.update({"accuracy": acc, "brier": brier, "roc_auc": auc})
         rows_by_model[name] = parsed
 
     common_n: int | None = None
@@ -415,11 +459,7 @@ def _parse_test_results(
 
 
 def _check_winner_model(evaluation: dict, fails: list[str]) -> dict[str, Any]:
-    sel = _validate_non_empty_str(evaluation.get("selected_model", _MISSING), "evaluation.selected_model", fails)
-    if sel is not None and sel.startswith("baseline_"):
-        fails.append(
-            f"evaluation.selected_model: got {sel!r} (expected a trained model name, not a baseline)"
-        )
+    sel = _validate_selected_model_name(evaluation.get("selected_model", _MISSING), "evaluation.selected_model", fails)
 
     rows_by_model, common_test_n = _parse_test_results(
         evaluation, "evaluation.test_results", fails, validate_all_metrics=True
@@ -503,9 +543,9 @@ def _check_winner_model(evaluation: dict, fails: list[str]) -> dict[str, Any]:
                             f"{entry_prefix}.calibration_crossfit_log_loss: missing entry for "
                             f"calibration_method {cal_method!r}"
                         )
-                    elif val_ll is not None and _is_finite_number(cal_scores[cal_method]):
-                        chosen_score = float(cal_scores[cal_method])
-                        if abs(val_ll - chosen_score) > 1e-9:
+                    else:
+                        chosen_score = _to_finite_float(cal_scores[cal_method])
+                        if val_ll is not None and chosen_score is not None and abs(val_ll - chosen_score) > 1e-9:
                             fails.append(
                                 f"{entry_prefix}.validation_log_loss_crossfit: got {val_ll!r}, "
                                 f"expected to match calibration_crossfit_log_loss[{cal_method!r}] "
@@ -535,13 +575,13 @@ def _check_winner_model(evaluation: dict, fails: list[str]) -> dict[str, Any]:
     }
 
 
-def _check_agreement(agree: dict, fails: list[str], *, enforce_thresholds: bool) -> None:
+def _check_agreement(agree: dict, fails: list[str], *, refit_on_all_data: bool) -> None:
     prefix = "meta.production_fit.agreement_with_evaluated_on_test"
     mad = _validate_unit_interval(agree.get("mean_abs_diff", _MISSING), f"{prefix}.mean_abs_diff", fails)
     sfr = _validate_unit_interval(
         agree.get("same_favourite_rate", _MISSING), f"{prefix}.same_favourite_rate", fails
     )
-    if enforce_thresholds:
+    if refit_on_all_data:
         if mad is not None and mad > MAX_REFIT_MEAN_ABS_DIFF:
             fails.append(
                 f"{prefix}.mean_abs_diff: deployed refit differs from the evaluated model by "
@@ -552,11 +592,53 @@ def _check_agreement(agree: dict, fails: list[str], *, enforce_thresholds: bool)
                 f"{prefix}.same_favourite_rate: deployed refit picks the same favourite only "
                 f"{sfr:.1%} of the time (< {MIN_REFIT_SAME_FAVOURITE:.0%}, expected >= {MIN_REFIT_SAME_FAVOURITE:.0%})"
             )
+    else:
+        # When refit_on_all_data is False, src.train deploys the evaluated model itself,
+        # so deployed and evaluated predictions on test fights must agree identically.
+        if mad is not None and mad > NON_REFIT_AGREEMENT_TOLERANCE:
+            fails.append(
+                f"{prefix}.mean_abs_diff: non-refit deployed model differs from evaluated model by "
+                f"{mad:.6f} (expected <= {NON_REFIT_AGREEMENT_TOLERANCE})"
+            )
+        if sfr is not None and sfr < 1.0 - NON_REFIT_AGREEMENT_TOLERANCE:
+            fails.append(
+                f"{prefix}.same_favourite_rate: non-refit deployed model same_favourite_rate is "
+                f"{sfr:.6f} (expected 1.0 within {NON_REFIT_AGREEMENT_TOLERANCE})"
+            )
 
 
 def _check_production_fit(
-    meta: dict, latest_date: date | None, n_fights: int | None, fails: list[str]
+    meta: dict,
+    latest_date: date | None,
+    n_fights: int | None,
+    periods: dict[str, dict[str, Any]] | None,
+    fails: list[str],
 ) -> bool | None:
+    train_p = periods.get("train") if periods else None
+    val_p = periods.get("validation") if periods else None
+    test_p = periods.get("test") if periods else None
+    train_n = train_p["n_fights"] if train_p else None
+    val_n = val_p["n_fights"] if val_p else None
+    test_n = test_p["n_fights"] if test_p else None
+
+    n_train_ex: int | None = None
+    if "n_training_examples" in meta:
+        n_train_ex = _validate_int(meta["n_training_examples"], "meta.n_training_examples", fails, min_value=1)
+        if n_train_ex is not None and train_n is not None and n_train_ex != train_n:
+            fails.append(
+                f"meta.n_training_examples: got {n_train_ex}, does not match "
+                f"meta.periods.train.n_fights ({train_n})"
+            )
+    if "n_training_rows_mirrored" in meta:
+        n_mirrored = _validate_int(
+            meta["n_training_rows_mirrored"], "meta.n_training_rows_mirrored", fails, min_value=1
+        )
+        base_n = train_n if train_n is not None else n_train_ex
+        if n_mirrored is not None and base_n is not None and n_mirrored != 2 * base_n:
+            fails.append(
+                f"meta.n_training_rows_mirrored: got {n_mirrored}, expected 2 * training examples ({2 * base_n})"
+            )
+
     pf = _get_mapping(meta, "production_fit", "meta.production_fit", fails)
     if pf is None:
         return None
@@ -574,6 +656,10 @@ def _check_production_fit(
             f"meta.production_fit.n_fights: got {pf_n} > meta.data_source.n_fights ({n_fights}) "
             f"(expected <= {n_fights})"
         )
+    if train_p and train_p["start"] is not None and pf_start is not None and pf_start != train_p["start"]:
+        fails.append(
+            f"meta.production_fit.start: got {pf_start}, does not match meta.periods.train.start ({train_p['start']})"
+        )
 
     agree = pf.get("agreement_with_evaluated_on_test", _MISSING)
     if refit is True:
@@ -582,6 +668,17 @@ def _check_production_fit(
                 f"meta.production_fit.end: production model fit ends {pf_end} but data runs to "
                 f"{latest_date} (expected == {latest_date})"
             )
+        elif pf_end is not None and test_p and test_p["end"] is not None and pf_end != test_p["end"]:
+            fails.append(
+                f"meta.production_fit.end: got {pf_end}, does not match meta.periods.test.end ({test_p['end']})"
+            )
+        if pf_n is not None and train_n is not None and val_n is not None and test_n is not None:
+            expected_refit_n = train_n + val_n + test_n
+            if pf_n != expected_refit_n:
+                fails.append(
+                    f"meta.production_fit.n_fights: got {pf_n}, does not match "
+                    f"train + validation + test split counts ({expected_refit_n})"
+                )
         if agree is _MISSING or agree is None:
             fails.append(
                 "meta.production_fit.agreement_with_evaluated_on_test: "
@@ -593,12 +690,22 @@ def _check_production_fit(
                 f"got {type(agree).__name__} ({agree!r}), expected object"
             )
         else:
-            _check_agreement(agree, fails, enforce_thresholds=True)
+            _check_agreement(agree, fails, refit_on_all_data=True)
     elif refit is False:
         if pf_end is not None and latest_date is not None and pf_end > latest_date:
             fails.append(
                 f"meta.production_fit.end: got {pf_end} > meta.data_source.latest_fight_date ({latest_date}) "
                 f"(expected <= {latest_date})"
+            )
+        if pf_end is not None and val_p and val_p["end"] is not None and pf_end != val_p["end"]:
+            fails.append(
+                f"meta.production_fit.end: non-refit model ends {pf_end}, does not match "
+                f"meta.periods.validation.end ({val_p['end']})"
+            )
+        if pf_n is not None and train_n is not None and pf_n != train_n:
+            fails.append(
+                f"meta.production_fit.n_fights: non-refit count is {pf_n}, does not match "
+                f"meta.periods.train.n_fights ({train_n})"
             )
         if agree is not _MISSING and agree is not None:
             if not isinstance(agree, dict):
@@ -607,8 +714,71 @@ def _check_production_fit(
                     f"got {type(agree).__name__} ({agree!r}), expected object"
                 )
             else:
-                _check_agreement(agree, fails, enforce_thresholds=False)
+                _check_agreement(agree, fails, refit_on_all_data=False)
     return refit
+
+
+def _reconcile_selected_test_metrics(
+    meta: dict,
+    sel: str | None,
+    sel_row: dict[str, Any] | None,
+    fails: list[str],
+    *,
+    meta_prefix: str,
+    eval_prefix: str,
+    metrics: tuple[str, ...],
+) -> bool:
+    """Validate and reconcile model_type and test_metrics against selected test_results."""
+    reconciled = True
+    meta_model = _validate_selected_model_name(meta.get("model_type", _MISSING), f"{meta_prefix}.model_type", fails)
+    if meta_model is not None and sel is not None and meta_model != sel:
+        fails.append(f"{meta_prefix}.model_type: got {meta_model!r}, does not match {eval_prefix}.selected_model ({sel!r})")
+        reconciled = False
+
+    tm = _get_mapping(meta, "test_metrics", f"{meta_prefix}.test_metrics", fails)
+    if tm is None:
+        return False
+
+    tm_model = _validate_selected_model_name(tm.get("model", _MISSING), f"{meta_prefix}.test_metrics.model", fails)
+    tm_n = _validate_int(tm.get("n", _MISSING), f"{meta_prefix}.test_metrics.n", fails, min_value=1)
+    tm_vals: dict[str, float | None] = {}
+    for metric_name in metrics:
+        validator = _validate_log_loss if metric_name == "log_loss" else _validate_unit_interval
+        tm_vals[metric_name] = validator(tm.get(metric_name, _MISSING), f"{meta_prefix}.test_metrics.{metric_name}", fails)
+    if meta_model is None or tm_model is None or tm_n is None or any(v is None for v in tm_vals.values()):
+        reconciled = False
+
+    if tm_model is not None and sel is not None and tm_model != sel:
+        fails.append(
+            f"{meta_prefix}.test_metrics.model: got {tm_model!r}, does not match {eval_prefix}.selected_model ({sel!r})"
+        )
+        reconciled = False
+    elif tm_model is not None and meta_model is not None and tm_model != meta_model:
+        fails.append(
+            f"{meta_prefix}.test_metrics.model: got {tm_model!r}, does not match {meta_prefix}.model_type ({meta_model!r})"
+        )
+        reconciled = False
+
+    if sel_row is not None:
+        eval_n = sel_row.get("n")
+        if tm_n is not None and eval_n is not None and tm_n != eval_n:
+            fails.append(
+                f"{meta_prefix}.test_metrics.n: got {tm_n}, does not match "
+                f"{eval_prefix}.test_results[{sel}].n ({eval_n})"
+            )
+            reconciled = False
+        for metric_name, meta_val in tm_vals.items():
+            eval_val = sel_row.get(metric_name)
+            if meta_val is not None and eval_val is not None:
+                diff = abs(meta_val - eval_val)
+                if diff > METRIC_ROUNDING_TOLERANCE:
+                    fails.append(
+                        f"{meta_prefix}.test_metrics.{metric_name}: got {meta_val:.6f}, differs from "
+                        f"{eval_prefix}.test_results[{sel}].{metric_name} ({eval_val:.6f}) by "
+                        f"{diff:.6f} (expected within +/-{METRIC_ROUNDING_TOLERANCE})"
+                    )
+                    reconciled = False
+    return reconciled
 
 
 def _check_metadata_consistency(
@@ -619,13 +789,15 @@ def _check_metadata_consistency(
     fails: list[str],
 ) -> None:
     sel = winner["selected_model"]
-    sel_row = winner["selected_row"]
-
-    meta_model_type = _validate_non_empty_str(meta.get("model_type", _MISSING), "meta.model_type", fails)
-    if meta_model_type is not None and sel is not None and meta_model_type != sel:
-        fails.append(
-            f"meta.model_type: got {meta_model_type!r}, does not match evaluation.selected_model ({sel!r})"
-        )
+    _reconcile_selected_test_metrics(
+        meta,
+        sel,
+        winner["selected_row"],
+        fails,
+        meta_prefix="meta",
+        eval_prefix="evaluation",
+        metrics=("accuracy", "log_loss", "brier", "roc_auc"),
+    )
 
     meta_cal = _validate_non_empty_str(
         meta.get("calibration_method", _MISSING), "meta.calibration_method", fails
@@ -644,37 +816,6 @@ def _check_metadata_consistency(
                 f"meta.production_fit.calibration: got {pf_cal!r}, does not match "
                 f"meta.calibration_method ({meta_cal!r})"
             )
-
-    tm = _get_mapping(meta, "test_metrics", "meta.test_metrics", fails)
-    if tm is not None:
-        tm_model = _validate_non_empty_str(tm.get("model", _MISSING), "meta.test_metrics.model", fails)
-        tm_n = _validate_int(tm.get("n", _MISSING), "meta.test_metrics.n", fails, min_value=1)
-        tm_metrics = {
-            "accuracy": _validate_unit_interval(tm.get("accuracy", _MISSING), "meta.test_metrics.accuracy", fails),
-            "log_loss": _validate_log_loss(tm.get("log_loss", _MISSING), "meta.test_metrics.log_loss", fails),
-            "brier": _validate_unit_interval(tm.get("brier", _MISSING), "meta.test_metrics.brier", fails),
-            "roc_auc": _validate_unit_interval(tm.get("roc_auc", _MISSING), "meta.test_metrics.roc_auc", fails),
-        }
-        if tm_model is not None and sel is not None and tm_model != sel:
-            fails.append(
-                f"meta.test_metrics.model: got {tm_model!r}, does not match evaluation.selected_model ({sel!r})"
-            )
-        if sel_row is not None:
-            if tm_n is not None and sel_row["n"] is not None and tm_n != sel_row["n"]:
-                fails.append(
-                    f"meta.test_metrics.n: got {tm_n}, does not match "
-                    f"evaluation.test_results[{sel}].n ({sel_row['n']})"
-                )
-            for metric_name, meta_val in tm_metrics.items():
-                eval_val = sel_row[metric_name]
-                if meta_val is not None and eval_val is not None:
-                    diff = abs(meta_val - eval_val)
-                    if diff > METRIC_ROUNDING_TOLERANCE:
-                        fails.append(
-                            f"meta.test_metrics.{metric_name}: got {meta_val:.6f}, differs from "
-                            f"evaluation.test_results[{sel}].{metric_name} ({eval_val:.6f}) by "
-                            f"{diff:.6f} (expected within +/-{METRIC_ROUNDING_TOLERANCE})"
-                        )
 
     if meta_periods is not None and eval_periods is not None:
         for split_name in ("train", "validation", "test"):
@@ -723,6 +864,9 @@ def _check_method_share_dict(mm: dict, key: str, fails: list[str]) -> None:
 def _check_method_production_fit(
     mm: dict,
     mm_c: float | None,
+    mm_min_date: date | None,
+    expected_refit_n: int | None,
+    periods: dict[str, dict[str, Any]] | None,
     latest_date: date | None,
     refit_on_all_data: bool | None,
     n_fights: int | None,
@@ -730,7 +874,12 @@ def _check_method_production_fit(
 ) -> None:
     prefix = "evaluation.method_model.production_fit"
     raw = mm.get("production_fit", _MISSING)
-    if refit_on_all_data is False and (raw is _MISSING or raw is None):
+    if refit_on_all_data is False:
+        if raw is not _MISSING and raw is not None:
+            fails.append(
+                f"{prefix}: expected null when meta.production_fit.refit_on_all_data is False "
+                f"(got {type(raw).__name__})"
+            )
         return
     if raw is _MISSING or raw is None:
         if refit_on_all_data is True:
@@ -746,14 +895,36 @@ def _check_method_production_fit(
 
     if mpf_start is not None and mpf_end is not None and mpf_start > mpf_end:
         fails.append(f"{prefix}: start date {mpf_start} is after end date {mpf_end} (expected start <= end)")
+    if mpf_start is not None and mm_min_date is not None and mpf_start < mm_min_date:
+        fails.append(
+            f"{prefix}.start: got {mpf_start} < evaluation.method_model.min_train_date ({mm_min_date}) "
+            f"(expected >= {mm_min_date})"
+        )
     if mpf_end is not None and latest_date is not None and mpf_end > latest_date:
         fails.append(
             f"{prefix}.end: got {mpf_end} > meta.data_source.latest_fight_date ({latest_date}) "
             f"(expected <= {latest_date})"
         )
+    test_p = periods.get("test") if periods else None
+    if mpf_end is not None and test_p is not None:
+        if test_p["start"] is not None and mpf_end < test_p["start"]:
+            fails.append(
+                f"{prefix}.end: got {mpf_end} < test period start ({test_p['start']}) "
+                f"(expected >= {test_p['start']})"
+            )
+        if test_p["end"] is not None and mpf_end > test_p["end"]:
+            fails.append(
+                f"{prefix}.end: got {mpf_end} > test period end ({test_p['end']}) "
+                f"(expected <= {test_p['end']})"
+            )
     if mpf_n is not None and n_fights is not None and mpf_n > n_fights:
         fails.append(
             f"{prefix}.n_fights: got {mpf_n} > meta.data_source.n_fights ({n_fights}) (expected <= {n_fights})"
+        )
+    if mpf_n is not None and expected_refit_n is not None and mpf_n != expected_refit_n:
+        fails.append(
+            f"{prefix}.n_fights: got {mpf_n}, does not match "
+            f"n_train + n_validation + n_test ({expected_refit_n})"
         )
     if mpf_c is not None and mm_c is not None and abs(mpf_c - mm_c) > 1e-12:
         fails.append(
@@ -842,8 +1013,10 @@ def _check_round_of_finish(
 def _check_method_model(
     evaluation: dict,
     winner_test_n: int | None,
+    periods: dict[str, dict[str, Any]] | None,
     latest_date: date | None,
     refit_on_all_data: bool | None,
+    n_binary: int | None,
     n_fights: int | None,
     fails: list[str],
 ) -> None:
@@ -857,13 +1030,41 @@ def _check_method_model(
         fails.append(f"{prefix}.classes: got {classes!r}, expected {list(METHOD_CLASSES)!r}")
 
     mm_c = _validate_positive_float(mm.get("C", _MISSING), f"{prefix}.C", fails)
-    if "min_train_date" in mm:
-        _parse_iso_date(mm["min_train_date"], f"{prefix}.min_train_date", fails)
-    _validate_int(mm.get("n_train", _MISSING), f"{prefix}.n_train", fails, min_value=1)
+    mm_min_date = _parse_iso_date(mm["min_train_date"], f"{prefix}.min_train_date", fails) if "min_train_date" in mm else None
+    n_train = _validate_int(mm.get("n_train", _MISSING), f"{prefix}.n_train", fails, min_value=1)
     n_val = _validate_int(mm.get("n_validation", _MISSING), f"{prefix}.n_validation", fails, min_value=1)
     n_test = _validate_int(mm.get("n_test", _MISSING), f"{prefix}.n_test", fails, min_value=1)
     _validate_log_loss(mm.get("validation_log_loss", _MISSING), f"{prefix}.validation_log_loss", fails)
 
+    winner_min_date = periods.get("min_train_date") if periods else None
+    winner_train_n = periods.get("train", {}).get("n_fights") if periods else None
+    winner_val_n = periods.get("validation", {}).get("n_fights") if periods else None
+
+    if n_train is not None:
+        if (
+            winner_train_n is not None
+            and (mm_min_date is None or winner_min_date is None or mm_min_date >= winner_min_date)
+            and n_train > winner_train_n
+        ):
+            fails.append(
+                f"{prefix}.n_train: got {n_train} > winner training split count ({winner_train_n}) "
+                f"(expected <= {winner_train_n})"
+            )
+        elif n_binary is not None and n_train > n_binary:
+            fails.append(
+                f"{prefix}.n_train: got {n_train} > meta.data_source.n_binary_outcome_fights ({n_binary}) "
+                f"(expected <= {n_binary})"
+            )
+        elif n_fights is not None and n_train > n_fights:
+            fails.append(
+                f"{prefix}.n_train: got {n_train} > meta.data_source.n_fights ({n_fights}) "
+                f"(expected <= {n_fights})"
+            )
+    if n_val is not None and winner_val_n is not None and n_val > winner_val_n:
+        fails.append(
+            f"{prefix}.n_validation: got {n_val} > winner validation split count ({winner_val_n}) "
+            f"(expected <= {winner_val_n})"
+        )
     if n_test is not None and winner_test_n is not None and n_test > winner_test_n:
         fails.append(
             f"{prefix}.n_test: got {n_test} > winner test sample size ({winner_test_n}) "
@@ -931,9 +1132,16 @@ def _check_method_model(
                 )
 
     effective_method_test_n = model_test_n if model_test_n is not None else n_test
+    expected_method_refit_n = (
+        n_train + n_val + n_test
+        if n_train is not None and n_val is not None and n_test is not None
+        else None
+    )
     _check_joint_six_way(mm, effective_method_test_n, fails)
     _check_round_of_finish(mm, effective_method_test_n, n_val, fails)
-    _check_method_production_fit(mm, mm_c, latest_date, refit_on_all_data, n_fights, fails)
+    _check_method_production_fit(
+        mm, mm_c, mm_min_date, expected_method_refit_n, periods, latest_date, refit_on_all_data, n_fights, fails
+    )
 
 
 def _check_previous_release(
@@ -950,23 +1158,21 @@ def _check_previous_release(
             "previous release comparison: both prev_meta and prev_eval must be provided together"
         )
         return
-    if not isinstance(prev_meta, dict):
-        fails.append(f"prev_meta: got {type(prev_meta).__name__} ({prev_meta!r}), expected object")
-        prev_n, prev_latest_date = None, None
-    else:
-        prev_n, _, prev_latest_date = _check_data_source(
-            prev_meta, fails, prefix="prev_meta.data_source", enforce_min_fights=False
-        )
 
+    prev_n: int | None = None
+    prev_latest_date: date | None = None
+    prev_sel: str | None = None
+    prev_sel_row: dict[str, Any] | None = None
     prev_ll: float | None = None
+
     if not isinstance(prev_eval, dict):
         fails.append(f"prev_eval: got {type(prev_eval).__name__} ({prev_eval!r}), expected object")
     else:
-        prev_sel = _validate_non_empty_str(
+        prev_sel = _validate_selected_model_name(
             prev_eval.get("selected_model", _MISSING), "prev_eval.selected_model", fails
         )
         prev_rows, _ = _parse_test_results(
-            prev_eval, "prev_eval.test_results", fails, validate_all_metrics=False
+            prev_eval, "prev_eval.test_results", fails, validate_all_metrics=False, validate_n=True
         )
         if prev_sel is not None:
             if prev_sel not in prev_rows:
@@ -974,7 +1180,25 @@ def _check_previous_release(
                     f"prev_eval.test_results: missing test result row for prev_eval.selected_model {prev_sel!r}"
                 )
             else:
-                prev_ll = prev_rows[prev_sel]["log_loss"]
+                prev_sel_row = prev_rows[prev_sel]
+                prev_ll = prev_sel_row["log_loss"]
+
+    prev_reconciled = False
+    if not isinstance(prev_meta, dict):
+        fails.append(f"prev_meta: got {type(prev_meta).__name__} ({prev_meta!r}), expected object")
+    else:
+        prev_n, _, prev_latest_date = _check_data_source(
+            prev_meta, fails, prefix="prev_meta.data_source", enforce_min_fights=False
+        )
+        prev_reconciled = _reconcile_selected_test_metrics(
+            prev_meta,
+            prev_sel,
+            prev_sel_row,
+            fails,
+            meta_prefix="prev_meta",
+            eval_prefix="prev_eval",
+            metrics=("log_loss",),
+        )
 
     if cand_n_fights is not None and prev_n is not None and cand_n_fights < prev_n:
         fails.append(
@@ -986,7 +1210,12 @@ def _check_previous_release(
             f"meta.data_source.latest_fight_date: dataset latest_fight_date regressed from "
             f"{prev_latest_date} to {cand_latest_date} (expected >= {prev_latest_date})"
         )
-    if cand_test_ll is not None and prev_ll is not None and cand_test_ll > prev_ll + MAX_TEST_LOG_LOSS_INCREASE:
+    if (
+        prev_reconciled
+        and cand_test_ll is not None
+        and prev_ll is not None
+        and cand_test_ll > prev_ll + MAX_TEST_LOG_LOSS_INCREASE
+    ):
         label = f"evaluation.test_results[{cand_sel}].log_loss" if cand_sel else "evaluation.test_results.log_loss"
         fails.append(
             f"{label}: test log loss rose from {prev_ll:.4f} to {cand_test_ll:.4f} "
@@ -1024,7 +1253,7 @@ def check(
     if meta_ok:
         n_fights, n_binary, latest_date = _check_data_source(meta, fails)
         meta_periods = _check_periods(meta, "meta.periods", latest_date, n_binary, n_fights, fails)
-        refit_on_all_data = _check_production_fit(meta, latest_date, n_fights, fails)
+        refit_on_all_data = _check_production_fit(meta, latest_date, n_fights, meta_periods, fails)
 
     winner: dict[str, Any] = {
         "selected_model": None,
@@ -1040,8 +1269,10 @@ def check(
         _check_method_model(
             evaluation,
             winner["test_n"],
+            eval_periods if eval_periods is not None else meta_periods,
             latest_date,
             refit_on_all_data,
+            n_binary,
             n_fights,
             fails,
         )
