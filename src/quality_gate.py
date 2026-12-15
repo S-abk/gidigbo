@@ -242,6 +242,9 @@ def _load_json_object(path: Path, label: str, fails: list[str]) -> dict | None:
     except json.JSONDecodeError as exc:
         fails.append(f"{label}: malformed JSON at {path} ({exc})")
         return None
+    except ValueError as exc:
+        fails.append(f"{label}: invalid numeric literal in JSON at {path} ({exc})")
+        return None
     if not isinstance(parsed, dict):
         fails.append(f"{label}: got top-level {type(parsed).__name__}, expected JSON object")
         return None
@@ -315,7 +318,7 @@ def _check_data_source(
     n_fights = _validate_int(ds.get("n_fights", _MISSING), f"{prefix}.n_fights", fails, min_value=1)
     if enforce_min_fights and n_fights is not None and n_fights < MIN_FIGHTS:
         fails.append(
-            f"{prefix}.n_fights: only {n_fights} fights in the dataset (< {MIN_FIGHTS}); "
+            f"{prefix}.n_fights: only {_fmt_int(n_fights)} fights in the dataset (< {MIN_FIGHTS}); "
             "upstream data looks truncated"
         )
     n_binary: int | None = None
@@ -328,8 +331,8 @@ def _check_data_source(
         )
         if n_fights is not None and n_binary is not None and n_binary > n_fights:
             fails.append(
-                f"{prefix}.n_binary_outcome_fights: got {n_binary} > {prefix}.n_fights ({n_fights}) "
-                f"(expected <= {n_fights})"
+                f"{prefix}.n_binary_outcome_fights: got {_fmt_int(n_binary)} > {prefix}.n_fights ({_fmt_int(n_fights)}) "
+                f"(expected <= {_fmt_int(n_fights)})"
             )
         if "commit" in ds and ds["commit"] is not None:
             commit = ds["commit"]
@@ -395,13 +398,13 @@ def _check_periods(
         total_split = sum(split_counts)  # type: ignore[arg-type]
         if n_binary is not None and total_split > n_binary:
             fails.append(
-                f"{prefix}: sum of split fight counts ({total_split}) > "
-                f"meta.data_source.n_binary_outcome_fights ({n_binary}) (expected <= {n_binary})"
+                f"{prefix}: sum of split fight counts ({_fmt_int(total_split)}) > "
+                f"meta.data_source.n_binary_outcome_fights ({_fmt_int(n_binary)}) (expected <= {_fmt_int(n_binary)})"
             )
         elif n_fights is not None and total_split > n_fights:
             fails.append(
-                f"{prefix}: sum of split fight counts ({total_split}) > "
-                f"meta.data_source.n_fights ({n_fights}) (expected <= {n_fights})"
+                f"{prefix}: sum of split fight counts ({_fmt_int(total_split)}) > "
+                f"meta.data_source.n_fights ({_fmt_int(n_fights)}) (expected <= {_fmt_int(n_fights)})"
             )
     return parsed
 
@@ -449,8 +452,9 @@ def _parse_test_results(
     if sample_sizes:
         unique_ns = set(sample_sizes.values())
         if len(unique_ns) > 1:
+            formatted_sizes = ", ".join(f"{name!r}: {_fmt_int(n_val)}" for name, n_val in sample_sizes.items())
             fails.append(
-                f"{prefix}: inconsistent sample sizes n across test_results rows ({sample_sizes}); "
+                f"{prefix}: inconsistent sample sizes n across test_results rows ({{{formatted_sizes}}}); "
                 "expected identical n for all models evaluated on the same test split"
             )
         else:
@@ -626,8 +630,8 @@ def _check_production_fit(
         n_train_ex = _validate_int(meta["n_training_examples"], "meta.n_training_examples", fails, min_value=1)
         if n_train_ex is not None and train_n is not None and n_train_ex != train_n:
             fails.append(
-                f"meta.n_training_examples: got {n_train_ex}, does not match "
-                f"meta.periods.train.n_fights ({train_n})"
+                f"meta.n_training_examples: got {_fmt_int(n_train_ex)}, does not match "
+                f"meta.periods.train.n_fights ({_fmt_int(train_n)})"
             )
     if "n_training_rows_mirrored" in meta:
         n_mirrored = _validate_int(
@@ -636,7 +640,7 @@ def _check_production_fit(
         base_n = train_n if train_n is not None else n_train_ex
         if n_mirrored is not None and base_n is not None and n_mirrored != 2 * base_n:
             fails.append(
-                f"meta.n_training_rows_mirrored: got {n_mirrored}, expected 2 * training examples ({2 * base_n})"
+                f"meta.n_training_rows_mirrored: got {_fmt_int(n_mirrored)}, expected 2 * training examples ({_fmt_int(2 * base_n)})"
             )
 
     pf = _get_mapping(meta, "production_fit", "meta.production_fit", fails)
@@ -653,8 +657,8 @@ def _check_production_fit(
         )
     if pf_n is not None and n_fights is not None and pf_n > n_fights:
         fails.append(
-            f"meta.production_fit.n_fights: got {pf_n} > meta.data_source.n_fights ({n_fights}) "
-            f"(expected <= {n_fights})"
+            f"meta.production_fit.n_fights: got {_fmt_int(pf_n)} > meta.data_source.n_fights ({_fmt_int(n_fights)}) "
+            f"(expected <= {_fmt_int(n_fights)})"
         )
     if train_p and train_p["start"] is not None and pf_start is not None and pf_start != train_p["start"]:
         fails.append(
@@ -676,8 +680,8 @@ def _check_production_fit(
             expected_refit_n = train_n + val_n + test_n
             if pf_n != expected_refit_n:
                 fails.append(
-                    f"meta.production_fit.n_fights: got {pf_n}, does not match "
-                    f"train + validation + test split counts ({expected_refit_n})"
+                    f"meta.production_fit.n_fights: got {_fmt_int(pf_n)}, does not match "
+                    f"train + validation + test split counts ({_fmt_int(expected_refit_n)})"
                 )
         if agree is _MISSING or agree is None:
             fails.append(
@@ -704,8 +708,8 @@ def _check_production_fit(
             )
         if pf_n is not None and train_n is not None and pf_n != train_n:
             fails.append(
-                f"meta.production_fit.n_fights: non-refit count is {pf_n}, does not match "
-                f"meta.periods.train.n_fights ({train_n})"
+                f"meta.production_fit.n_fights: non-refit count is {_fmt_int(pf_n)}, does not match "
+                f"meta.periods.train.n_fights ({_fmt_int(train_n)})"
             )
         if agree is not _MISSING and agree is not None:
             if not isinstance(agree, dict):
@@ -763,8 +767,8 @@ def _reconcile_selected_test_metrics(
         eval_n = sel_row.get("n")
         if tm_n is not None and eval_n is not None and tm_n != eval_n:
             fails.append(
-                f"{meta_prefix}.test_metrics.n: got {tm_n}, does not match "
-                f"{eval_prefix}.test_results[{sel}].n ({eval_n})"
+                f"{meta_prefix}.test_metrics.n: got {_fmt_int(tm_n)}, does not match "
+                f"{eval_prefix}.test_results[{sel}].n ({_fmt_int(eval_n)})"
             )
             reconciled = False
         for metric_name, meta_val in tm_vals.items():
@@ -825,17 +829,19 @@ def _check_metadata_consistency(
                 continue
             for key in ("start", "end", "n_fights"):
                 if mp[key] is not None and ep[key] is not None and mp[key] != ep[key]:
+                    mp_val = _fmt_int(mp[key]) if key == "n_fights" else mp[key]
+                    ep_val = _fmt_int(ep[key]) if key == "n_fights" else ep[key]
                     fails.append(
-                        f"meta.periods.{split_name}.{key}: got {mp[key]}, does not match "
-                        f"evaluation.periods.{split_name}.{key} ({ep[key]})"
+                        f"meta.periods.{split_name}.{key}: got {mp_val}, does not match "
+                        f"evaluation.periods.{split_name}.{key} ({ep_val})"
                     )
 
     if eval_periods is not None and winner["test_n"] is not None:
         eval_test_n = eval_periods.get("test", {}).get("n_fights")
         if eval_test_n is not None and eval_test_n != winner["test_n"]:
             fails.append(
-                f"evaluation.periods.test.n_fights: got {eval_test_n}, does not match "
-                f"evaluation.test_results sample size n ({winner['test_n']})"
+                f"evaluation.periods.test.n_fights: got {_fmt_int(eval_test_n)}, does not match "
+                f"evaluation.test_results sample size n ({_fmt_int(winner['test_n'])})"
             )
 
 
@@ -919,12 +925,13 @@ def _check_method_production_fit(
             )
     if mpf_n is not None and n_fights is not None and mpf_n > n_fights:
         fails.append(
-            f"{prefix}.n_fights: got {mpf_n} > meta.data_source.n_fights ({n_fights}) (expected <= {n_fights})"
+            f"{prefix}.n_fights: got {_fmt_int(mpf_n)} > meta.data_source.n_fights ({_fmt_int(n_fights)}) "
+            f"(expected <= {_fmt_int(n_fights)})"
         )
     if mpf_n is not None and expected_refit_n is not None and mpf_n != expected_refit_n:
         fails.append(
-            f"{prefix}.n_fights: got {mpf_n}, does not match "
-            f"n_train + n_validation + n_test ({expected_refit_n})"
+            f"{prefix}.n_fights: got {_fmt_int(mpf_n)}, does not match "
+            f"n_train + n_validation + n_test ({_fmt_int(expected_refit_n)})"
         )
     if mpf_c is not None and mm_c is not None and abs(mpf_c - mm_c) > 1e-12:
         fails.append(
@@ -952,7 +959,7 @@ def _check_joint_six_way(mm: dict, method_test_n: int | None, fails: list[str]) 
         )
     if j_n is not None and method_test_n is not None and j_n != method_test_n:
         fails.append(
-            f"{prefix}.n: got {j_n}, does not match evaluation.method_model test sample size ({method_test_n})"
+            f"{prefix}.n: got {_fmt_int(j_n)}, does not match evaluation.method_model test sample size ({_fmt_int(method_test_n)})"
         )
     if j_model_ll is not None and j_base_ll is not None and j_model_ll >= j_base_ll:
         fails.append(
@@ -980,8 +987,8 @@ def _check_round_of_finish(
         )
         if rt_n is not None and method_test_n is not None and rt_n > method_test_n:
             fails.append(
-                f"{prefix}.test.n: got {rt_n} > evaluation.method_model test sample size ({method_test_n}) "
-                f"(expected <= {method_test_n})"
+                f"{prefix}.test.n: got {_fmt_int(rt_n)} > evaluation.method_model test sample size ({_fmt_int(method_test_n)}) "
+                f"(expected <= {_fmt_int(method_test_n)})"
             )
         if rt_model_ll is not None and rt_naive_ll is not None and rt_model_ll >= rt_naive_ll:
             fails.append(
@@ -1000,8 +1007,8 @@ def _check_round_of_finish(
         )
         if rv_n is not None and method_val_n is not None and rv_n > method_val_n:
             fails.append(
-                f"{prefix}.validation.n: got {rv_n} > evaluation.method_model.n_validation ({method_val_n}) "
-                f"(expected <= {method_val_n})"
+                f"{prefix}.validation.n: got {_fmt_int(rv_n)} > evaluation.method_model.n_validation ({_fmt_int(method_val_n)}) "
+                f"(expected <= {_fmt_int(method_val_n)})"
             )
 
     if "split_evaluated" not in rof:
@@ -1047,28 +1054,28 @@ def _check_method_model(
             and n_train > winner_train_n
         ):
             fails.append(
-                f"{prefix}.n_train: got {n_train} > winner training split count ({winner_train_n}) "
-                f"(expected <= {winner_train_n})"
+                f"{prefix}.n_train: got {_fmt_int(n_train)} > winner training split count ({_fmt_int(winner_train_n)}) "
+                f"(expected <= {_fmt_int(winner_train_n)})"
             )
         elif n_binary is not None and n_train > n_binary:
             fails.append(
-                f"{prefix}.n_train: got {n_train} > meta.data_source.n_binary_outcome_fights ({n_binary}) "
-                f"(expected <= {n_binary})"
+                f"{prefix}.n_train: got {_fmt_int(n_train)} > meta.data_source.n_binary_outcome_fights ({_fmt_int(n_binary)}) "
+                f"(expected <= {_fmt_int(n_binary)})"
             )
         elif n_fights is not None and n_train > n_fights:
             fails.append(
-                f"{prefix}.n_train: got {n_train} > meta.data_source.n_fights ({n_fights}) "
-                f"(expected <= {n_fights})"
+                f"{prefix}.n_train: got {_fmt_int(n_train)} > meta.data_source.n_fights ({_fmt_int(n_fights)}) "
+                f"(expected <= {_fmt_int(n_fights)})"
             )
     if n_val is not None and winner_val_n is not None and n_val > winner_val_n:
         fails.append(
-            f"{prefix}.n_validation: got {n_val} > winner validation split count ({winner_val_n}) "
-            f"(expected <= {winner_val_n})"
+            f"{prefix}.n_validation: got {_fmt_int(n_val)} > winner validation split count ({_fmt_int(winner_val_n)}) "
+            f"(expected <= {_fmt_int(winner_val_n)})"
         )
     if n_test is not None and winner_test_n is not None and n_test > winner_test_n:
         fails.append(
-            f"{prefix}.n_test: got {n_test} > winner test sample size ({winner_test_n}) "
-            f"(expected <= {winner_test_n})"
+            f"{prefix}.n_test: got {_fmt_int(n_test)} > winner test sample size ({_fmt_int(winner_test_n)}) "
+            f"(expected <= {_fmt_int(winner_test_n)})"
         )
 
     if "holdout_log_loss_by_C" in mm:
@@ -1107,14 +1114,14 @@ def _check_method_model(
 
         if n_test is not None and model_test_n is not None and n_test != model_test_n:
             fails.append(
-                f"{prefix}.test.model.n: got {model_test_n}, does not match {prefix}.n_test ({n_test})"
+                f"{prefix}.test.model.n: got {_fmt_int(model_test_n)}, does not match {prefix}.n_test ({_fmt_int(n_test)})"
             )
         for baseline_name in REQUIRED_METHOD_BASELINES:
             b_entry = parsed_entries.get(baseline_name)
             if b_entry is not None and b_entry["n"] is not None and ref_n is not None and b_entry["n"] != ref_n:
                 fails.append(
-                    f"{prefix}.test.{baseline_name}.n: got {b_entry['n']}, does not match "
-                    f"method test sample size ({ref_n})"
+                    f"{prefix}.test.{baseline_name}.n: got {_fmt_int(b_entry['n'])}, does not match "
+                    f"method test sample size ({_fmt_int(ref_n)})"
                 )
 
         valid_baselines = {
@@ -1202,8 +1209,8 @@ def _check_previous_release(
 
     if cand_n_fights is not None and prev_n is not None and cand_n_fights < prev_n:
         fails.append(
-            f"meta.data_source.n_fights: dataset shrank from {prev_n} to {cand_n_fights} fights "
-            f"(expected >= {prev_n})"
+            f"meta.data_source.n_fights: dataset shrank from {_fmt_int(prev_n)} to {_fmt_int(cand_n_fights)} fights "
+            f"(expected >= {_fmt_int(prev_n)})"
         )
     if cand_latest_date is not None and prev_latest_date is not None and cand_latest_date < prev_latest_date:
         fails.append(

@@ -318,23 +318,6 @@ def test_current_release_and_self_comparison_pass(artifacts, round_split_data):
     assert check_release(MODELS_DIR, previous_dir=MODELS_DIR) == []
 
 
-def test_gate_catches_regressions(artifacts):
-    meta, ev = artifacts
-    worse_meta, worse_ev = copy.deepcopy(meta), copy.deepcopy(ev)
-    worse_meta["data_source"]["n_fights"] = 100  # truncated upstream data
-    for r in worse_ev["test_results"]:
-        if r["model"] == worse_ev["selected_model"]:
-            r["log_loss"] = 0.69  # no better than baselines
-    worse_meta["production_fit"]["agreement_with_evaluated_on_test"] = {
-        "mean_abs_diff": 0.2,
-        "same_favourite_rate": 0.6,
-    }
-    fails = check(worse_meta, worse_ev, prev_meta=meta, prev_eval=ev)
-    joined = " | ".join(fails)
-    assert "baseline" in joined and "truncated" in joined and "shrank" in joined and "rose" in joined
-    assert "differs from the evaluated" in joined and "same favourite" in joined
-
-
 def test_cli_succeeds_on_committed_release_and_self_comparison():
     res = _run_cli()
     assert res.returncode == 0
@@ -346,8 +329,38 @@ def test_cli_succeeds_on_committed_release_and_self_comparison():
 
 
 # ---------------------------------------------------------------------------
-# Passing controls & future weekly refresh simulations (M2-R3)
+# Passing controls & future weekly refresh simulations (M2-R3, M2-R5)
 # ---------------------------------------------------------------------------
+def test_gate_catches_regressions():
+    prev_meta, prev_ev, _ = make_synthetic_release(
+        n_fights=9200,
+        n_binary=9000,
+        test_log_loss=0.6300,
+        baseline_win_pct_ll=0.6700,
+        baseline_exp_ll=0.6720,
+        refit_on_all_data=True,
+        mean_abs_diff=0.018,
+        same_favourite_rate=0.95,
+    )
+    assert check(prev_meta, prev_ev) == []
+
+    worse_meta, worse_ev = copy.deepcopy(prev_meta), copy.deepcopy(prev_ev)
+    worse_meta["data_source"]["n_fights"] = 100  # truncated (< MIN_FIGHTS) and shrank (< 9200)
+    _set_selected_test_log_loss(worse_meta, worse_ev, 0.6900)  # fails baseline margin and rises > 0.020 vs 0.6300
+    worse_meta["production_fit"]["agreement_with_evaluated_on_test"] = {
+        "mean_abs_diff": 0.2,
+        "same_favourite_rate": 0.6,
+    }
+
+    fails = check(worse_meta, worse_ev, prev_meta=prev_meta, prev_eval=prev_ev)
+    _assert_has_failure(fails, "baseline", "does not beat")
+    _assert_has_failure(fails, "meta.data_source.n_fights", "truncated")
+    _assert_has_failure(fails, "meta.data_source.n_fights", "shrank")
+    _assert_has_failure(fails, "test log loss rose", "0.6300", "0.6900")
+    _assert_has_failure(fails, "mean_abs_diff", "differs from the evaluated")
+    _assert_has_failure(fails, "same_favourite_rate", "same favourite")
+
+
 def test_legitimate_optional_diagnostics_and_null_commit_pass():
     meta, ev, split = make_synthetic_release(commit=None)
     ev.pop("test_diagnostics", None)
@@ -376,11 +389,13 @@ def test_valid_non_refit_release_configurations_pass():
     # Exact src.train output when PRODUCTION_REFIT=False (agreement = {0.0, 1.0}, method_fit = None).
     meta, ev, split = make_synthetic_release(refit_on_all_data=False)
     assert check(meta, ev, round_split=split) == []
+    assert check(meta, ev, prev_meta=meta, prev_eval=ev, round_split=split) == []
 
     # Non-refit release omitting optional agreement_with_evaluated_on_test also passes.
     meta_no_agree = copy.deepcopy(meta)
     del meta_no_agree["production_fit"]["agreement_with_evaluated_on_test"]
     assert check(meta_no_agree, ev, round_split=split) == []
+    assert check(meta_no_agree, ev, prev_meta=meta_no_agree, prev_eval=ev, round_split=split) == []
 
 
 def test_future_refresh_larger_growing_test_dataset_passes():
@@ -462,6 +477,16 @@ def test_future_refresh_valid_weaker_model_performance_passes():
         latest_date="2026-07-20",
     )
     assert check(cand_meta, cand_ev, prev_meta=prev_meta, prev_eval=prev_ev, round_split=cand_split) == []
+
+    # Valid weaker model near the baseline margin (0.6710 <= 0.6850 - 0.0100) also passes.
+    weak_meta, weak_ev, weak_split = make_synthetic_release(
+        test_log_loss=0.6710,
+        baseline_win_pct_ll=0.6850,
+        baseline_exp_ll=0.6850,
+        val_log_loss=0.6750,
+    )
+    assert check(weak_meta, weak_ev, round_split=weak_split) == []
+    assert check(weak_meta, weak_ev, prev_meta=weak_meta, prev_eval=weak_ev, round_split=weak_split) == []
 
 
 def test_equal_date_corrected_dataset_with_same_fight_count_passes():
@@ -766,6 +791,99 @@ def test_m2_r4_cli_rejects_extreme_integer_without_traceback(tmp_path, extreme_v
     assert "overflow" in res.stdout.lower()
     assert "Traceback" not in res.stderr
     assert "OverflowError" not in res.stderr
+
+
+# ---------------------------------------------------------------------------
+# Independent review finding M2-R6: oversized JSON literals & int diagnostics
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("json_name", ["model_metadata.json", "evaluation.json", "round_split.json"])
+def test_m2_r6_rejects_5001_digit_json_literal_cleanly(tmp_path, json_name):
+    valid_dir = _write_release_dir(tmp_path, "valid")
+    assert check_release(valid_dir) == []
+
+    oversized_dir = _write_release_dir(tmp_path, f"oversized_{json_name.replace('.', '_')}")
+    oversized_text = '{"oversized": ' + ("9" * 5001) + "}"
+    (oversized_dir / json_name).write_text(oversized_text, encoding="utf-8")
+
+    fails = check_release(oversized_dir)
+    _assert_has_failure(fails, json_name, "invalid numeric literal", "5001 digits")
+
+
+def test_m2_r6_rejects_5001_digit_json_literal_in_previous_dir(tmp_path):
+    cand_dir = _write_release_dir(tmp_path, "cand")
+    prev_dir = _write_release_dir(tmp_path, "prev")
+    assert check_release(cand_dir, previous_dir=prev_dir) == []
+
+    (prev_dir / "evaluation.json").write_text('{"oversized": ' + ("9" * 5001) + "}", encoding="utf-8")
+    fails = check_release(cand_dir, previous_dir=prev_dir)
+    _assert_has_failure(fails, "previous_dir/evaluation.json", "invalid numeric literal", "5001 digits")
+
+
+def test_m2_r6_rejects_oversized_positive_and_negative_training_counts():
+    huge_pos = 10**5000
+    huge_neg = -(10**5000)
+
+    # Large positive production training count (refit=True and refit=False).
+    for refit in (True, False):
+        meta, ev, _ = make_synthetic_release(refit_on_all_data=refit)
+        meta["production_fit"]["n_fights"] = huge_pos
+        fails = check(meta, ev)
+        _assert_has_failure(fails, "meta.production_fit.n_fights", "<+int (")
+
+    # Large negative training counts.
+    meta, ev, _ = make_synthetic_release()
+    meta["production_fit"]["n_fights"] = huge_neg
+    _assert_has_failure(check(meta, ev), "meta.production_fit.n_fights", "<-int (", "integer >= 1")
+
+    meta, ev, _ = make_synthetic_release()
+    meta["n_training_examples"] = huge_neg
+    _assert_has_failure(check(meta, ev), "meta.n_training_examples", "<-int (", "integer >= 1")
+
+    # Related count-validation diagnostics with huge positive integers.
+    count_mutations = [
+        (lambda m, e: m["data_source"].__setitem__("n_binary_outcome_fights", huge_pos), "meta.data_source.n_binary_outcome_fights"),
+        (lambda m, e: m.__setitem__("n_training_examples", huge_pos), "meta.n_training_examples"),
+        (lambda m, e: m.__setitem__("n_training_rows_mirrored", huge_pos), "meta.n_training_rows_mirrored"),
+        (lambda m, e: m["periods"]["train"].__setitem__("n_fights", huge_pos), "meta.periods"),
+        (lambda m, e: _selected_test_row(e).__setitem__("n", huge_pos), "evaluation.test_results"),
+        (lambda m, e: e["method_model"]["production_fit"].__setitem__("n_fights", huge_pos), "evaluation.method_model.production_fit.n_fights"),
+        (lambda m, e: e["method_model"].__setitem__("n_train", huge_pos), "evaluation.method_model.n_train"),
+        (lambda m, e: e["method_model"]["test_joint_six_way"].__setitem__("n", huge_pos), "evaluation.method_model.test_joint_six_way.n"),
+        (lambda m, e: e["method_model"]["round_of_finish"]["test"].__setitem__("n", huge_pos), "evaluation.method_model.round_of_finish.test.n"),
+    ]
+    for mutate, expected_field in count_mutations:
+        meta, ev, _ = make_synthetic_release()
+        mutate(meta, ev)
+        fails = check(meta, ev)
+        _assert_has_failure(fails, expected_field, "<+int (")
+
+    # Previous release oversized fight count comparison.
+    prev_meta, prev_ev, _ = make_synthetic_release()
+    cand_meta, cand_ev, _ = make_synthetic_release()
+    prev_meta["data_source"]["n_fights"] = huge_pos
+    fails_prev = check(cand_meta, cand_ev, prev_meta=prev_meta, prev_eval=prev_ev)
+    _assert_has_failure(fails_prev, "meta.data_source.n_fights", "shrank", "<+int (")
+
+
+def test_m2_r6_cli_rejects_5001_digit_json_without_traceback_and_accepts_valid_release(tmp_path):
+    valid_dir = _write_release_dir(tmp_path, "valid")
+    res_ok = _run_cli("--models-dir", str(valid_dir))
+    assert res_ok.returncode == 0
+    assert "[quality_gate] pass" in res_ok.stdout
+    assert "Traceback" not in res_ok.stderr
+
+    bad_dir = _write_release_dir(tmp_path, "oversized_cli")
+    (bad_dir / "model_metadata.json").write_text(
+        '{"production_fit": {"n_fights": ' + ("9" * 5001) + "}}",
+        encoding="utf-8",
+    )
+    res_fail = _run_cli("--models-dir", str(bad_dir))
+    assert res_fail.returncode != 0
+    assert "[quality_gate] FAIL:" in res_fail.stdout
+    assert "model_metadata.json" in res_fail.stdout
+    assert "invalid numeric literal" in res_fail.stdout
+    assert "Traceback" not in res_fail.stderr
+    assert "ValueError" not in res_fail.stderr
 
 
 # ---------------------------------------------------------------------------
