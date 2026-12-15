@@ -1,9 +1,14 @@
-"""M1: opening a scheduled card bout in the Predict tab keeps its structured bout context.
+"""M1: the effective bout context (weight class, scheduled rounds, title) stays consistent across the
+Upcoming Card, the Predict Fight button, the swap button, the method controls and reruns.
 
-Drives the real app.py with Streamlit's AppTest, a local (offline) fight card and the shipped
-models. Expected contexts are hard-coded below, never parsed from the "Bout" display string.
+Drives the real app.py with Streamlit's AppTest, a local (offline) fight card and the shipped models.
+Every check compares three things for the current selection: the method controls, the prediction
+stored in session state, and the rendered metrics/charts -- against a fresh predictor call for the
+same explicit context. No probability is hard-coded, so the tests survive retraining.
 """
 import datetime as dt
+import json
+from collections import namedtuple
 from pathlib import Path
 
 import numpy as np
@@ -15,133 +20,227 @@ from streamlit.testing.v1 import AppTest  # noqa: E402
 
 APP = str(Path(__file__).resolve().parent.parent / "app.py")
 TIMEOUT = 240
+TOL = 1e-12          # same maths, same inputs: stored, rendered and recomputed values agree exactly
+REVERSAL_TOL = 1e-9  # swapped orientation: symmetric model, float re-ordering only
+METHODS = (("KO/TKO", "KO/TKO"), ("SUB", "Submission"), ("DEC", "Decision"))
+SWAP = "⇄"
 
-# (fighter_1, fighter_2, card weight class, notes, expected (weight class, rounds, title))
+# A named division chosen at test time to differ from the predictor's inferred default, so the
+# fixture does not depend on which division a fighter happens to have fought in most recently.
+NOT_DEFAULT = "<named division other than the inferred default>"
+PREFERRED_DIVISIONS = ("Lightweight", "Featherweight", "Welterweight", "Bantamweight")
+CHAMPIONSHIP = "For the UFC Championship."
+
+# (fighter_1, fighter_2, card weight class, notes, expected rounds, expected title)
 CARD = [
-    ("Ilia Topuria", "Max Holloway", "Featherweight", "", ("Featherweight", 5, False)),       # 0: 5-rd non-title
-    ("Islam Makhachev", "Charles Oliveira", "Lightweight",
-     "For the UFC Lightweight Championship.", ("Lightweight", 5, True)),                      # 1: 5-rd title
-    ("Andre Fili", "Kai Kamaka III", "Featherweight", "", ("Featherweight", 3, False)),       # 2: 3-rd regular
-    ("Charles Oliveira", "Max Holloway", "Catch Weight", "", ("Catch Weight", 3, False)),     # 3: odd division
-    ("Charles Oliveira", "Islam Makhachev", "Lightweight",
-     "For the UFC Lightweight Championship.", ("Lightweight", 5, True)),                      # 4: reversal of 1
+    ("Ilia Topuria", "Max Holloway", NOT_DEFAULT, "", 5, False),            # 0: main event, 5-rd non-title
+    ("Islam Makhachev", "Charles Oliveira", NOT_DEFAULT, CHAMPIONSHIP, 5, True),  # 1: 5-rd title
+    ("Andre Fili", "Kai Kamaka III", "Featherweight", "", 3, False),        # 2: 3-rd regular
+    ("Charles Oliveira", "Max Holloway", "Catch Weight", "", 3, False),     # 3: odd division
+    ("Charles Oliveira", "Islam Makhachev", NOT_DEFAULT, CHAMPIONSHIP, 5, True),  # 4: reversal of 1
 ]
-SELECT_BOUT_LABELS = [f"{a} vs. {b}" for a, b, *_ in CARD]
+DATA_NAMES = {"Kai Kamaka III": "Kai Kamaka"}  # card spelling -> UFCStats name
+
+Bout = namedtuple("Bout", "fighter_1 fighter_2 weight_class notes ctx")
+
+
+def other_division(*exclude):
+    return next(d for d in PREFERRED_DIVISIONS if d not in exclude)
+
+
+@pytest.fixture(scope="session")
+def card_spec(predictor):
+    """CARD with NOT_DEFAULT resolved (identically for both orientations of a pair)."""
+    chosen, bouts = {}, []
+    for a, b, wc, notes, rounds, title in CARD:
+        if wc == NOT_DEFAULT:
+            pair = frozenset((a, b))
+            if pair not in chosen:
+                fa, fb = (predictor.resolve(DATA_NAMES.get(n, n)) for n in (a, b))
+                chosen[pair] = other_division(predictor.default_weight_class(fa, fb))
+            wc = chosen[pair]
+        bouts.append(Bout(a, b, wc, notes, (wc, rounds, title)))
+    return bouts
 
 
 @pytest.fixture
-def card_app(monkeypatch):
-    """Factory for an AppTest whose Wikipedia fetches are replaced by CARD (no network)."""
+def card_app(monkeypatch, card_spec):
+    """Factory for an AppTest whose Wikipedia fetches are replaced by the card fixture (no network)."""
     import src.upcoming as upcoming
     events = pd.DataFrame({"event": ["UFC Fixture Night"], "page": ["UFC_Fixture"],
                            "date": [dt.date.today() + dt.timedelta(days=30)]})
-    card = pd.DataFrame([{"segment": "Main card", "weight_class": wc, "fighter_1": a, "fighter_2": b,
-                          "notes": notes} for a, b, wc, notes, _ in CARD])
+    card = pd.DataFrame([{"segment": "Main card", "weight_class": s.weight_class, "fighter_1": s.fighter_1,
+                          "fighter_2": s.fighter_2, "notes": s.notes} for s in card_spec])
     monkeypatch.setattr(upcoming, "fetch_scheduled_events", lambda today=None: events.copy())
     monkeypatch.setattr(upcoming, "fetch_fight_card", lambda page: card.copy())
 
     def make() -> AppTest:
         at = AppTest.from_file(APP, default_timeout=TIMEOUT).run()
         assert not at.exception, at.exception
-        at.button[[b.label for b in at.button].index("Load upcoming events")].click().run()
-        assert not at.exception, at.exception
-        return at
+        return click(at, "Load upcoming events")
     return make
 
 
-def _button(at, label):
-    return next(b for b in at.button if b.label == label)
-
-
-def open_bout(at, i):
-    at.selectbox(key="card_bout").select_index(i).run()
-    _button(at, "Open in Predict tab").click().run()
+# ------------------------------------------------------------------ helpers
+def click(at, label):
+    next(b for b in at.button if b.label == label).click().run()
     assert not at.exception, at.exception
     return at
 
 
-def keys(predictor, a, b):
-    fa, fb = predictor.resolve(a), predictor.resolve(b)
+def open_bout(at, i):
+    at.selectbox(key="card_bout").select_index(i).run()
+    return click(at, "Open in Predict tab")
+
+
+def selection(at):
+    return at.session_state["fighter_a"], at.session_state["fighter_b"]
+
+
+def keys(at, predictor):
+    """Method-control widget keys for the current (ordered) selection."""
+    fa, fb = (predictor.resolve(n) for n in selection(at))
     return f"m_wc_{fa}_{fb}", f"m_rd_{fa}_{fb}", f"m_title_{fa}_{fb}"
 
 
-def controls(at, predictor, a, b):
-    kw, kr, kt = keys(predictor, a, b)
-    return (at.selectbox(key=kw).value, at.segmented_control(key=kr).value, at.checkbox(key=kt).value)
+def controls(at, predictor):
+    kw, kr, kt = keys(at, predictor)
+    return at.selectbox(key=kw).value, at.segmented_control(key=kr).value, at.checkbox(key=kt).value
+
+
+_UNSET = object()
+
+
+def edit_controls(at, predictor, wc=_UNSET, rounds=_UNSET, title=_UNSET):
+    kw, kr, kt = keys(at, predictor)
+    if wc is not _UNSET:
+        at.selectbox(key=kw).select(wc).run()
+    if rounds is not _UNSET:
+        at.segmented_control(key=kr).set_value(rounds).run()
+    if title is not _UNSET:
+        at.checkbox(key=kt).set_value(title).run()
+    assert not at.exception, at.exception
+    return at
+
+
+def ctx_tuple(ctx):
+    return ctx["weight_class"], ctx["scheduled_rounds"], ctx["is_title"]
 
 
 def metrics(at):
-    return {m.label: m.value for m in at.metric if m.label.startswith("Ends by")}
+    return {m.label: m.value for m in at.metric if m.label.startswith("Ends by ")}
 
 
-def expected_method(predictor, a, b, ctx, prob=None):
-    """Unrounded method/round prediction for a context (same maths the card and detail view use)."""
-    fa, fb = predictor.resolve(a), predictor.resolve(b)
+def rendered(at, result):
+    """Unrounded values of the Predict tab's win, six-way method and round charts, plus metric texts."""
+    names = [result["fighter_a"]["name"], result["fighter_b"]["name"]]
+    out = {"metrics": metrics(at)}
+    for spec in (json.loads(c.proto.spec) for c in at.get("plotly_chart")):
+        data, title = spec["data"], (spec["layout"].get("title") or {}).get("text") or ""
+        if [t.get("orientation") for t in data] == ["h", "h"] and [t.get("name") for t in data] == names:
+            out["win"] = [t["x"][0] for t in data]
+        elif title.startswith("Probability of each outcome"):
+            out["A"], out["B"] = data[0]["y"], data[1]["y"]
+        elif len(data) == 1 and "Goes the distance" in (data[0].get("x") or []):
+            out["rounds"] = data[0]["y"]
+    return out
+
+
+def card_rows(at):
+    return pd.concat([d.value for d in at.dataframe if "KO / Sub / Dec" in d.value.columns]).reset_index(drop=True)
+
+
+def expected(predictor, a, b, ctx):
     wc, rounds, title = ctx
-    return predictor.predict_ids(fa, fb, weight_class=wc, scheduled_rounds=rounds, is_title=title)
+    return predictor.predict_fight(a, b, explain=False, weight_class=wc, scheduled_rounds=rounds, is_title=title)
 
 
-def open_name(i):
-    a, b, *_ = CARD[i]
-    return a, ("Kai Kamaka" if b == "Kai Kamaka III" else b)
+def assert_same_prediction(got, exp, tol=TOL):
+    assert got["prob_a"] == pytest.approx(exp["prob_a"], abs=tol)
+    assert got["prob_b"] == pytest.approx(exp["prob_b"], abs=tol)
+    gm, em = got["method"], exp["method"]
+    assert ctx_tuple(gm["context"]) == ctx_tuple(em["context"])
+    for part in ("A", "B", "overall", "given_A_wins", "given_B_wins"):
+        for m, _ in METHODS:
+            assert gm[part][m] == pytest.approx(em[part][m], abs=tol), (part, m)
+    assert gm["rounds"]["distance"] == pytest.approx(em["rounds"]["distance"], abs=tol)
+    assert len(gm["rounds"]["by_round"]) == len(em["rounds"]["by_round"]) == em["method_rounds"] \
+        if "method_rounds" in em else len(gm["rounds"]["by_round"]) == len(em["rounds"]["by_round"])
+    np.testing.assert_allclose(gm["rounds"]["by_round"], em["rounds"]["by_round"], rtol=0, atol=tol)
 
 
-# ------------------------------------------------------------------ context reaches the Predict tab
+def assert_reversed(rev, fwd, tol=REVERSAL_TOL):
+    """`rev` is `fwd` with the fighters exchanged: winner and per-fighter probabilities swap sides,
+    bout-level method/round probabilities and the context are unchanged."""
+    assert rev["fighter_a"]["fighter_id"] == fwd["fighter_b"]["fighter_id"]
+    assert rev["fighter_b"]["fighter_id"] == fwd["fighter_a"]["fighter_id"]
+    assert rev["prob_a"] == pytest.approx(fwd["prob_b"], abs=tol)
+    assert rev["prob_b"] == pytest.approx(fwd["prob_a"], abs=tol)
+    if fwd["method"] is None:
+        assert rev["method"] is None
+        return
+    rm, fm = rev["method"], fwd["method"]
+    assert ctx_tuple(rm["context"]) == ctx_tuple(fm["context"])
+    for m, _ in METHODS:
+        assert rm["A"][m] == pytest.approx(fm["B"][m], abs=tol)
+        assert rm["B"][m] == pytest.approx(fm["A"][m], abs=tol)
+        assert rm["given_A_wins"][m] == pytest.approx(fm["given_B_wins"][m], abs=tol)
+        assert rm["overall"][m] == pytest.approx(fm["overall"][m], abs=tol)
+    assert rm["rounds"]["distance"] == pytest.approx(fm["rounds"]["distance"], abs=tol)
+    np.testing.assert_allclose(rm["rounds"]["by_round"], fm["rounds"]["by_round"], rtol=0, atol=tol)
+
+
+def assert_consistent(at, predictor, ctx):
+    """Controls, stored prediction and rendered output all reflect `ctx` for the current selection."""
+    assert not at.exception, at.exception
+    res = at.session_state["result"]
+    a, b = selection(at)
+    assert (res["fighter_a"]["display_name"], res["fighter_b"]["display_name"]) == (a, b)
+    assert controls(at, predictor) == ctx, "method controls"
+    assert ctx_tuple(res["method"]["context"]) == ctx, "stored prediction context"
+    assert_same_prediction(res, expected(predictor, a, b, ctx))
+    shown = rendered(at, res)
+    m = res["method"]
+    assert shown["metrics"] == {f"Ends by {label}": f"{m['overall'][k]:.1%}" for k, label in METHODS}
+    np.testing.assert_allclose(shown["win"], [res["prob_a"], res["prob_b"]], rtol=0, atol=TOL)
+    np.testing.assert_allclose(shown["A"], [m["A"][k] for k, _ in METHODS], rtol=0, atol=TOL)
+    np.testing.assert_allclose(shown["B"], [m["B"][k] for k, _ in METHODS], rtol=0, atol=TOL)
+    np.testing.assert_allclose(shown["rounds"], m["rounds"]["by_round"] + [m["rounds"]["distance"]],
+                               rtol=0, atol=TOL)
+    assert len(m["rounds"]["by_round"]) == ctx[1]
+    return res
+
+
+def default_ctx(predictor, a, b):
+    return predictor.default_weight_class(predictor.resolve(a), predictor.resolve(b)), 3, False
+
+
+def bout_label(ctx):
+    wc, rounds, title = ctx
+    return f"{wc} · {rounds} rds" + (" · title" if title else "")
+
+
+# ------------------------------------------------------------------ fixture guards / pure predictor checks
+def test_card_context_differs_from_hypothetical_defaults(card_spec, predictor):
+    """Bouts 0, 1, 3 and 4 only distinguish a carried context from a re-inferred one if the scheduled
+    division really differs from what the Predict tab would infer for a hypothetical matchup."""
+    for i in (0, 1, 3, 4):
+        s = card_spec[i]
+        a, b = (DATA_NAMES.get(n, n) for n in (s.fighter_1, s.fighter_2))
+        assert s.ctx[0] != default_ctx(predictor, a, b)[0]
+    assert card_spec[1].ctx == card_spec[4].ctx
+
+
 @pytest.mark.parametrize("i", range(len(CARD)))
-def test_opened_bout_controls_match_scheduled_context(card_app, predictor, i):
-    at = open_bout(card_app(), i)
-    a, b = open_name(i)
-    assert controls(at, predictor, a, b) == CARD[i][4]
-
-
-def test_card_context_differs_from_hypothetical_defaults(predictor):
-    """Guards the fixture: bouts 0, 1 and 3 are only distinguishable from a hypothetical
-    matchup if the scheduled context really differs from what the Predict tab would infer."""
-    for i in (0, 1, 3):
-        a, b = open_name(i)
-        fa, fb = predictor.resolve(a), predictor.resolve(b)
-        default = predictor.bout_context(fa, fb)
-        assert default["weight_class"] != CARD[i][4][0]
-
-
-@pytest.mark.parametrize("i", range(len(CARD)))
-def test_detail_prediction_matches_card_prediction(card_app, predictor, i):
-    at = open_bout(card_app(), i)
-    a, b = open_name(i)
-    exp = expected_method(predictor, a, b, CARD[i][4])["method"]
-    got = metrics(at)
-    for meth, label in (("KO/TKO", "KO/TKO"), ("SUB", "Submission"), ("DEC", "Decision")):
-        assert got[f"Ends by {label}"] == f"{exp['overall'][meth]:.1%}"
-    assert len(exp["rounds"]["by_round"]) == CARD[i][4][1]
-
-
-def test_card_row_and_detail_view_agree_on_displayed_method_split(card_app, predictor):
-    at = open_bout(card_app(), 1)
-    card_tables = [d.value for d in at.dataframe if "KO / Sub / Dec" in d.value.columns]
-    row = pd.concat(card_tables).reset_index(drop=True).loc[1]
-    exp = expected_method(predictor, "Islam Makhachev", "Charles Oliveira", CARD[1][4])["method"]
-    assert row["KO / Sub / Dec"] == " / ".join(f"{exp['overall'][k]:.0%}" for k in ("KO/TKO", "SUB", "DEC"))
-    assert row["Bout"] == "Lightweight · 5 rds · title"
-
-
-# ------------------------------------------------------------------ numerical validation
-@pytest.mark.parametrize("i", range(len(CARD)))
-def test_unrounded_card_and_detail_predictions_are_identical(predictor, i):
-    a, b = open_name(i)
+def test_unrounded_card_and_detail_predictions_are_identical(card_spec, predictor, i):
+    s = card_spec[i]
+    a, b = (DATA_NAMES.get(n, n) for n in (s.fighter_1, s.fighter_2))
     fa, fb = predictor.resolve(a), predictor.resolve(b)
-    wc, rounds, title = CARD[i][4]
+    wc, rounds, title = s.ctx
     card = predictor.predict_ids(fa, fb, weight_class=wc, scheduled_rounds=rounds, is_title=title)
     detail = predictor.predict_fight(a, b, weight_class=wc, scheduled_rounds=rounds, is_title=title)
-    assert card["prob_a"] == pytest.approx(detail["prob_a"], abs=1e-12)
-    assert card["prob_b"] == pytest.approx(detail["prob_b"], abs=1e-12)
-    cm, dm = card["method"], detail["method"]
-    assert cm["context"] == dm["context"]
-    for m in ("KO/TKO", "SUB", "DEC"):
-        assert cm["overall"][m] == pytest.approx(dm["overall"][m], abs=1e-12)
-        assert cm["A"][m] == pytest.approx(dm["A"][m], abs=1e-12)
-        assert cm["B"][m] == pytest.approx(dm["B"][m], abs=1e-12)
-    assert cm["rounds"]["distance"] == pytest.approx(dm["rounds"]["distance"], abs=1e-12)
-    np.testing.assert_allclose(cm["rounds"]["by_round"], dm["rounds"]["by_round"], atol=1e-12)
+    assert_same_prediction(card, detail)
+    cm = card["method"]
     # valid distributions
     assert sum(cm["A"].values()) + sum(cm["B"].values()) == pytest.approx(1.0, abs=1e-9)
     assert sum(cm["overall"].values()) == pytest.approx(1.0, abs=1e-9)
@@ -152,10 +251,9 @@ def test_unrounded_card_and_detail_predictions_are_identical(predictor, i):
 
 def test_default_predict_fight_context_is_unchanged(predictor):
     """Manual/hypothetical matchups keep today's defaults: 3 rounds, no title, inferred division."""
-    d = predictor.predict_fight("Islam Makhachev", "Charles Oliveira")["method"]["context"]
-    assert (d["scheduled_rounds"], d["is_title"]) == (3, False)
-    assert d["weight_class"] == predictor.default_weight_class(predictor.resolve("Islam Makhachev"),
-                                                               predictor.resolve("Charles Oliveira"))
+    a, b = "Islam Makhachev", "Charles Oliveira"
+    d = predictor.predict_fight(a, b)["method"]["context"]
+    assert ctx_tuple(d) == default_ctx(predictor, a, b)
 
 
 def test_context_changes_method_and_rounds_but_not_win_probability(predictor):
@@ -170,90 +268,154 @@ def test_context_changes_method_and_rounds_but_not_win_probability(predictor):
     assert other["method"]["overall"] != base["method"]["overall"]
 
 
-# ------------------------------------------------------------------ session state behaviour
-def test_reopening_same_matchup_resets_manual_changes(card_app, predictor):
+def test_predictor_reversal_is_consistent_for_an_explicit_context(predictor):
+    ctx = ("Lightweight", 5, True)
+    assert_reversed(expected(predictor, "Charles Oliveira", "Islam Makhachev", ctx),
+                    expected(predictor, "Islam Makhachev", "Charles Oliveira", ctx))
+
+
+# ------------------------------------------------------------------ scheduled bout -> Predict tab -> Predict Fight
+@pytest.mark.parametrize("i", range(len(CARD)))
+def test_opened_bout_and_predict_button_keep_scheduled_context(card_app, card_spec, predictor, i):
+    s = card_spec[i]
+    at = open_bout(card_app(), i)
+    opened = assert_consistent(at, predictor, s.ctx)
+    row = card_rows(at).loc[i]
+    assert row["Bout"] == bout_label(s.ctx)
+    assert row["F1 win"] == pytest.approx(opened["prob_a"], abs=TOL)
+    assert row["KO / Sub / Dec"] == " / ".join(f"{opened['method']['overall'][k]:.0%}" for k, _ in METHODS)
+
+    click(at, "Predict Fight")
+    pressed = assert_consistent(at, predictor, s.ctx)
+    assert_same_prediction(pressed, opened)
+
+
+def test_manual_context_edits_keep_stored_prediction_in_sync(card_app, card_spec, predictor):
+    s = card_spec[1]
     at = open_bout(card_app(), 1)
-    a, b = open_name(1)
-    kw, kr, kt = keys(predictor, a, b)
-    at.selectbox(key=kw).select("Welterweight").run()
-    at.segmented_control(key=kr).set_value(3).run()
-    at.checkbox(key=kt).uncheck().run()
-    assert controls(at, predictor, a, b) == ("Welterweight", 3, False)
+    wc = other_division(s.ctx[0], default_ctx(predictor, *selection(at))[0])
+    five_rd = assert_consistent(edit_controls(at, predictor, wc=wc), predictor, (wc, 5, True))
+    # deselecting the active 5-round segment keeps 5 rounds (never leaves a blank control or drops to 3)
+    edit_controls(at, predictor, rounds=None)
+    assert_same_prediction(assert_consistent(at, predictor, (wc, 5, True)), five_rd)
+    assert_consistent(edit_controls(at, predictor, rounds=3), predictor, (wc, 3, True))
+    edited = assert_consistent(edit_controls(at, predictor, title=False), predictor, (wc, 3, False))
+
+    # deselecting the active 3-round segment must not leave a blank control over a different prediction
+    edit_controls(at, predictor, rounds=None)
+    assert_same_prediction(assert_consistent(at, predictor, (wc, 3, False)), edited)
+
+    # ordinary reruns and unrelated interactions keep the manual context
+    at.run()
+    at.run()
+    at.selectbox(key="card_bout").select_index(2).run()
+    assert_same_prediction(assert_consistent(at, predictor, (wc, 3, False)), edited)
+
+    click(at, "Predict Fight")
+    assert_same_prediction(assert_consistent(at, predictor, (wc, 3, False)), edited)
+
+
+# ------------------------------------------------------------------ the actual swap button
+def test_swap_button_preserves_scheduled_context(card_app, card_spec, predictor):
+    s = card_spec[1]
+    at = open_bout(card_app(), 1)
+    fwd = assert_consistent(at, predictor, s.ctx)
+    names = selection(at)
+
+    click(at, SWAP)
+    assert selection(at) == names[::-1]
+    rev = assert_consistent(at, predictor, s.ctx)
+    assert_reversed(rev, fwd)
+
+    click(at, "Predict Fight")
+    assert_same_prediction(assert_consistent(at, predictor, s.ctx), rev)
+
+    click(at, SWAP)  # double swap returns to the original orientation and context
+    assert selection(at) == names
+    assert_same_prediction(assert_consistent(at, predictor, s.ctx), fwd)
+    click(at, "Predict Fight")
+    assert_same_prediction(assert_consistent(at, predictor, s.ctx), fwd)
+
+
+def test_swap_carries_manual_context_over_stale_reversed_controls(card_app, card_spec, predictor):
+    s = card_spec[1]
+    at = card_app()
+    open_bout(at, 4)  # the reversed pair's controls now hold the scheduled context ...
     open_bout(at, 1)
-    assert controls(at, predictor, a, b) == CARD[1][4]
-    assert metrics(at) == {f"Ends by {k}": f"{expected_method(predictor, a, b, CARD[1][4])['method']['overall'][m]:.1%}"
-                           for k, m in (("KO/TKO", "KO/TKO"), ("Submission", "SUB"), ("Decision", "DEC"))}
+    wc = other_division(s.ctx[0], default_ctx(predictor, *selection(at))[0])
+    manual = (wc, 5, False)  # ... which must not override this manual context after a swap
+    fwd = assert_consistent(edit_controls(at, predictor, wc=wc, title=False), predictor, manual)
+
+    click(at, SWAP)
+    rev = assert_consistent(at, predictor, manual)
+    assert_reversed(rev, fwd)
+    click(at, "Predict Fight")
+    assert_same_prediction(assert_consistent(at, predictor, manual), rev)
+
+    # an edit made in the swapped orientation travels back too
+    edited = assert_consistent(edit_controls(at, predictor, rounds=3), predictor, (wc, 3, False))
+    click(at, SWAP)
+    assert_reversed(assert_consistent(at, predictor, (wc, 3, False)), edited)
 
 
-def test_switching_between_scheduled_bouts_uses_each_bouts_own_context(card_app, predictor):
+def test_swap_context_is_not_transferred_to_a_different_matchup(card_app, card_spec, predictor):
+    at = card_app()
+    open_bout(at, 3)  # seed Catch Weight controls for Oliveira vs Holloway ...
+    open_bout(at, 1)
+    click(at, SWAP)
+    assert_consistent(at, predictor, card_spec[1].ctx)
+    other = predictor.profile("Max Holloway")["display_name"]
+    at.selectbox(key="fighter_b").select(other).run()
+    assert not at.exception, at.exception
+    assert not metrics(at) and "result" not in at.session_state  # stale prediction discarded
+    click(at, "Predict Fight")  # fresh manual matchup gets defaults, not bout 1 or bout 3 context
+    assert_consistent(at, predictor, default_ctx(predictor, *selection(at)))
+
+
+def test_reopening_scheduled_matchup_resets_manual_and_swapped_context(card_app, card_spec, predictor):
+    s = card_spec[1]
+    at = open_bout(card_app(), 1)
+    wc = other_division(s.ctx[0])
+    assert_consistent(edit_controls(at, predictor, wc=wc, rounds=3, title=False), predictor, (wc, 3, False))
+    open_bout(at, 1)
+    assert_consistent(at, predictor, s.ctx)
+
+    click(at, SWAP)
+    assert_consistent(edit_controls(at, predictor, wc=wc, rounds=3, title=False), predictor, (wc, 3, False))
+    open_bout(at, 1)
+    fwd = assert_consistent(at, predictor, s.ctx)
+    open_bout(at, 4)  # the reversed scheduled entry resets the swapped pair's manual edits as well
+    assert_reversed(assert_consistent(at, predictor, card_spec[4].ctx), fwd)
+
+
+def test_switching_between_scheduled_bouts_uses_each_bouts_own_context(card_app, card_spec, predictor):
     at = card_app()
     for i in (0, 1, 2, 3, 1, 0, 2):
         open_bout(at, i)
-        a, b = open_name(i)
-        assert controls(at, predictor, a, b) == CARD[i][4], f"bout {i}"
-        assert at.session_state["fighter_a"] == predictor.profile(a)["display_name"]
-    # a bout opened earlier keeps its own widget state untouched by later openings
-    open_bout(at, 0)
-    a, b = open_name(0)
-    assert controls(at, predictor, a, b) == CARD[0][4]
+        assert_consistent(at, predictor, card_spec[i].ctx)
+        expected_a = DATA_NAMES.get(card_spec[i].fighter_1, card_spec[i].fighter_1)
+        assert selection(at)[0] == predictor.profile(expected_a)["display_name"], f"bout {i}"
 
 
-def test_manual_adjustments_survive_ordinary_reruns(card_app, predictor):
-    at = open_bout(card_app(), 1)
-    a, b = open_name(1)
-    kw, kr, kt = keys(predictor, a, b)
-    at.segmented_control(key=kr).set_value(3).run()
-    at.checkbox(key=kt).uncheck().run()
-    at.selectbox(key=kw).select("Welterweight").run()
-    before = metrics(at)
-    at.run()
-    at.run()
-    # unrelated interactions: filter change and switching the card's bout picker without opening
-    at.selectbox(key="card_bout").select_index(2).run()
-    assert controls(at, predictor, a, b) == ("Welterweight", 3, False)
-    assert metrics(at) == before
-    exp = expected_method(predictor, a, b, ("Welterweight", 3, False))["method"]["overall"]
-    assert before["Ends by KO/TKO"] == f"{exp['KO/TKO']:.1%}"
-
-
-def test_manual_matchup_keeps_existing_defaults(card_app, predictor):
-    at = AppTest.from_file(APP, default_timeout=TIMEOUT)
-    at.session_state["fighter_a"], at.session_state["fighter_b"] = "Islam Makhachev", "Charles Oliveira"
-    at.run()
-    _button(at, "Predict Fight").click().run()
-    assert not at.exception, at.exception
+# ------------------------------------------------------------------ hypothetical matchups
+def test_manual_matchup_keeps_existing_defaults(predictor):
     a, b = "Islam Makhachev", "Charles Oliveira"
-    default_wc = predictor.default_weight_class(predictor.resolve(a), predictor.resolve(b))
-    assert controls(at, predictor, a, b) == (default_wc, 3, False)
-
-
-def test_predict_button_after_opening_keeps_the_scheduled_context(card_app, predictor):
-    at = open_bout(card_app(), 1)
-    a, b = open_name(1)
-    _button(at, "Predict Fight").click().run()
+    at = AppTest.from_file(APP, default_timeout=TIMEOUT)
+    at.session_state["fighter_a"], at.session_state["fighter_b"] = a, b
+    at.run()
     assert not at.exception, at.exception
-    assert controls(at, predictor, a, b) == CARD[1][4]
-
-
-# ------------------------------------------------------------------ fighter reversal
-def test_reversed_scheduled_bout_is_consistent(card_app, predictor):
-    at = open_bout(card_app(), 1)
-    forward = metrics(at)
-    a, b = open_name(1)
-    open_bout(at, 4)
-    assert controls(at, predictor, b, a) == CARD[4][4]
-    assert metrics(at) == forward
-    f = predictor.predict_ids(predictor.resolve(a), predictor.resolve(b), "Lightweight", 5, True)
-    r = predictor.predict_ids(predictor.resolve(b), predictor.resolve(a), "Lightweight", 5, True)
-    assert f["prob_a"] == pytest.approx(r["prob_b"], abs=1e-9)
-    for m in ("KO/TKO", "SUB", "DEC"):
-        assert f["method"]["A"][m] == pytest.approx(r["method"]["B"][m], abs=1e-9)
-        assert f["method"]["overall"][m] == pytest.approx(r["method"]["overall"][m], abs=1e-9)
-    np.testing.assert_allclose(f["method"]["rounds"]["by_round"], r["method"]["rounds"]["by_round"], atol=1e-9)
+    click(at, SWAP)  # with no prediction yet, swapping only exchanges the names
+    assert selection(at) == (b, a) and "result" not in at.session_state
+    click(at, SWAP)
+    click(at, "Predict Fight")
+    fwd = assert_consistent(at, predictor, default_ctx(predictor, a, b))
+    assert_same_prediction(fwd, predictor.predict_fight(a, b, explain=False))  # implicit defaults
+    click(at, SWAP)
+    assert_reversed(assert_consistent(at, predictor, default_ctx(predictor, b, a)), fwd)
 
 
 # ------------------------------------------------------------------ optional method model missing
-def test_opening_a_bout_without_the_method_model_degrades_gracefully(card_app, predictor, monkeypatch):
+def test_bout_context_paths_without_the_method_model_degrade_gracefully(card_app, monkeypatch):
     import streamlit as st
     import src.predict as sp
     original = sp.Predictor.__init__
@@ -262,15 +424,24 @@ def test_opening_a_bout_without_the_method_model_degrades_gracefully(card_app, p
         original(self, *args, **kwargs)
         self.method_model = None
 
+    def assert_no_method_section(at):
+        assert not at.exception, at.exception
+        res = at.session_state["result"]
+        assert (res["fighter_a"]["display_name"], res["fighter_b"]["display_name"]) == selection(at)
+        assert res["method"] is None
+        assert not [s for s in at.subheader if s.value == "Method of victory"]
+        assert not metrics(at)
+        return res
+
     st.cache_resource.clear()
     monkeypatch.setattr(sp.Predictor, "__init__", init_without_method_model)
     try:
-        at = card_app()
-        open_bout(at, 1)
-        assert not at.exception, at.exception
-        assert at.session_state["result"]["method"] is None
-        assert not [s for s in at.subheader if s.value == "Method of victory"]
-        assert not metrics(at)
-        assert at.session_state["fighter_a"] == "Islam Makhachev"
+        at = open_bout(card_app(), 1)
+        assert selection(at)[0] == "Islam Makhachev"
+        fwd = assert_no_method_section(at)
+        assert_no_method_section(click(at, "Predict Fight"))
+        rev = assert_no_method_section(click(at, SWAP))
+        assert_reversed(rev, fwd)
+        assert_reversed(assert_no_method_section(click(at, "Predict Fight")), fwd)
     finally:
         st.cache_resource.clear()

@@ -260,9 +260,52 @@ def _sync_selection() -> list[str]:
     return opts_b
 
 
+def _method_keys(fid_a: str, fid_b: str) -> tuple[str, str, str]:
+    return f"m_wc_{fid_a}_{fid_b}", f"m_rd_{fid_a}_{fid_b}", f"m_title_{fid_a}_{fid_b}"
+
+
+def _matches_selection(result: dict | None, fighter_a: str | None, fighter_b: str | None) -> bool:
+    return bool(result and (result["fighter_a"]["display_name"], result["fighter_b"]["display_name"])
+                == (fighter_a, fighter_b))
+
+
+def _sync_method_controls(result: dict) -> None:
+    """Write a prediction's bout context into its pair's method-control widget keys."""
+    m = result.get("method")
+    if not m:
+        return
+    fid_a, fid_b = result["fighter_a"]["fighter_id"], result["fighter_b"]["fighter_id"]
+    k_wc, k_rd, k_title = _method_keys(fid_a, fid_b)
+    ctx = m["context"]
+    st.session_state[k_wc] = ctx["weight_class"]
+    st.session_state[k_rd] = ctx["scheduled_rounds"]
+    st.session_state[k_title] = ctx["is_title"]
+
+
+def _active_bout_context(result: dict | None) -> dict:
+    """Effective bout-context kwargs for an active prediction, preferring live widget values."""
+    if not result or not result.get("method"):
+        return {}
+    fid_a, fid_b = result["fighter_a"]["fighter_id"], result["fighter_b"]["fighter_id"]
+    ctx = result["method"]["context"]
+    k_wc, k_rd, k_title = _method_keys(fid_a, fid_b)
+    wc = st.session_state.get(k_wc) or ctx["weight_class"]
+    rd = st.session_state.get(k_rd)
+    rounds = rd if rd in (3, 5) else (ctx["scheduled_rounds"] if ctx["scheduled_rounds"] in (3, 5) else 3)
+    title = ctx["is_title"] if k_title not in st.session_state else bool(st.session_state[k_title])
+    return {"weight_class": wc, "scheduled_rounds": int(rounds), "is_title": bool(title)}
+
+
 def _swap():
-    st.session_state["fighter_a"], st.session_state["fighter_b"] = (
-        st.session_state["fighter_b"], st.session_state["fighter_a"])
+    old_a, old_b = st.session_state["fighter_a"], st.session_state["fighter_b"]
+    st.session_state["fighter_a"], st.session_state["fighter_b"] = old_b, old_a
+    current = st.session_state.get("result")
+    if _matches_selection(current, old_a, old_b) and old_a != old_b:
+        swapped = predictor.predict_fight(old_b, old_a, **_active_bout_context(current))
+        st.session_state["result"] = swapped
+        _sync_method_controls(swapped)
+    elif current is not None:
+        st.session_state.pop("result", None)
 
 
 def _random_matchup(pool: list[str]):
@@ -299,19 +342,22 @@ with btn_random:
     st.button("Random matchup", on_click=_random_matchup, args=(options,), width="stretch",
               icon=":material/casino:", help="Pick two fighters from the filtered list (same division when possible)")
 
+result = st.session_state.get("result")
+# Discard a stale prediction if the selection changed since it was made.
+if result and not _matches_selection(result, fighter_a, fighter_b):
+    st.session_state.pop("result", None)
+    result = None
+
 if clicked:
     if fighter_a == fighter_b:
         st.error("Choose two different fighters.")
     else:
         try:
-            st.session_state["result"] = predictor.predict_fight(fighter_a, fighter_b)
+            result = predictor.predict_fight(fighter_a, fighter_b, **_active_bout_context(result))
+            st.session_state["result"] = result
+            _sync_method_controls(result)
         except (ValueError, KeyError) as exc:
             st.error(str(exc))
-
-result = st.session_state.get("result")
-# Discard a stale prediction if the selection changed since it was made.
-if result and (result["fighter_a"]["display_name"], result["fighter_b"]["display_name"]) != (fighter_a, fighter_b):
-    result = None
 
 tab_predict, tab_card, tab_compare, tab_perf, tab_insights = st.tabs(
     ["Predict", "Upcoming Card", "Fighter Comparison", "Model Performance", "Model Insights"],
@@ -336,12 +382,15 @@ def method_section(result: dict):
     c_wc, c_rd, c_title = st.columns([4, 2, 2], vertical_alignment="bottom")
     choices = WEIGHT_CLASS_CHOICES if ctx["weight_class"] in WEIGHT_CLASS_CHOICES else \
         WEIGHT_CLASS_CHOICES + [ctx["weight_class"]]
-    # Seed the widget state once per pair (setdefault keeps manual edits across reruns; opening a
-    # scheduled bout overwrites these keys in _open_bout). No default/value/index is passed to the
-    # widgets, so session state is the single source of truth.
-    k_wc, k_rd, k_title = f"m_wc_{fid_a}_{fid_b}", f"m_rd_{fid_a}_{fid_b}", f"m_title_{fid_a}_{fid_b}"
-    st.session_state.setdefault(k_wc, ctx["weight_class"])
-    st.session_state.setdefault(k_rd, ctx["scheduled_rounds"])
+    # Seed widget state once per pair (manual edits persist across reruns; opening a scheduled
+    # bout, swapping, or starting a fresh prediction overwrites these keys). Also restore the
+    # active rounds value if the user deselected the segmented control so a blank widget never
+    # sits over an active prediction.
+    k_wc, k_rd, k_title = _method_keys(fid_a, fid_b)
+    if not st.session_state.get(k_wc):
+        st.session_state[k_wc] = ctx["weight_class"]
+    if st.session_state.get(k_rd) not in (3, 5):
+        st.session_state[k_rd] = ctx["scheduled_rounds"] if ctx["scheduled_rounds"] in (3, 5) else 3
     st.session_state.setdefault(k_title, ctx["is_title"])
     if st.session_state[k_wc] not in choices:
         choices = choices + [st.session_state[k_wc]]
@@ -352,7 +401,13 @@ def method_section(result: dict):
         rounds = st.segmented_control("Rounds", [3, 5], key=k_rd) or 3
     with c_title:
         title = st.checkbox("Title fight", key=k_title)
-    m = predictor.predict_method(fid_a, fid_b, result["prob_a"], predictor.bout_context(fid_a, fid_b, wc, rounds, title))
+    if (wc, int(rounds), bool(title)) == (ctx["weight_class"], ctx["scheduled_rounds"], ctx["is_title"]):
+        m = result["method"]
+    else:
+        m = predictor.predict_method(fid_a, fid_b, result["prob_a"],
+                                     predictor.bout_context(fid_a, fid_b, wc, rounds, title))
+        result["method"] = m
+        st.session_state["result"] = result
 
     ml = m["most_likely"]
     who = pa["name"] if ml["winner"] == "A" else pb["name"]
@@ -520,16 +575,12 @@ def _open_bout(display_a: str, display_b: str, weight_class: str, scheduled_roun
     scheduled bout context, and (re)set the method-section widgets to that context."""
     result = predictor.predict_fight(display_a, display_b, weight_class=weight_class or None,
                                      scheduled_rounds=scheduled_rounds, is_title=is_title)
-    fid_a, fid_b = result["fighter_a"]["fighter_id"], result["fighter_b"]["fighter_id"]
-    ctx = predictor.bout_context(fid_a, fid_b, weight_class or None, scheduled_rounds, is_title)
     st.session_state.update({
         **FILTER_DEFAULTS, "flt_status": "All-time",
         "fighter_a": display_a, "fighter_b": display_b, "main_tabs": "Predict",
         "result": result,
-        f"m_wc_{fid_a}_{fid_b}": ctx["weight_class"],
-        f"m_rd_{fid_a}_{fid_b}": ctx["scheduled_rounds"],
-        f"m_title_{fid_a}_{fid_b}": ctx["is_title"],
     })
+    _sync_method_controls(result)
 
 
 with tab_card:
