@@ -564,7 +564,9 @@ def card_predictions(
         for raw_name, res in ((r.fighter_1, res_1), (r.fighter_2, res_2)):
             shown_name = str(raw_name).strip() if raw_name is not None and not pd.isna(raw_name) else ""
             label_name = shown_name or "(missing name)"
-            if res.status is ResolutionStatus.INVALID:
+            if res.is_unannounced_placeholder:
+                notes.append(f"{label_name}: opponent not yet announced")
+            elif res.status is ResolutionStatus.INVALID:
                 notes.append(f"{label_name}: invalid fighter name")
             elif res.status is ResolutionStatus.AMBIGUOUS:
                 notes.append(f"{label_name}: multiple fighters match — select below")
@@ -598,6 +600,8 @@ def card_predictions(
             if bout.block_reason and "same fighter" in bout.block_reason.lower():
                 notes.append("Duplicate fighter assignment — prediction withheld")
                 most_likely = "Invalid bout (same fighter)"
+            elif res_1.is_unannounced_placeholder or res_2.is_unannounced_placeholder:
+                most_likely = "Opponent not announced"
             elif res_1.is_invalid or res_2.is_invalid:
                 most_likely = "Invalid bout"
             else:
@@ -744,9 +748,15 @@ with tab_card:
                 st.markdown(f"**{event.event}** · {event.date:%A %d %B %Y} ({when}) · {len(preds)} bouts")
 
                 n_ambig = sum(1 for b in bouts if b.res_1.is_ambiguous or b.res_2.is_ambiguous)
+                n_unannounced = sum(
+                    1 for b in bouts
+                    if b.res_1.is_unannounced_placeholder or b.res_2.is_unannounced_placeholder
+                )
                 n_invalid = sum(
                     1 for b in bouts
-                    if (not b.predictable) and not (b.res_1.is_ambiguous or b.res_2.is_ambiguous)
+                    if (not b.predictable)
+                    and not (b.res_1.is_ambiguous or b.res_2.is_ambiguous)
+                    and not (b.res_1.is_unannounced_placeholder or b.res_2.is_unannounced_placeholder)
                 )
                 inferred_msgs = []
                 for idx, b in enumerate(bouts):
@@ -758,6 +768,11 @@ with tab_card:
                     st.warning(
                         f"{n_ambig} bout{'s have' if n_ambig != 1 else ' has'} ambiguous fighter "
                         "identities. Predictions are withheld until you select the intended fighter below."
+                    )
+                if n_unannounced:
+                    st.info(
+                        f"{n_unannounced} bout{'s were' if n_unannounced != 1 else ' was'} withheld because "
+                        "an opponent has not been announced yet."
                     )
                 if n_invalid:
                     st.error(

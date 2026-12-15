@@ -23,6 +23,18 @@ from src.data_loader import normalize_name
 
 SUFFIX_RE = re.compile(r",?\s+(Jr\.?|Sr\.?|II|III|IV)$", re.IGNORECASE)
 
+# Exact normalized tokens for unannounced-opponent placeholders on scheduled fight cards.
+# Matched strictly by equality on normalize_name() so real fighter names containing these
+# substrings are never rejected.
+UNANNOUNCED_PLACEHOLDERS: frozenset[str] = frozenset({
+    "tbd",
+    "tba",
+    "tbc",
+    "tobedetermined",
+    "tobeannounced",
+    "tobeconfirmed",
+})
+
 # Official Unified Rules UFC division brackets (base division -> (lower_exclusive, upper_inclusive)).
 # Strawweight uses an inclusive 105 lb floor so listed weights in [110, 115] match cleanly.
 STANDARD_DIVISION_BOUNDS: dict[str, tuple[float, float]] = {
@@ -118,6 +130,10 @@ class IdentityResolution:
     @property
     def is_invalid(self) -> bool:
         return self.status is ResolutionStatus.INVALID
+
+    @property
+    def is_unannounced_placeholder(self) -> bool:
+        return self.status is ResolutionStatus.INVALID and "unannounced_placeholder" in self.evidence
 
     @property
     def can_predict(self) -> bool:
@@ -564,6 +580,19 @@ def resolve_fighter(
             match_route=None,
         )
 
+    if norm in UNANNOUNCED_PLACEHOLDERS:
+        return IdentityResolution(
+            input_name=raw_input,
+            normalized_name=norm,
+            lookup_name="",
+            status=ResolutionStatus.INVALID,
+            fighter_id=None,
+            candidates=(),
+            reason=f"Opponent has not been announced ('{cleaned}' is a placeholder).",
+            evidence=("unannounced_placeholder",),
+            match_route=None,
+        )
+
     # Optional direct external reference match (when UFCStats URL is explicitly supplied).
     if fighter_url and "fighter_url" in fighters.columns:
         norm_url = _normalize_url(fighter_url)
@@ -727,6 +756,8 @@ def apply_manual_selection(
 
 def validate_bout_pair(res_1: IdentityResolution, res_2: IdentityResolution) -> tuple[bool, str | None]:
     """Check whether two resolved fighter corners can safely produce a bout prediction."""
+    if res_1.is_unannounced_placeholder or res_2.is_unannounced_placeholder:
+        return False, "Opponent has not been announced."
     if res_1.is_invalid or res_2.is_invalid:
         return False, "Missing or unusable fighter name."
     if res_1.is_ambiguous or res_2.is_ambiguous:

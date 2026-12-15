@@ -403,3 +403,129 @@ def test_ambiguous_resolution_degrades_gracefully_without_method_model(launch_ca
         assert at.session_state["result"]["method"] is None
     finally:
         st.cache_resource.clear()
+
+
+# ------------------------------------------------------------------ 14: Wikipedia parser -> UI placeholder regression
+WIKI_PLACEHOLDER_CARD = """==Fight card==
+{{MMAevent}}
+{{MMAevent card|Main card}}
+{{MMAevent bout
+|Lightweight
+|[[Islam Makhachev]]
+|vs.
+|TBD
+|
+|
+|
+|For the [[UFC Lightweight Championship]].
+}}
+{{MMAevent bout
+|Welterweight
+|[[Andre Fili]]
+|vs.
+|T.B.A.
+|
+|
+|
+|
+}}
+{{MMAevent bout
+|Middleweight
+|To be confirmed
+|vs.
+|[[Max Holloway]]
+|
+|
+|
+|
+}}
+{{MMAevent card|Preliminary card|header=no}}
+{{MMAevent bout
+|Featherweight
+|[[Andre Fili]]
+|vs.
+|Zzyzx Notarealfighter
+|
+|
+|
+|
+}}
+{{MMAevent bout
+|Lightweight
+|[[Bruno Silva]]
+|vs.
+|[[Charles Oliveira]]
+|
+|
+|
+|
+}}
+{{MMAevent bout
+|Featherweight
+|[[Max Holloway]]
+|vs.
+|[[Andre Fili]]
+|
+|
+|
+|
+}}
+{{MMAevent end|notes=yes}}
+"""
+
+
+def test_wikipedia_parsed_card_withholds_placeholders_while_preserving_unknown_known_and_manual(
+    launch_card, predictor
+):
+    """End-to-end offline Wikipedia wikitext -> parse_fight_card -> Streamlit UI test."""
+    from src.upcoming import parse_fight_card
+
+    parsed_card = parse_fight_card(WIKI_PLACEHOLDER_CARD)
+    assert len(parsed_card) == 6
+    events = make_events([("UFC Placeholder Card", "UFC_Placeholder_Card", 15)])
+    at = launch_card(events, {"UFC_Placeholder_Card": parsed_card})
+
+    rows = card_df(at)
+    # Bouts 0, 1, 2 contain unannounced placeholders (TBD, T.B.A., To be confirmed)
+    for idx, placeholder_side in ((0, "2"), (1, "2"), (2, "1")):
+        b = bout_state(at, idx)
+        assert b["predictable"] is False, idx
+        assert b[f"status_{placeholder_side}"] == "invalid"
+        assert b[f"id_{placeholder_side}"] is None
+        assert b["prob_a"] is None and b["prob_b"] is None
+        assert b["method_overall"] is None
+        assert "not been announced" in (b["block_reason"] or "").lower()
+        assert pd.isna(rows.loc[idx, "F1 win"]) and pd.isna(rows.loc[idx, "F2 win"])
+        assert rows.loc[idx, "KO / Sub / Dec"] == "—"
+        assert "not announced" in rows.loc[idx, "Most likely result"].lower()
+        assert "not yet announced" in rows.loc[idx, "Notes"].lower()
+
+    assert any("not been announced" in msg.value.lower() for msg in at.info)
+
+    # Bout 3: genuine unknown external fighter retains neutral-profile prediction
+    fili_id = predictor.resolve("Andre Fili")
+    b3 = bout_state(at, 3)
+    assert b3["status_2"] == "unknown"
+    assert b3["display_2"] is None
+    assert_bout_matches_predictor(at, predictor, 3, fili_id, "new_zzyzxnotarealfighter", "Featherweight", 3, False)
+
+    # Bout 5: valid known matchup predicts normally and is the only initially openable bout
+    hol_id = predictor.resolve("Max Holloway")
+    assert_bout_matches_predictor(at, predictor, 5, hol_id, fili_id, "Featherweight", 3, False)
+    assert list(at.selectbox(key="card_bout").options) == ["Max Holloway vs. Andre Fili"]
+
+    # Bout 4: ambiguous Bruno Silva manual selection still works alongside withheld placeholder bouts
+    oliv_id = predictor.resolve("Charles Oliveira")
+    b4 = bout_state(at, 4)
+    assert b4["predictable"] is False and b4["status_1"] == "ambiguous"
+    sk4 = b4["slot_key_1"]
+    at.selectbox(key=f"id_pick_{sk4}").select(BRUNO_MW_ID).run()
+    assert not at.exception, at.exception
+    assert bout_state(at, 4)["status_1"] == "manual"
+    assert_bout_matches_predictor(at, predictor, 4, BRUNO_MW_ID, oliv_id, "Lightweight", 3, False)
+    # Placeholder bouts remain withheld and excluded from Open in Predict
+    for idx in (0, 1, 2):
+        assert bout_state(at, idx)["predictable"] is False
+    open_opts = list(at.selectbox(key="card_bout").options)
+    assert len(open_opts) == 2
+    assert not any(tok in opt for opt in open_opts for tok in ("TBD", "T.B.A.", "To be confirmed"))

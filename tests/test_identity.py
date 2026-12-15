@@ -469,6 +469,68 @@ def test_17_invalid_or_empty_name(synth):
         assert fid is None and "invalid" in how.lower()
 
 
+@pytest.mark.parametrize("placeholder", [
+    "TBD",
+    "tbd",
+    "  TBD  ",
+    "T.B.D.",
+    "T. B. D.",
+    "(TBD)",
+    "TBA",
+    "tba",
+    "T.B.A.",
+    "t.b.a.",
+    "TBC",
+    "tbc",
+    "T.B.C.",
+    "To be determined",
+    "TO BE DETERMINED",
+    "  To   Be   Determined. ",
+    "To-be-determined",
+    "To be announced",
+    "To Be Announced!",
+    "To be confirmed",
+    "to.be.confirmed",
+])
+def test_unannounced_opponent_placeholders_are_invalid(synth, placeholder):
+    fighters, roster = synth
+    res = resolve_fighter(placeholder, "Lightweight", fighters, roster)
+    assert res.status is ResolutionStatus.INVALID
+    assert res.fighter_id is None
+    assert res.prediction_fighter_id is None
+    assert not res.can_predict
+    assert res.candidates == ()
+    assert "unannounced_placeholder" in res.evidence
+    assert "not been announced" in res.reason.lower()
+
+    fid, how = match_fighter(placeholder, "Lightweight", fighters, roster)
+    assert fid is None
+    assert "invalid" in how.lower()
+    assert "not been announced" in how.lower()
+
+    known = resolve_fighter("Islam Makhachev", "Lightweight", fighters, roster)
+    ok, block = validate_bout_pair(known, res)
+    assert not ok and block and "not been announced" in block.lower()
+
+
+@pytest.mark.parametrize("name", [
+    "Katba Silva",
+    "Matbd Oliveira",
+    "Otbc Mendes",
+    "Tbd Fighter",
+    "John Tba",
+    "To Be Announced Jr.",
+])
+def test_legitimate_unknown_names_containing_placeholder_substrings_are_not_rejected(synth, name):
+    """Exact normalized matching only: substring occurrences must still behave as genuine unknown fighters."""
+    fighters, roster = synth
+    res = resolve_fighter(name, "Lightweight", fighters, roster)
+    assert res.status is ResolutionStatus.UNKNOWN
+    assert res.fighter_id is None
+    assert res.prediction_fighter_id == f"new_{normalize_name(name)}"
+    assert res.can_predict
+
+
 def test_18_both_fighters_resolving_to_same_id(synth):
     fighters, roster = synth
     r1 = resolve_fighter("Islam Makhachev", "Lightweight", fighters, roster)
