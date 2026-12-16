@@ -510,8 +510,18 @@ def _read_processed_source_commit(data_dir: Path | None) -> str | None:
     marker = data_dir / "SOURCE_COMMIT"
     if not marker.is_file():
         return None
-    text = marker.read_text(encoding="utf-8").strip()
-    return text or None
+    try:
+        raw = marker.read_bytes()
+    except OSError as exc:
+        raise ModelProvenanceError(f"Failed to read dataset SOURCE_COMMIT marker at {marker}: {exc}") from exc
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ModelProvenanceError(
+            f"Dataset SOURCE_COMMIT marker at {marker} is not valid UTF-8: {exc}"
+        ) from exc
+    cleaned = text.strip()
+    return cleaned or None
 
 
 def _describe_manifest_diff(

@@ -3196,6 +3196,7 @@ class ForecastLedger:
         self,
         *,
         event_id: str | None = None,
+        matchup_id: str | None = None,
         fighter_query: str | None = None,
         eligibility_status: EligibilityStatus | str | None = None,
         matchup_cohort: MatchupCohort | str | None = None,
@@ -3203,7 +3204,13 @@ class ForecastLedger:
         limit: int = 50,
         offset: int = 0,
     ) -> ForecastHistoryPage:
-        """Query bounded, deterministically ordered forecast history with current/superseded flags."""
+        """Query bounded, deterministically ordered forecast history with current/superseded flags.
+
+        When ``matchup_id`` is provided, the ``heads`` CTE is scoped to that matchup and rows
+        are deterministically ordered newest-revision-first (``revision_number DESC, forecast_id ASC``)
+        with SQLite-level ``LIMIT``/``OFFSET`` pagination so full revision chains are never loaded
+        just to render a single page.
+        """
         if _is_bool_like(limit) or not isinstance(limit, numbers.Integral) or int(limit) < 1 or int(limit) > 500:
             raise LedgerError(f"limit must be an integer between 1 and 500, got {limit!r}")
         if _is_bool_like(offset) or not isinstance(offset, numbers.Integral) or int(offset) < 0:
@@ -3211,8 +3218,18 @@ class ForecastLedger:
         lim = int(limit)
         off = int(offset)
 
+        cte_params: list[Any] = []
         clauses: list[str] = []
         params: list[Any] = []
+        if matchup_id is not None:
+            clean_mu = _validate_fighter_id(matchup_id, "matchup_id", exc_cls=LedgerError)
+            cte_where = "WHERE matchup_id = ?"
+            cte_params.append(clean_mu)
+            clauses.append("f.matchup_id = ?")
+            params.append(clean_mu)
+        else:
+            cte_where = ""
+
         if event_id is not None:
             clauses.append("f.event_id = ?")
             params.append(event_id)
@@ -3254,9 +3271,21 @@ class ForecastLedger:
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         cte = (
             "WITH heads AS ("
-            "SELECT matchup_id, MAX(revision_number) AS max_rev "
-            "FROM forecasts GROUP BY matchup_id"
+            f"SELECT matchup_id, MAX(revision_number) AS max_rev "
+            f"FROM forecasts {cte_where} GROUP BY matchup_id"
             ") "
+        )
+        order_by = (
+            "f.revision_number DESC, f.forecast_id ASC"
+            if matchup_id is not None
+            else (
+                "f.recorded_at_utc DESC, "
+                "f.scheduled_date DESC, "
+                "f.event_id ASC, "
+                "f.matchup_id ASC, "
+                "f.revision_number DESC, "
+                "f.forecast_id ASC"
+            )
         )
 
         conn = self._connect_existing()
@@ -3267,7 +3296,7 @@ class ForecastLedger:
                 total_matching = int(
                     conn.execute(
                         f"{cte} SELECT COUNT(*) FROM forecasts f JOIN heads h ON f.matchup_id = h.matchup_id {where}",
-                        tuple(params),
+                        tuple(cte_params + params),
                     ).fetchone()[0]
                 )
                 rows = conn.execute(
@@ -3277,16 +3306,10 @@ class ForecastLedger:
                     FROM forecasts f
                     JOIN heads h ON f.matchup_id = h.matchup_id
                     {where}
-                    ORDER BY
-                        f.recorded_at_utc DESC,
-                        f.scheduled_date DESC,
-                        f.event_id ASC,
-                        f.matchup_id ASC,
-                        f.revision_number DESC,
-                        f.forecast_id ASC
+                    ORDER BY {order_by}
                     LIMIT ? OFFSET ?
                     """,
-                    tuple(params + [lim, off]),
+                    tuple(cte_params + params + [lim, off]),
                 ).fetchall()
                 entries = tuple(
                     ForecastHistoryEntry(

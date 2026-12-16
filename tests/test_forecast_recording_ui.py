@@ -1062,3 +1062,326 @@ def test_ui_read_only_forecast_history_filters_revisions_and_bounded_pagination(
     forbidden_words = ("delete", "reset", "drop", "truncate", "sql")
     for btn in at.button:
         assert not any(w in btn.label.lower() for w in forbidden_words), btn.label
+
+
+# ------------------------------------------------------------------ 33. P1 AppTest: missing/blank/invalid/unreadable SOURCE_COMMIT
+def test_ui_p1_source_commit_marker_verification_and_ledger_preservation(
+    launch_app, predictor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import src.predict as sp
+
+    tmp_data = _copy_processed(tmp_path / "data_p1_ui")
+    marker = tmp_data / "SOURCE_COMMIT"
+    valid_bytes = marker.read_bytes()
+    orig_init = sp.Predictor.__init__
+
+    def _temp_data_init(self, model_path=MODELS_DIR / "model.joblib", data_dir=PROCESSED_DIR):
+        orig_init(self, model_path=model_path, data_dir=tmp_data)
+
+    rec_dt, ev_date = safe_prospective_dates(predictor)
+    clock = SteppableClock(rec_dt)
+    db_path = tmp_path / "p1_ui.sqlite3"
+    ledger = ForecastLedger(db_path, clock=clock)
+    ledger.initialize()
+
+    # Seed one pre-existing record to verify failed confirmations never touch existing rows.
+    seeded_pred = predictor.predict_ids(
+        predictor.resolve("Islam Makhachev"),
+        predictor.resolve("Charles Oliveira"),
+        weight_class="Lightweight",
+        scheduled_rounds=5,
+        is_title=True,
+    )
+    seeded = ledger.record_forecast(
+        ForecastSubmission.from_prediction(
+            event=EventRef("UFC Seeded P1", ev_date, event_source_ref="wikipedia:UFC_Seeded_P1"),
+            fighter_a=FighterEntry(predictor.resolve("Islam Makhachev"), "Islam Makhachev", ResolutionStatus.EXACT, seeded_pred["a_prior_fights"]),
+            fighter_b=FighterEntry(predictor.resolve("Charles Oliveira"), "Charles Oliveira", ResolutionStatus.EXACT, seeded_pred["b_prior_fights"]),
+            context=BoutContext("Lightweight", 5, True),
+            prediction=seeded_pred,
+            provenance=predictor.provenance,
+        )
+    )
+    assert seeded.created is True
+
+    events = make_events([("UFC P1 UI", "UFC_P1_UI", ev_date)])
+    card = make_card([("Main card", "Featherweight", "Andre Fili", "Max Holloway", "")])
+
+    def _assert_seeded_only() -> None:
+        assert [r.forecast_id for r in ledger.list_forecasts()] == [seeded.record.forecast_id]
+        assert len(ledger.list_events()) == 1
+        assert len(ledger.list_matchups()) == 1
+
+    st.cache_resource.clear()
+    monkeypatch.setattr(sp.Predictor, "__init__", _temp_data_init)
+    try:
+        at = launch_app(
+            events_df=events,
+            cards_by_page={"UFC_P1_UI": card},
+            enable_ledger="1",
+            db_path=db_path,
+            clock=clock,
+        )
+        sk = at.session_state["ledger_ui_state"]["recordable_slot_keys"][0]
+        at.checkbox(key=f"ledger_sel_{sk}").set_value(True).run()
+
+        # 1. Missing marker BEFORE preview -> rejected with actionable error, no preview opened.
+        marker.unlink()
+        click_key(at, "ledger_preview_btn")
+        assert "ledger_pending_preview" not in at.session_state
+        assert any("source_commit" in e.value.lower() and "missing" in e.value.lower() for e in at.error)
+        _assert_seeded_only()
+
+        # 2-5. Missing / empty / whitespace-only / invalid UTF-8 / mismatched AFTER preview -> rejected cleanly!
+        post_preview_cases: list[tuple[bytes | None, str]] = [
+            (None, "missing"),
+            (b"", "empty or whitespace"),
+            (b"   \n\t  ", "empty or whitespace"),
+            (b"\xff\xfe\x00badutf8", "invalid utf-8"),
+            (b"1111111111111111111111111111111111111111\n", "disagrees"),
+        ]
+        for bad_bytes, expected_msg in post_preview_cases:
+            marker.write_bytes(valid_bytes)
+            click_key(at, "ledger_preview_btn")
+            assert "ledger_pending_preview" in at.session_state
+            if bad_bytes is None:
+                marker.unlink()
+            else:
+                marker.write_bytes(bad_bytes)
+            click_key(at, "ledger_confirm_btn")
+            assert not at.exception, at.exception
+            assert "ledger_pending_preview" not in at.session_state
+            assert any(expected_msg in e.value.lower() for e in at.error), [e.value for e in at.error]
+            _assert_seeded_only()
+
+        # 6. Unreadable marker via controlled filesystem mock -> controlled domain error, no crash.
+        marker.write_bytes(valid_bytes)
+        click_key(at, "ledger_preview_btn")
+        assert "ledger_pending_preview" in at.session_state
+        orig_read_bytes = Path.read_bytes
+
+        def _deny_marker(self: Path) -> bytes:
+            if self == marker:
+                raise PermissionError("simulated unreadable SOURCE_COMMIT")
+            return orig_read_bytes(self)
+
+        monkeypatch.setattr(Path, "read_bytes", _deny_marker)
+        try:
+            click_key(at, "ledger_confirm_btn")
+            assert not at.exception, at.exception
+            assert "ledger_pending_preview" not in at.session_state
+            assert any("could not read" in e.value.lower() or "simulated unreadable" in e.value.lower() for e in at.error)
+            _assert_seeded_only()
+        finally:
+            monkeypatch.setattr(Path, "read_bytes", orig_read_bytes)
+
+        # 7. Restored valid marker -> fresh preview and confirmation succeed!
+        marker.write_bytes(valid_bytes)
+        click_key(at, "ledger_preview_btn")
+        assert "ledger_pending_preview" in at.session_state
+        click_key(at, "ledger_confirm_btn")
+        assert len(ledger.list_forecasts()) == 2
+    finally:
+        st.cache_resource.clear()
+
+
+# ------------------------------------------------------------------ 34. P2 AppTest: duplicate preview eligibility after cutoff
+def test_ui_p2_duplicate_preview_preserves_original_eligibility_after_cutoff(
+    launch_app, predictor, tmp_path: Path
+):
+    _, ev_date = safe_prospective_dates(predictor)
+    cutoff_dt = datetime(ev_date.year, ev_date.month, ev_date.day, 0, 0, 0, tzinfo=timezone.utc) - timedelta(days=1)
+    clock = SteppableClock(cutoff_dt - timedelta(hours=3))
+    db_path = tmp_path / "p2_dup_ui.sqlite3"
+    ForecastLedger(db_path, clock=clock).initialize()
+
+    events = make_events([("UFC Dup Preview", "UFC_Dup_Preview", ev_date)])
+    card = make_card([
+        ("Main card", "Featherweight", "Andre Fili", "Max Holloway", ""),
+        ("Main card", "Lightweight", "Islam Makhachev", "Charles Oliveira", ""),
+    ])
+    at = launch_app(
+        events_df=events,
+        cards_by_page={"UFC_Dup_Preview": card},
+        enable_ledger="1",
+        db_path=db_path,
+        clock=clock,
+    )
+
+    rec_keys = at.session_state["ledger_ui_state"]["recordable_slot_keys"]
+    # Record bout 0 BEFORE cutoff -> prospectively eligible.
+    at.checkbox(key=f"ledger_sel_{rec_keys[0]}").set_value(True).run()
+    click_key(at, "ledger_preview_btn")
+    click_key(at, "ledger_confirm_btn")
+    ledger = ForecastLedger(db_path, clock=clock)
+    orig = ledger.list_forecasts()[0]
+    assert orig.eligibility_status is EligibilityStatus.PROSPECTIVE_ELIGIBLE
+
+    # Advance clock PAST cutoff and preview the identical bout 0 again!
+    clock.current = cutoff_dt + timedelta(hours=4)
+    click_key(at, "ledger_preview_btn")
+    pv = at.session_state["ledger_pending_preview"]
+    assert pv.expected_duplicate_count == 1
+    assert pv.expected_prospective_eligible_count == 1
+    assert pv.expected_excluded_count == 0
+    assert pv.expected_new_or_revised_excluded_count == 0
+    # Must NOT show a misleading warning claiming it will be stored as excluded!
+    assert not any("excluded from prospective evaluation" in w.value.lower() for w in at.warning)
+    # Preview table displays original persisted UTC timestamp and preserved eligibility!
+    pv_df = next(d.value for d in at.dataframe if "Original recorded (UTC)" in d.value.columns)
+    assert pv_df.at[0, "Original recorded (UTC)"] == orig.recorded_at_utc
+    assert "prospective_eligible" in pv_df.at[0, "Expected eligibility (preview)"]
+    assert "no new revision will be created" in pv_df.at[0, "Expected ledger action"].lower()
+
+    # Confirm duplicate after cutoff -> original eligible forecast preserved with ZERO eligibility-change warnings!
+    click_key(at, "ledger_confirm_btn")
+    last = at.session_state["ledger_last_result"]
+    assert last.deduplicated_count == 1
+    assert last.prospective_eligible_count == 1
+    assert last.excluded_count == 0
+    assert last.eligibility_changes == ()
+    assert not any("eligibility differed from preview" in w.value.lower() for w in at.warning)
+    assert ledger.list_forecasts() == [orig]
+
+    # Mixed batch after cutoff: bout 0 (eligible duplicate) + bout 1 (new -> excluded)
+    at.checkbox(key=f"ledger_sel_{rec_keys[1]}").set_value(True).run()
+    click_key(at, "ledger_preview_btn")
+    pv_mix = at.session_state["ledger_pending_preview"]
+    assert pv_mix.expected_duplicate_count == 1
+    assert pv_mix.expected_new_count == 1
+    assert pv_mix.expected_prospective_eligible_count == 1
+    assert pv_mix.expected_excluded_count == 1
+    assert pv_mix.expected_new_or_revised_excluded_count == 1
+    # Warning mentions ONLY the new excluded bout (Islam Makhachev vs. Charles Oliveira), not the eligible duplicate!
+    excl_warnings = [w.value for w in at.warning if "excluded from prospective evaluation" in w.value.lower()]
+    assert len(excl_warnings) == 1
+    assert "Islam Makhachev" in excl_warnings[0]
+    assert "Andre Fili" not in excl_warnings[0]
+
+    click_key(at, "ledger_confirm_btn")
+    last_mix = at.session_state["ledger_last_result"]
+    assert last_mix.deduplicated_count == 1 and last_mix.new_forecast_count == 1
+    assert last_mix.prospective_eligible_count == 1 and last_mix.excluded_count == 1
+    assert last_mix.eligibility_changes == ()
+
+
+# ------------------------------------------------------------------ 35. P2 AppTest: bounded matchup revision history (>100 revisions)
+def test_ui_p2_bounded_matchup_revision_history_over_100_and_read_only_navigation(
+    launch_app, predictor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    rec_dt, ev_date = safe_prospective_dates(predictor)
+    clock = SteppableClock(rec_dt)
+    db_path = tmp_path / "p2_revs105_ui.sqlite3"
+    ledger = ForecastLedger(db_path, clock=clock)
+    ledger.initialize()
+
+    prov = predictor.provenance
+    assert prov is not None
+    ev = EventRef("UFC Heavy Revisions", ev_date, event_source_ref="wikipedia:UFC_Heavy_Revs")
+
+    # Seed 105 revisions for Matchup A and 3 revisions for Matchup B.
+    for i in range(105):
+        clock.advance(seconds=1)
+        pa = 0.20 + i * 0.005
+        ledger.record_forecast(
+            ForecastSubmission(
+                event=ev,
+                fighter_a=FighterEntry("f_heavy_a", "Heavy Alpha", ResolutionStatus.EXACT, 10),
+                fighter_b=FighterEntry("f_heavy_b", "Heavy Beta", ResolutionStatus.EXACT, 9),
+                context=BoutContext("Lightweight", 5, True),
+                prob_a=pa,
+                prob_b=1.0 - pa,
+                provenance=prov,
+            )
+        )
+    for i in range(3):
+        clock.advance(seconds=1)
+        pa = 0.45 + i * 0.05
+        ledger.record_forecast(
+            ForecastSubmission(
+                event=ev,
+                fighter_a=FighterEntry("f_other_a", "Other Gamma", ResolutionStatus.EXACT, 6),
+                fighter_b=FighterEntry("f_other_b", "Other Delta", ResolutionStatus.EXACT, 5),
+                context=BoutContext("Featherweight", 3, False),
+                prob_a=pa,
+                prob_b=1.0 - pa,
+                provenance=prov,
+            )
+        )
+
+    ev_id = derive_event_id(ev_date, "UFC Heavy Revisions", "wikipedia:UFC_Heavy_Revs")
+    mu_heavy = derive_matchup_id(ev_id, "f_heavy_a", "f_heavy_b")
+    mu_other = derive_matchup_id(ev_id, "f_other_a", "f_other_b")
+    heavy_head = ledger.get_latest_forecast(mu_heavy)
+    other_head = ledger.get_latest_forecast(mu_other)
+    assert heavy_head is not None and other_head is not None
+    before_count = len(ledger.list_forecasts())
+    assert before_count == 108
+
+    # Guard: app.py MUST NOT call unbounded get_matchup_forecasts() during Forecast History rendering,
+    # and MUST NOT perform any write transaction during history navigation!
+    def _forbid_unbounded_chain(self, matchup_id: str):
+        raise AssertionError("Forecast History UI must use bounded query_forecast_history, not get_matchup_forecasts")
+
+    orig_tx = ForecastLedger._transaction
+
+    def _forbid_writes(self, conn, *, immediate: bool):
+        if immediate:
+            raise AssertionError("History navigation must never acquire a write transaction")
+        return orig_tx(self, conn, immediate=immediate)
+
+    monkeypatch.setattr(ForecastLedger, "get_matchup_forecasts", _forbid_unbounded_chain)
+    monkeypatch.setattr(ForecastLedger, "_transaction", _forbid_writes)
+
+    at = launch_app(enable_ledger="1", db_path=db_path, clock=clock, load_upcoming=False)
+
+    # Filter fighter to "Heavy Alpha" -> inspect Heavy Alpha vs Heavy Beta (105 revisions!)
+    at.text_input(key="hist_fighter").set_value("Heavy Alpha").run()
+    assert not at.exception, at.exception
+
+    # Page 1 of revision chain: bounded to 25 rows (revs 105..81); ONLY rev 105 marked Current!
+    rc1 = at.session_state["ledger_history_state"]["revision_chain"]
+    assert rc1["matchup_id"] == mu_heavy
+    assert rc1["total_revisions"] == 105
+    assert rc1["page"] == 1 and rc1["total_pages"] == 5
+    assert rc1["visible_revision_numbers"] == list(range(105, 80, -1))
+    assert rc1["current_flags"] == [True] + [False] * 24
+    chain_df_p1 = next(d.value for d in at.dataframe if "Supersedes" in d.value.columns)
+    assert len(chain_df_p1) == 25
+    assert "(Current)" in chain_df_p1.at[0, "Revision"]
+    assert all("(Superseded" in v for v in chain_df_p1["Revision"].iloc[1:])
+
+    # Middle page (page 3): bounded to 25 rows (revs 55..31); ALL marked Superseded!
+    at.selectbox(key="hist_chain_page").select(3).run()
+    rc3 = at.session_state["ledger_history_state"]["revision_chain"]
+    assert rc3["page"] == 3
+    assert rc3["visible_revision_numbers"] == list(range(55, 30, -1))
+    assert rc3["current_flags"] == [False] * 25
+    chain_df_p3 = next(d.value for d in at.dataframe if "Supersedes" in d.value.columns)
+    assert len(chain_df_p3) == 25
+    assert all("(Superseded" in v and "105" in v for v in chain_df_p3["Revision"])
+
+    # Final page (page 5): bounded to 5 rows (revs 5..1); ALL marked Superseded, root rev 1 has "— (root)"!
+    at.selectbox(key="hist_chain_page").select(5).run()
+    rc5 = at.session_state["ledger_history_state"]["revision_chain"]
+    assert rc5["page"] == 5
+    assert rc5["visible_revision_numbers"] == [5, 4, 3, 2, 1]
+    assert rc5["current_flags"] == [False] * 5
+    chain_df_p5 = next(d.value for d in at.dataframe if "Supersedes" in d.value.columns)
+    assert len(chain_df_p5) == 5
+    assert chain_df_p5.at[4, "Supersedes"] == "— (root)"
+
+    # Switch inspected matchup to Other Gamma vs Other Delta -> hist_chain_page MUST reset from 5 to 1!
+    at.text_input(key="hist_fighter").set_value("").run()
+    assert not at.exception, at.exception
+    # Other Gamma's 3 revisions are newest, so other_head is top of page 1!
+    at.selectbox(key="hist_inspect_forecast").select(other_head.forecast_id).run()
+    rc_other = at.session_state["ledger_history_state"]["revision_chain"]
+    assert rc_other["matchup_id"] == mu_other
+    assert rc_other["page"] == 1 and rc_other["total_pages"] == 1
+    assert rc_other["total_revisions"] == 3
+    assert rc_other["visible_revision_numbers"] == [3, 2, 1]
+    assert rc_other["current_flags"] == [True, False, False]
+
+    # Confirm zero DB writes occurred throughout all history navigation!
+    assert len(ledger.list_forecasts()) == before_count

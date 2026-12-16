@@ -1060,16 +1060,32 @@ def _render_local_ledger_card_section(
             f"{pending.unknown_external_count} unknown-external cohort"
         )
 
-        if pending.expected_excluded_count > 0:
+        if pending.expected_new_or_revised_excluded_count > 0:
             excl_lines = [
-                f"- **{item.matchup_label}**: {format_exclusion_reasons(item.preview.expected_exclusion_reasons)}"
+                f"- **{item.matchup_label}**: {format_exclusion_reasons(item.effective_exclusion_reasons)}"
                 for item in pending.items
-                if item.preview.expected_eligibility_status is EligibilityStatus.EXCLUDED
+                if (not item.is_duplicate)
+                and item.effective_eligibility_status is EligibilityStatus.EXCLUDED
             ]
             st.warning(
-                f"{pending.expected_excluded_count} selected forecast(s) are expected to be stored as "
-                "**excluded from prospective evaluation** (valid snapshot stored with exclusion status):\n"
+                f"{pending.expected_new_or_revised_excluded_count} selected new/revised forecast(s) are "
+                "expected to be stored as **excluded from prospective evaluation** "
+                "(valid snapshot stored with exclusion status):\n"
                 + "\n".join(excl_lines)
+            )
+
+        if pending.existing_excluded_duplicate_count > 0:
+            dup_excl_lines = [
+                f"- **{item.matchup_label}** (rev {item.existing_head_revision}, recorded `{item.existing_head_recorded_at_utc}`): "
+                f"{format_exclusion_reasons(item.effective_exclusion_reasons)}"
+                for item in pending.items
+                if item.is_duplicate
+                and item.effective_eligibility_status is EligibilityStatus.EXCLUDED
+            ]
+            st.info(
+                f"{pending.existing_excluded_duplicate_count} selected duplicate forecast(s) match an "
+                "already-excluded head revision (no new revision will be created; original excluded record preserved):\n"
+                + "\n".join(dup_excl_lines)
             )
 
         if pending.unknown_external_count > 0:
@@ -1083,6 +1099,15 @@ def _render_local_ledger_card_section(
         for item in pending.items:
             pv = item.preview
             ctx_txt = f"{pv.weight_class} · {pv.scheduled_rounds} rds" + (" · title" if pv.is_title else "")
+            if item.is_duplicate:
+                elig_display = (
+                    f"{item.effective_eligibility_status.value} "
+                    f"(existing rev {item.existing_head_revision} preserved)"
+                )
+                orig_ts_display = item.existing_head_recorded_at_utc or "—"
+            else:
+                elig_display = f"{item.effective_eligibility_status.value} (provisional)"
+                orig_ts_display = "— (stamped on commit)"
             preview_rows.append({
                 "Matchup": item.matchup_label,
                 "Fighter matching": f"A: {item.fighter_a_resolution_note} | B: {item.fighter_b_resolution_note}",
@@ -1091,8 +1116,9 @@ def _render_local_ledger_card_section(
                 "Method (KO / Sub / Dec)": _fmt_method_summary(pv.method_overall),
                 "Cohort": format_cohort_label(pv.matchup_cohort),
                 "Cutoff (UTC)": f"{pv.eligibility_cutoff_utc} ({pv.eligibility_cutoff_source.value})",
-                "Expected eligibility (preview)": pv.expected_eligibility_status.value,
-                "Exclusion / warning": format_exclusion_reasons(pv.expected_exclusion_reasons) or "—",
+                "Expected eligibility (preview)": elig_display,
+                "Original recorded (UTC)": orig_ts_display,
+                "Exclusion / warning": format_exclusion_reasons(item.effective_exclusion_reasons) or "—",
                 "Expected ledger action": item.expected_action_label,
             })
         st.dataframe(pd.DataFrame(preview_rows), hide_index=True, width="stretch")
@@ -1453,25 +1479,99 @@ def _render_local_ledger_history_tab(ledger_cfg) -> None:
         f"exclusion={format_exclusion_reasons(rec.exclusion_reasons) or 'none'}"
     )
 
-    chain = ledger.get_matchup_forecasts(rec.matchup_id)
-    if len(chain) > 1:
-        st.markdown("**Full matchup revision chain**")
-        latest_rev = chain[-1].revision_number
+    if st.session_state.get("hist_chain_matchup_id") != rec.matchup_id:
+        st.session_state["hist_chain_matchup_id"] = rec.matchup_id
+        st.session_state["hist_chain_page"] = 1
+
+    if sel_entry.latest_revision_number > 1:
+        st.markdown("**Matchup revision history (paginated)**")
+        rc1, rc2, _ = st.columns([2, 2, 6])
+        with rc1:
+            chain_page_size = st.selectbox(
+                "Revisions per page",
+                [10, 25, 50],
+                index=1,
+                key="hist_chain_page_size",
+            )
+        req_chain_page = int(st.session_state.get("hist_chain_page") or 1)
+        if req_chain_page < 1:
+            req_chain_page = 1
+        try:
+            chain_page = ledger.query_forecast_history(
+                matchup_id=rec.matchup_id,
+                limit=int(chain_page_size),
+                offset=(req_chain_page - 1) * int(chain_page_size),
+            )
+            chain_total_pages = max(1, math.ceil(chain_page.total_count / int(chain_page_size))) if chain_page.total_count else 1
+            if req_chain_page > chain_total_pages:
+                req_chain_page = 1
+                st.session_state["hist_chain_page"] = 1
+                chain_page = ledger.query_forecast_history(
+                    matchup_id=rec.matchup_id,
+                    limit=int(chain_page_size),
+                    offset=0,
+                )
+        except (LedgerError, sqlite3.Error, OSError) as exc:
+            st.error(f"Could not query matchup revision history: {exc}")
+            return
+
+        with rc2:
+            chain_page_choices = list(range(1, chain_total_pages + 1))
+            if st.session_state.get("hist_chain_page") not in chain_page_choices:
+                st.session_state["hist_chain_page"] = 1
+            cur_chain_page = st.selectbox(
+                "Revision page",
+                chain_page_choices,
+                key="hist_chain_page",
+                format_func=lambda p: f"Page {p} of {chain_total_pages}",
+            )
+
+        if cur_chain_page != req_chain_page:
+            chain_page = ledger.query_forecast_history(
+                matchup_id=rec.matchup_id,
+                limit=int(chain_page_size),
+                offset=(int(cur_chain_page) - 1) * int(chain_page_size),
+            )
+
+        c_start = chain_page.offset + 1 if chain_page.entries else 0
+        c_end = chain_page.offset + len(chain_page.entries)
+        st.caption(
+            f"Showing revisions {c_start}–{c_end} of {chain_page.total_count} for matchup `{rec.matchup_id}` "
+            f"(newest revision first; current head is rev {sel_entry.latest_revision_number})."
+        )
         chain_df = pd.DataFrame([
             {
-                "Revision": f"rev {c.revision_number} ({'Current' if c.revision_number == latest_rev else 'Superseded'})",
-                "Recorded (UTC)": c.recorded_at_utc,
-                "Matchup": f"{c.fighter_a_name} vs. {c.fighter_b_name}",
-                "Orientation": c.original_orientation.value,
-                "Context": f"{c.weight_class} · {c.scheduled_rounds} rds" + (" · title" if c.is_title else ""),
-                "P(A) / P(B)": f"{c.prob_a:.6f} / {c.prob_b:.6f}",
-                "Eligibility": c.eligibility_status.value,
-                "Supersedes": c.supersedes_forecast_id or "— (root)",
-                "Forecast ID": c.forecast_id,
+                "Revision": (
+                    f"rev {ce.record.revision_number} (Current)"
+                    if ce.is_current_revision
+                    else f"rev {ce.record.revision_number} (Superseded; latest rev {ce.latest_revision_number})"
+                ),
+                "Recorded (UTC)": ce.record.recorded_at_utc,
+                "Matchup": f"{ce.record.fighter_a_name} vs. {ce.record.fighter_b_name}",
+                "Orientation": ce.record.original_orientation.value,
+                "Context": f"{ce.record.weight_class} · {ce.record.scheduled_rounds} rds" + (" · title" if ce.record.is_title else ""),
+                "P(A) / P(B)": f"{ce.record.prob_a:.6f} / {ce.record.prob_b:.6f}",
+                "Eligibility": ce.record.eligibility_status.value,
+                "Supersedes": ce.record.supersedes_forecast_id or "— (root)",
+                "Forecast ID": ce.record.forecast_id,
             }
-            for c in chain
+            for ce in chain_page.entries
         ])
         st.dataframe(chain_df, hide_index=True, width="stretch")
+
+        st.session_state["ledger_history_state"]["revision_chain"] = {
+            "matchup_id": rec.matchup_id,
+            "total_revisions": chain_page.total_count,
+            "page": int(cur_chain_page),
+            "total_pages": chain_total_pages,
+            "page_size": int(chain_page_size),
+            "latest_revision_number": sel_entry.latest_revision_number,
+            "visible_revision_numbers": [ce.record.revision_number for ce in chain_page.entries],
+            "visible_forecast_ids": [ce.record.forecast_id for ce in chain_page.entries],
+            "current_flags": [ce.is_current_revision for ce in chain_page.entries],
+        }
+    else:
+        st.session_state["ledger_history_state"]["revision_chain"] = None
 
 
 with tab_card:

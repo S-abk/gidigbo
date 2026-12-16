@@ -34,6 +34,7 @@ from src.forecast_ledger import (
     LedgerState,
     MatchupCohort,
     ModelProvenance,
+    ModelProvenanceError,
     ModelProvenanceMismatchError,
     StaleRevisionConflictError,
     derive_event_id,
@@ -883,3 +884,443 @@ def test_query_forecast_history_filters_current_flag_ordering_and_pagination(tmp
     assert "pre-event eligibility cutoff" in format_exclusion_reasons("recorded_at_or_after_cutoff").lower()
     assert format_exclusion_reasons(None) == ""
     assert inspect_forecast_submission(many[0], as_of_utc=clock()).expected_eligibility_status is EligibilityStatus.PROSPECTIVE_ELIGIBLE
+
+
+# ------------------------------------------------------------------ 7. P1 review regressions: strict SOURCE_COMMIT verification
+def test_p1_recording_requires_valid_source_commit_marker_and_preserves_existing_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from src.predict import Predictor
+
+    tmp_data = _copy_processed(tmp_path / "processed_p1")
+    marker = tmp_data / "SOURCE_COMMIT"
+    valid_commit_bytes = marker.read_bytes()
+
+    pred = Predictor(data_dir=tmp_data)
+    prov = pred.provenance
+    assert prov is not None
+
+    ev_date = date.fromisoformat(prov.latest_historical_fight_date) + timedelta(days=14)
+    cutoff_dt = datetime(ev_date.year, ev_date.month, ev_date.day, 0, 0, 0, tzinfo=timezone.utc) - timedelta(days=1)
+    clock = SteppableClock(cutoff_dt - timedelta(hours=3))
+
+    db_path = tmp_path / "p1_ledger.sqlite3"
+    ledger = ForecastLedger(db_path, clock=clock)
+    ledger.initialize()
+    cfg = resolve_local_ledger_config({LOCAL_LEDGER_ENABLE_ENV: "1", LOCAL_LEDGER_PATH_ENV: str(db_path)})
+
+    # Seed one pre-existing record to confirm failed verifications never alter existing DB contents.
+    seeded = ledger.record_forecast(
+        _sub(
+            event=EventRef("UFC Preexisting", ev_date, event_source_ref="wikipedia:UFC_Preexisting"),
+            fa_id="f_seed_1",
+            fa_name="Seed One",
+            fb_id="f_seed_2",
+            fb_name="Seed Two",
+            provenance=prov,
+        )
+    )
+    assert seeded.created is True
+
+    card = pd.DataFrame([
+        {"segment": "Main card", "weight_class": "Featherweight", "fighter_1": "Andre Fili", "fighter_2": "Max Holloway", "notes": ""},
+    ])
+    ev_key = make_event_key("UFC_P1", "UFC P1 Marker", ev_date)
+    bouts, _ = resolve_card(card, pred.fighters, pred.roster, event_key=ev_key)
+    p0 = pred.predict_ids(
+        bouts[0].res_1.prediction_fighter_id,
+        bouts[0].res_2.prediction_fighter_id,
+        weight_class="Featherweight",
+        scheduled_rounds=5,
+        is_title=False,
+    )
+    preds_df = pd.DataFrame([{
+        "segment": "Main card",
+        "Weight class": "Featherweight",
+        "Fighter 1": "Andre Fili",
+        "Fighter 2": "Max Holloway",
+        "scheduled_rounds": 5,
+        "is_title": False,
+    }])
+    snap = build_card_forecast_snapshot(
+        event_key=ev_key,
+        event_ref=build_event_ref("UFC P1 Marker", ev_date, "UFC_P1"),
+        preds_df=preds_df,
+        bouts=bouts,
+        raw_predictions=[p0],
+        predictor=pred,
+        preview_time_utc=clock(),
+    )
+    sel_keys = [snap.bouts[0].slot_key]
+
+    def _assert_only_seeded_exists() -> None:
+        assert [r.forecast_id for r in ledger.list_forecasts()] == [seeded.record.forecast_id]
+        assert [e.event_id for e in ledger.list_events()] == [seeded.record.event_id]
+        assert [m.matchup_id for m in ledger.list_matchups()] == [seeded.record.matchup_id]
+
+    # Build a valid preview first so we can test post-preview corruption too.
+    valid_preview = build_recording_preview(
+        snapshot=snap,
+        selected_slot_keys=sel_keys,
+        ledger=ledger,
+        ledger_config=cfg,
+        predictor=pred,
+        preview_time_utc=clock(),
+    )
+
+    # 1-5 & 7. Missing, empty, whitespace-only, invalid UTF-8, malformed multi-line, mismatched markers
+    #          MUST be rejected BOTH before preview AND immediately before commit!
+    bad_cases: list[tuple[str, bytes | None, str]] = [
+        ("missing", None, "missing"),
+        ("empty", b"", "empty or whitespace"),
+        ("whitespace_only", b"   \n\t \r\n", "empty or whitespace"),
+        ("invalid_utf8", b"\xff\xfe\x00notutf8", "invalid utf-8"),
+        ("malformed_multiline", b"abc123\ndef456\n", "malformed"),
+        ("mismatched", b"0000000000000000000000000000000000000000\n", "disagrees"),
+    ]
+    for case_name, payload_bytes, match_text in bad_cases:
+        if payload_bytes is None:
+            marker.unlink(missing_ok=True)
+        else:
+            marker.write_bytes(payload_bytes)
+
+        with pytest.raises(ModelProvenanceError, match=f"(?i){match_text}"):
+            build_recording_preview(
+                snapshot=snap,
+                selected_slot_keys=sel_keys,
+                ledger=ledger,
+                ledger_config=cfg,
+                predictor=pred,
+                preview_time_utc=clock(),
+            )
+        with pytest.raises(ModelProvenanceError, match=f"(?i){match_text}"):
+            commit_recording_preview(
+                valid_preview,
+                current_config=cfg,
+                current_snapshot=snap,
+                current_selected_slot_keys=sel_keys,
+                ledger=ledger,
+                predictor=pred,
+            )
+        _assert_only_seeded_exists()
+
+    # 6. Unreadable marker via controlled filesystem mock (PermissionError -> ModelProvenanceError)
+    marker.write_bytes(valid_commit_bytes)
+    orig_read_bytes = Path.read_bytes
+
+    def _mock_unreadable(self: Path) -> bytes:
+        if self == marker:
+            raise PermissionError(f"Permission denied: {self}")
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _mock_unreadable)
+    try:
+        with pytest.raises(ModelProvenanceError, match="(?i)could not read|permission denied"):
+            build_recording_preview(
+                snapshot=snap,
+                selected_slot_keys=sel_keys,
+                ledger=ledger,
+                ledger_config=cfg,
+                predictor=pred,
+                preview_time_utc=clock(),
+            )
+        with pytest.raises(ModelProvenanceError, match="(?i)could not read|permission denied"):
+            commit_recording_preview(
+                valid_preview,
+                current_config=cfg,
+                current_snapshot=snap,
+                current_selected_slot_keys=sel_keys,
+                ledger=ledger,
+                predictor=pred,
+            )
+        _assert_only_seeded_exists()
+    finally:
+        monkeypatch.setattr(Path, "read_bytes", orig_read_bytes)
+
+    # 8. Restored valid marker -> fresh preview and confirmation succeed cleanly!
+    marker.write_bytes(valid_commit_bytes)
+    restored_preview = build_recording_preview(
+        snapshot=snap,
+        selected_slot_keys=sel_keys,
+        ledger=ledger,
+        ledger_config=cfg,
+        predictor=pred,
+        preview_time_utc=clock(),
+    )
+    summary = commit_recording_preview(
+        restored_preview,
+        current_config=cfg,
+        current_snapshot=snap,
+        current_selected_slot_keys=sel_keys,
+        ledger=ledger,
+        predictor=pred,
+    )
+    assert summary.new_forecast_count == 1
+    assert len(ledger.list_forecasts()) == 2
+
+
+# ------------------------------------------------------------------ 8. P2 review regressions: duplicate preview eligibility
+def test_p2_duplicate_preview_preserves_persisted_eligibility_mixed_batch_cutoff_and_concurrency(
+    tmp_path: Path, predictor
+):
+    prov = predictor.provenance
+    assert prov is not None
+    ev_date = date.fromisoformat(prov.latest_historical_fight_date) + timedelta(days=14)
+    cutoff_dt = datetime(ev_date.year, ev_date.month, ev_date.day, 0, 0, 0, tzinfo=timezone.utc) - timedelta(days=1)
+
+    clock = SteppableClock(cutoff_dt - timedelta(hours=3))
+    db_path = tmp_path / "p2_dup_elig.sqlite3"
+    ledger = ForecastLedger(db_path, clock=clock)
+    ledger.initialize()
+    cfg = resolve_local_ledger_config({LOCAL_LEDGER_ENABLE_ENV: "1", LOCAL_LEDGER_PATH_ENV: str(db_path)})
+
+    card = pd.DataFrame([
+        {"segment": "Main card", "weight_class": "Featherweight", "fighter_1": "Andre Fili", "fighter_2": "Max Holloway", "notes": ""},
+        {"segment": "Main card", "weight_class": "Lightweight", "fighter_1": "Islam Makhachev", "fighter_2": "Charles Oliveira", "notes": ""},
+        {"segment": "Main card", "weight_class": "Featherweight", "fighter_1": "Andre Fili", "fighter_2": "Kai Kamaka III", "notes": ""},
+    ])
+    ev_key = make_event_key("UFC_DupElig", "UFC Dup Elig", ev_date)
+
+    def _build_snap(card_df: pd.DataFrame, *, force_title_idx: int | None = None):
+        bouts, _ = resolve_card(card_df, predictor.fighters, predictor.roster, event_key=ev_key)
+        rows = []
+        raw_preds = []
+        for idx, (r, b) in enumerate(zip(card_df.itertuples(), bouts)):
+            is_title = ("championship" in str(r.notes).lower()) or (force_title_idx == idx)
+            sched_r = 5 if (is_title or idx == 0) else 3
+            p = predictor.predict_ids(
+                b.res_1.prediction_fighter_id,
+                b.res_2.prediction_fighter_id,
+                weight_class=r.weight_class,
+                scheduled_rounds=sched_r,
+                is_title=is_title,
+            )
+            raw_preds.append(p)
+            rows.append({
+                "segment": r.segment,
+                "Weight class": r.weight_class,
+                "Fighter 1": r.fighter_1,
+                "Fighter 2": r.fighter_2,
+                "scheduled_rounds": sched_r,
+                "is_title": is_title,
+            })
+        return build_card_forecast_snapshot(
+            event_key=ev_key,
+            event_ref=build_event_ref("UFC Dup Elig", ev_date, "UFC_DupElig"),
+            preds_df=pd.DataFrame(rows),
+            bouts=bouts,
+            raw_predictions=raw_preds,
+            predictor=predictor,
+            preview_time_utc=clock(),
+        )
+
+    snap1 = _build_snap(card)
+    sk0, sk1, sk2 = [b.slot_key for b in snap1.bouts]
+
+    # 1. Record bout 0 BEFORE cutoff (prospectively eligible) and bout 1 BEFORE cutoff (will later be revised).
+    pre_pv = build_recording_preview(
+        snapshot=snap1,
+        selected_slot_keys=[sk0, sk1],
+        ledger=ledger,
+        ledger_config=cfg,
+        predictor=predictor,
+        preview_time_utc=clock(),
+    )
+    pre_res = commit_recording_preview(
+        pre_pv,
+        current_config=cfg,
+        current_snapshot=snap1,
+        current_selected_slot_keys=[sk0, sk1],
+        ledger=ledger,
+        predictor=predictor,
+    )
+    assert pre_res.new_forecast_count == 2
+    assert pre_res.prospective_eligible_count == 2
+    orig_rec0 = pre_res.outcomes[0].write_result.record
+    orig_ts0 = orig_rec0.recorded_at_utc
+
+    # 2. Advance clock PAST cutoff; preview identical bout 0 -> MUST show persisted eligible status & orig timestamp!
+    clock.current = cutoff_dt + timedelta(hours=2)
+    dup_pv = build_recording_preview(
+        snapshot=snap1,
+        selected_slot_keys=[sk0],
+        ledger=ledger,
+        ledger_config=cfg,
+        predictor=predictor,
+        preview_time_utc=clock(),
+    )
+    item0 = dup_pv.items[0]
+    assert item0.expected_action is PreviewAction.DUPLICATE
+    assert item0.effective_eligibility_status is EligibilityStatus.PROSPECTIVE_ELIGIBLE
+    assert item0.effective_exclusion_reasons == ()
+    assert item0.existing_head_recorded_at_utc == orig_ts0
+    assert dup_pv.expected_prospective_eligible_count == 1
+    assert dup_pv.expected_excluded_count == 0
+    assert dup_pv.expected_new_or_revised_excluded_count == 0
+    assert dup_pv.existing_excluded_duplicate_count == 0
+
+    dup_res = commit_recording_preview(
+        dup_pv,
+        current_config=cfg,
+        current_snapshot=snap1,
+        current_selected_slot_keys=[sk0],
+        ledger=ledger,
+        predictor=predictor,
+    )
+    assert dup_res.deduplicated_count == 1
+    assert dup_res.prospective_eligible_count == 1
+    assert dup_res.excluded_count == 0
+    assert dup_res.eligibility_changes == ()  # NO misleading eligibility-change warning!
+    assert dup_res.outcomes[0].write_result.record == orig_rec0
+
+    # 3. Record bout 2 AFTER cutoff (persisted as EXCLUDED), then preview it as a duplicate!
+    late_pv = build_recording_preview(
+        snapshot=snap1,
+        selected_slot_keys=[sk2],
+        ledger=ledger,
+        ledger_config=cfg,
+        predictor=predictor,
+        preview_time_utc=clock(),
+    )
+    assert late_pv.expected_new_or_revised_excluded_count == 1
+    late_res = commit_recording_preview(
+        late_pv,
+        current_config=cfg,
+        current_snapshot=snap1,
+        current_selected_slot_keys=[sk2],
+        ledger=ledger,
+        predictor=predictor,
+    )
+    orig_excl2 = late_res.outcomes[0].write_result.record
+    assert orig_excl2.eligibility_status is EligibilityStatus.EXCLUDED
+
+    # Preview previously-excluded duplicate (even if evaluated at an earlier clock, persisted status wins!)
+    dup_excl_pv = build_recording_preview(
+        snapshot=snap1,
+        selected_slot_keys=[sk2],
+        ledger=ledger,
+        ledger_config=cfg,
+        predictor=predictor,
+        preview_time_utc=cutoff_dt - timedelta(hours=1),
+    )
+    assert dup_excl_pv.items[0].expected_action is PreviewAction.DUPLICATE
+    assert dup_excl_pv.items[0].effective_eligibility_status is EligibilityStatus.EXCLUDED
+    assert dup_excl_pv.items[0].effective_exclusion_reasons == orig_excl2.exclusion_reasons
+    assert dup_excl_pv.items[0].existing_head_recorded_at_utc == orig_excl2.recorded_at_utc
+    assert dup_excl_pv.existing_excluded_duplicate_count == 1
+    assert dup_excl_pv.expected_new_or_revised_excluded_count == 0
+    dup_excl_res = commit_recording_preview(
+        dup_excl_pv,
+        current_config=cfg,
+        current_snapshot=snap1,
+        current_selected_slot_keys=[sk2],
+        ledger=ledger,
+        predictor=predictor,
+    )
+    assert dup_excl_res.deduplicated_count == 1
+    assert dup_excl_res.eligibility_changes == ()
+
+    # 4. Mixed batch AFTER cutoff: bout 0 (eligible dup) + bout 1 (revised -> excluded) + bout 3 (new -> excluded)
+    card_mixed = pd.concat(
+        [
+            card.iloc[[0, 1]],
+            pd.DataFrame([{"segment": "Prelims", "weight_class": "Lightweight", "fighter_1": "Max Holloway", "fighter_2": "Charles Oliveira", "notes": ""}]),
+        ],
+        ignore_index=True,
+    )
+    snap_mixed = _build_snap(card_mixed, force_title_idx=1)
+    m_keys = [b.slot_key for b in snap_mixed.bouts]
+    mixed_pv = build_recording_preview(
+        snapshot=snap_mixed,
+        selected_slot_keys=m_keys,
+        ledger=ledger,
+        ledger_config=cfg,
+        predictor=predictor,
+        preview_time_utc=clock(),
+    )
+    assert mixed_pv.expected_duplicate_count == 1
+    assert mixed_pv.expected_revision_count == 1
+    assert mixed_pv.expected_new_count == 1
+    assert mixed_pv.expected_prospective_eligible_count == 1  # bout 0 preserved eligible!
+    assert mixed_pv.expected_excluded_count == 2              # bout 1 revision + bout 3 new
+    assert mixed_pv.expected_new_or_revised_excluded_count == 2
+    assert mixed_pv.existing_excluded_duplicate_count == 0
+
+    # Concurrent change to bout 0 AFTER previewing it as a duplicate MUST still raise StaleRevisionConflictError!
+    other_ledger = ForecastLedger(db_path, clock=SteppableClock(clock()))
+    other_sub0 = ForecastSubmission.from_prediction(
+        event=build_event_ref("UFC Dup Elig", ev_date, "UFC_DupElig"),
+        fighter_a=snap_mixed.bouts[0].bout_resolution.res_1,
+        fighter_b=snap_mixed.bouts[0].bout_resolution.res_2,
+        context=BoutContext("Catch Weight", 3, False),
+        prediction=predictor.predict_ids(
+            snap_mixed.bouts[0].bout_resolution.res_1.prediction_fighter_id,
+            snap_mixed.bouts[0].bout_resolution.res_2.prediction_fighter_id,
+            weight_class="Catch Weight",
+            scheduled_rounds=3,
+            is_title=False,
+        ),
+        provenance=prov,
+    )
+    other_ledger.record_forecast(other_sub0)
+
+    with pytest.raises(StaleRevisionConflictError):
+        commit_recording_preview(
+            mixed_pv,
+            current_config=cfg,
+            current_snapshot=snap_mixed,
+            current_selected_slot_keys=m_keys,
+            ledger=ledger,
+            predictor=predictor,
+        )
+
+
+# ------------------------------------------------------------------ 9. P2 review regressions: DB-bounded matchup revisions
+def test_p2_query_forecast_history_bounded_matchup_revisions_over_100(tmp_path: Path):
+    clock = SteppableClock(datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc))
+    ledger = _init_ledger(tmp_path, clock=clock, name="revs105.sqlite3")
+
+    ev = EventRef("UFC 105 Revisions", "2026-12-22", event_source_ref="wikipedia:UFC_105_Revs")
+    # Seed 105 revisions for matchup A and 3 revisions for matchup B.
+    for i in range(105):
+        clock.advance(seconds=1)
+        pa = 0.20 + i * 0.005
+        ledger.record_forecast(_sub(event=ev, fa_id="f_a1", fa_name="Alpha One", fb_id="f_a2", fb_name="Alpha Two", prob_a=pa))
+    for i in range(3):
+        clock.advance(seconds=1)
+        pa = 0.40 + i * 0.05
+        ledger.record_forecast(_sub(event=ev, fa_id="f_b1", fa_name="Beta One", fb_id="f_b2", fb_name="Beta Two", prob_a=pa, rounds=3, is_title=False))
+
+    ev_id = derive_event_id("2026-12-22", "UFC 105 Revisions", "wikipedia:UFC_105_Revs")
+    mu_a = derive_matchup_id(ev_id, "f_a1", "f_a2")
+    mu_b = derive_matchup_id(ev_id, "f_b1", "f_b2")
+
+    # First, middle, and final pages of matchup A (25 per page -> 5 pages: 25, 25, 25, 25, 5)
+    p1 = ledger.query_forecast_history(matchup_id=mu_a, limit=25, offset=0)
+    p3 = ledger.query_forecast_history(matchup_id=mu_a, limit=25, offset=50)
+    p5 = ledger.query_forecast_history(matchup_id=mu_a, limit=25, offset=100)
+
+    assert p1.total_count == 105 and p1.total_ledger_forecasts == 108
+    assert [e.record.revision_number for e in p1.entries] == list(range(105, 80, -1))
+    assert [e.is_current_revision for e in p1.entries] == [True] + [False] * 24
+    assert all(e.latest_revision_number == 105 for e in p1.entries)
+
+    assert [e.record.revision_number for e in p3.entries] == list(range(55, 30, -1))
+    assert all(e.is_current_revision is False and e.latest_revision_number == 105 for e in p3.entries)
+
+    assert [e.record.revision_number for e in p5.entries] == [5, 4, 3, 2, 1]
+    assert all(e.is_current_revision is False and e.latest_revision_number == 105 for e in p5.entries)
+    assert p5.entries[-1].record.supersedes_forecast_id is None
+
+    # Every revision 1..105 is reachable across the 5 bounded pages with zero overlap.
+    all_revs: list[int] = []
+    for off in range(0, 105, 25):
+        pg = ledger.query_forecast_history(matchup_id=mu_a, limit=25, offset=off)
+        all_revs.extend(e.record.revision_number for e in pg.entries)
+    assert all_revs == list(range(105, 0, -1))
+
+    # Matchup B is completely isolated with its own head rev 3.
+    pb = ledger.query_forecast_history(matchup_id=mu_b, limit=25, offset=0)
+    assert pb.total_count == 3
+    assert [e.record.revision_number for e in pb.entries] == [3, 2, 1]
+    assert [e.is_current_revision for e in pb.entries] == [True, False, False]

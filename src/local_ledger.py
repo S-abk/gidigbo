@@ -224,8 +224,28 @@ class PreviewBoutItem:
     existing_head_forecast_id: str | None
     existing_head_revision: int | None
     existing_head_recorded_at_utc: str | None
+    existing_head_eligibility_status: EligibilityStatus | None
+    existing_head_exclusion_reasons: tuple[str, ...]
     fighter_a_resolution_note: str
     fighter_b_resolution_note: str
+
+    @property
+    def is_duplicate(self) -> bool:
+        return self.expected_action is PreviewAction.DUPLICATE
+
+    @property
+    def effective_eligibility_status(self) -> EligibilityStatus:
+        """Persisted eligibility for known duplicates; provisional preview eligibility for new/revised writes."""
+        if self.is_duplicate and self.existing_head_eligibility_status is not None:
+            return self.existing_head_eligibility_status
+        return self.preview.expected_eligibility_status
+
+    @property
+    def effective_exclusion_reasons(self) -> tuple[str, ...]:
+        """Persisted exclusion reasons for known duplicates; provisional preview reasons for new/revised writes."""
+        if self.is_duplicate and self.existing_head_eligibility_status is not None:
+            return self.existing_head_exclusion_reasons
+        return self.preview.expected_exclusion_reasons
 
     @property
     def expected_action_label(self) -> str:
@@ -233,7 +253,8 @@ class PreviewBoutItem:
             return "New forecast (rev 1)"
         if self.expected_action is PreviewAction.DUPLICATE:
             rev = self.existing_head_revision or 1
-            return f"Duplicate (identical to rev {rev}; no new row)"
+            ts = f", recorded {self.existing_head_recorded_at_utc}" if self.existing_head_recorded_at_utc else ""
+            return f"Duplicate of rev {rev}{ts}; no new revision will be created"
         next_rev = (self.existing_head_revision or 0) + 1
         return f"New revision (rev {next_rev}, supersedes rev {self.existing_head_revision})"
 
@@ -278,14 +299,30 @@ class RecordingPreview:
     def expected_prospective_eligible_count(self) -> int:
         return sum(
             1 for item in self.items
-            if item.preview.expected_eligibility_status is EligibilityStatus.PROSPECTIVE_ELIGIBLE
+            if item.effective_eligibility_status is EligibilityStatus.PROSPECTIVE_ELIGIBLE
         )
 
     @property
     def expected_excluded_count(self) -> int:
         return sum(
             1 for item in self.items
-            if item.preview.expected_eligibility_status is EligibilityStatus.EXCLUDED
+            if item.effective_eligibility_status is EligibilityStatus.EXCLUDED
+        )
+
+    @property
+    def expected_new_or_revised_excluded_count(self) -> int:
+        return sum(
+            1 for item in self.items
+            if (not item.is_duplicate)
+            and item.effective_eligibility_status is EligibilityStatus.EXCLUDED
+        )
+
+    @property
+    def existing_excluded_duplicate_count(self) -> int:
+        return sum(
+            1 for item in self.items
+            if item.is_duplicate
+            and item.effective_eligibility_status is EligibilityStatus.EXCLUDED
         )
 
     @property
@@ -434,6 +471,64 @@ def build_event_ref(
     )
 
 
+def _verify_recording_dataset_source_marker(
+    data_dir: Path | str | None,
+    expected_commit: str,
+) -> str:
+    """Positively verify a readable, non-empty, well-formed SOURCE_COMMIT marker matching ``expected_commit``."""
+    if data_dir is None:
+        raise ModelProvenanceError(
+            "Loaded Predictor does not expose a processed dataset directory (data_dir) "
+            "to verify SOURCE_COMMIT before recording."
+        )
+    base_dir = Path(data_dir)
+    if not base_dir.is_dir():
+        raise ModelProvenanceError(
+            f"Processed dataset directory does not exist or is not a directory: {base_dir}"
+        )
+    marker = base_dir / "SOURCE_COMMIT"
+    if not marker.exists():
+        raise ModelProvenanceMismatchError(
+            f"Dataset SOURCE_COMMIT marker is missing at {marker}. "
+            "Local forecast recording requires a readable SOURCE_COMMIT marker matching the loaded predictor; "
+            "restore or rebuild the processed dataset and refresh the preview."
+        )
+    if not marker.is_file():
+        raise ModelProvenanceError(
+            f"Dataset SOURCE_COMMIT marker path is not a regular file: {marker}"
+        )
+    try:
+        raw = marker.read_bytes()
+    except OSError as exc:
+        raise ModelProvenanceError(
+            f"Could not read dataset SOURCE_COMMIT marker at {marker}: {exc}"
+        ) from exc
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ModelProvenanceError(
+            f"Dataset SOURCE_COMMIT marker at {marker} is malformed (invalid UTF-8): {exc}"
+        ) from exc
+
+    cleaned = text.strip()
+    if not cleaned:
+        raise ModelProvenanceMismatchError(
+            f"Dataset SOURCE_COMMIT marker at {marker} is empty or whitespace-only. "
+            "Restore a valid SOURCE_COMMIT marker matching the loaded predictor before recording."
+        )
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ModelProvenanceError(
+            f"Dataset SOURCE_COMMIT marker at {marker} is malformed (contains unexpected whitespace or control characters)."
+        )
+    if cleaned != expected_commit:
+        raise ModelProvenanceMismatchError(
+            f"Loaded predictor data_source_commit ({expected_commit!r}) disagrees with "
+            f"on-disk SOURCE_COMMIT at {marker} ({cleaned!r}). "
+            "Reload Predictor from disk and refresh the preview before recording."
+        )
+    return cleaned
+
+
 def verify_predictor_for_recording(
     predictor: Any,
     *,
@@ -441,15 +536,17 @@ def verify_predictor_for_recording(
 ) -> ModelProvenance:
     """Verify current on-disk model artifacts and dataset attribution against a loaded ``Predictor``.
 
-    Calls ``collect_model_provenance`` with the predictor's bound ``models_dir`` and
-    ``data_dir``, detecting both modified model artifacts and changed ``SOURCE_COMMIT``
-    markers without silently rebinding.
+    Requires positive dataset source verification via a readable, non-empty, valid UTF-8
+    ``SOURCE_COMMIT`` marker matching the predictor's bound ``data_source_commit``, in
+    addition to verifying on-disk model artifacts via ``collect_model_provenance``.
     """
     bound_prov = get_predictor_provenance(predictor, verify_disk=False)
     models_dir = getattr(predictor, "models_dir", None)
     data_dir = getattr(predictor, "data_dir", None)
     if models_dir is None:
         raise ModelProvenanceError("Loaded Predictor does not expose models_dir for provenance verification.")
+
+    _verify_recording_dataset_source_marker(data_dir, bound_prov.data_source_commit)
 
     verified = collect_model_provenance(
         models_dir,
@@ -778,6 +875,8 @@ def build_recording_preview(
                 existing_head_forecast_id=None if head is None else head.forecast_id,
                 existing_head_revision=None if head is None else head.revision_number,
                 existing_head_recorded_at_utc=None if head is None else head.recorded_at_utc,
+                existing_head_eligibility_status=None if head is None else head.eligibility_status,
+                existing_head_exclusion_reasons=() if head is None else head.exclusion_reasons,
                 fighter_a_resolution_note=_format_resolution_note(bout.bout_resolution.res_1),
                 fighter_b_resolution_note=_format_resolution_note(bout.bout_resolution.res_2),
             )
@@ -899,14 +998,16 @@ def commit_recording_preview(
     eligibility_changes: list[str] = []
     for item, write_res in zip(pending.items, batch_result.results):
         rec = write_res.record
+        expected_elig = item.effective_eligibility_status
+        expected_excl = item.effective_exclusion_reasons
         changed = (
-            rec.eligibility_status is not item.preview.expected_eligibility_status
-            or rec.exclusion_reasons != item.preview.expected_exclusion_reasons
+            rec.eligibility_status is not expected_elig
+            or rec.exclusion_reasons != expected_excl
         )
         if changed:
-            prev_desc = item.preview.expected_eligibility_status.value
-            if item.preview.expected_exclusion_reasons:
-                prev_desc += f" ({format_exclusion_reasons(item.preview.expected_exclusion_reasons)})"
+            prev_desc = expected_elig.value
+            if expected_excl:
+                prev_desc += f" ({format_exclusion_reasons(expected_excl)})"
             final_desc = rec.eligibility_status.value
             if rec.exclusion_reasons:
                 final_desc += f" ({format_exclusion_reasons(rec.exclusion_reasons)})"
@@ -917,8 +1018,8 @@ def commit_recording_preview(
         outcomes.append(
             RecordedBoutOutcome(
                 write_result=write_res,
-                preview_expected_eligibility=item.preview.expected_eligibility_status,
-                preview_expected_exclusion_reasons=item.preview.expected_exclusion_reasons,
+                preview_expected_eligibility=expected_elig,
+                preview_expected_exclusion_reasons=expected_excl,
                 eligibility_changed_at_commit=changed,
             )
         )

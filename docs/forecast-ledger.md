@@ -462,27 +462,40 @@ notary or tamper-proof commitment scheme:
    - Selection checkboxes are keyed by order-independent, event-scoped bout slot keys
      (never DataFrame row indices) and support single-bout, multi-bout, and **Select all
      recordable** selection.
-   - Clicking **Preview forecast recording** verifies on-disk model artifacts and dataset
-     `SOURCE_COMMIT` via `collect_model_provenance()`, checks current ledger heads for the
-     selected matchups, and displays event metadata, fighter resolution statuses,
-     probabilities, context, cutoff UTC/source, non-authoritative expected eligibility,
-     exclusion warnings, cohort segregation, model fingerprint/dataset attribution, and
-     expected ledger action (`New`, `Revision`, or `Duplicate`).
-   - **Non-authoritative preview:** Preview eligibility is explicitly labelled as an
-     estimate. Authoritative `recorded_at_utc` and final eligibility are always determined
-     inside the SQLite write transaction at commit time. If eligibility changes between
-     preview and commit (for example, crossing the eligibility cutoff), the persisted
-     result summary highlights the exact change.
-4. **Snapshot & provenance safety:**
+   - Clicking **Preview forecast recording** positively verifies on-disk model artifacts
+     and the processed dataset `SOURCE_COMMIT` marker via `verify_predictor_for_recording()`,
+     checks current ledger heads for the selected matchups, and displays event metadata,
+     fighter resolution statuses, probabilities, context, cutoff UTC/source, expected
+     eligibility, exclusion warnings, cohort segregation, model fingerprint/dataset
+     attribution, and expected ledger action (`New`, `Revision`, or `Duplicate`).
+   - **Duplicate eligibility semantics:** When a selected bout matches the current head
+     revision's `dedup_fingerprint`, the preview displays the **existing persisted**
+     eligibility status, original UTC recording timestamp, and original exclusion reasons,
+     counts it accurately in preview summary totals, and states clearly that no new
+     revision will be created. Retrying a previously eligible duplicate after the cutoff
+     does not trigger a misleading exclusion warning or a bogus eligibility-change warning
+     on commit.
+   - **Provisional vs. authoritative eligibility for new/revised forecasts:** For genuinely
+     new forecasts and revisions, preview eligibility is explicitly labelled as provisional.
+     Authoritative `recorded_at_utc` and final eligibility are always determined inside the
+     SQLite write transaction at commit time. If eligibility changes between preview and
+     commit (for example, crossing the eligibility cutoff), the persisted result summary
+     highlights the exact change.
+4. **Snapshot & strict recording-time dataset/model provenance safety:**
    - Each pending preview is bound to a deterministic SHA-256 card snapshot digest,
      selected submission digest, ledger configuration key, and load-time `ModelProvenance`.
    - Streamlit `on_click` callbacks never commit forecasts. Pending previews are
      automatically invalidated (writing zero rows) if the event, card content, opponent,
      manual fighter resolution, bout context, probabilities, selection, or ledger
      configuration changes, or if card loading fails or returns empty.
-   - Immediately before committing, `verify_predictor_for_recording()` re-verifies on-disk
-     model artifacts and `SOURCE_COMMIT` against the loaded predictor and preview binding;
-     any drift aborts recording with zero writes.
+   - During preview and again immediately before committing, `verify_predictor_for_recording()`
+     requires **positive dataset source verification**: a readable, regular, valid UTF-8,
+     non-empty, well-formed `SOURCE_COMMIT` file in the loaded predictor's `data_dir`
+     matching its bound `data_source_commit`, alongside verified on-disk model artifacts via
+     `collect_model_provenance()`. Missing, empty, whitespace-only, invalid UTF-8,
+     unreadable, malformed, or mismatched markers raise controlled `ModelProvenanceError` /
+     `ModelProvenanceMismatchError` errors, clear any pending confirmation, display an
+     actionable message, and leave the existing database completely untouched.
 
 ### Atomic Batch Recording, Deduplication, and Optimistic Concurrency
 - `ForecastLedger.record_forecasts_batch(submissions, expected_head_forecast_ids=...)`
@@ -517,8 +530,12 @@ notary or tamper-proof commitment scheme:
   revision scope (`All revisions`, `Current only`, `Superseded only`), accurately
   computing current-vs-superseded status against each matchup's true head revision even
   when filtered.
-- Provides a read-only snapshot & full matchup revision-chain inspector displaying exact
-  stored probabilities, fighter orientation, model fingerprint, dataset commit, bout
-  context, cohorts, and human-readable exclusion explanations.
+- **Bounded matchup revision navigation:** Inspecting a multi-revision matchup queries its
+  revision history at the SQLite level via `query_forecast_history(matchup_id=..., limit=...,
+  offset=...)` in deterministic newest-revision-first order (`revision_number DESC,
+  forecast_id ASC`) with selectable page sizes (10 / 25 / 50 revisions per page). The full
+  revision chain is never loaded into memory merely to render one page, true current vs.
+  superseded status is computed independently of the visible page, and invalid or previous
+  page selections reset automatically when the inspected matchup changes.
 - Exposes no direct SQL input, no editable database path, no destructive controls, and no
   outcome settlement or performance analytics (deferred to M5A.2b / M5B).
