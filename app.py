@@ -906,11 +906,11 @@ def _render_local_ledger_card_section(
         }
         return
 
-    # Distinction between predictable, recordable, expected prospectively eligible, cohort, and blocked.
+    # Distinction between predictable, recordable, expected prospectively eligible (if new), cohort, and blocked.
     m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Predictable", len(card_snapshot.predictable_bouts))
     m2.metric("Recordable", len(card_snapshot.recordable_bouts))
-    m3.metric("Expected eligible (preview)", card_snapshot.expected_prospective_eligible_count)
+    m3.metric("Expected eligible (if new)", card_snapshot.expected_prospective_eligible_count)
     m4.metric("Unknown-external cohort", card_snapshot.unknown_external_count)
     m5.metric("Blocked", len(card_snapshot.blocked_bouts))
 
@@ -947,6 +947,10 @@ def _render_local_ledger_card_section(
                 "orientation. Select at most one row per matchup (excluded from 'Select all recordable')."
             )
 
+        st.caption(
+            "Checkbox eligibility tags show expected status if recorded as a new forecast now; "
+            "existing identical duplicates preserve their original persisted eligibility and timestamp in the preview."
+        )
         for bout in recordable_bouts:
             assert bout.preview is not None
             tags: list[str] = []
@@ -955,9 +959,9 @@ def _render_local_ledger_card_section(
             elif bout.preview.matchup_cohort is MatchupCohort.KNOWN_ZERO_HISTORY:
                 tags.append("Known UFCStats (0 prior fights)")
             if bout.preview.expected_eligibility_status is EligibilityStatus.PROSPECTIVE_ELIGIBLE:
-                tags.append("Preview: expected eligible")
+                tags.append("If recorded as new: expected eligible (existing duplicates keep preserved eligibility)")
             else:
-                tags.append("Preview: expected excluded")
+                tags.append("If recorded as new: expected excluded (existing duplicates keep preserved eligibility)")
             if bout.has_conflicting_duplicate:
                 tags.append("Conflicting duplicate matchup on card")
 

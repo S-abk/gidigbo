@@ -1209,6 +1209,11 @@ def test_ui_p2_duplicate_preview_preserves_original_eligibility_after_cutoff(
     )
 
     rec_keys = at.session_state["ledger_ui_state"]["recordable_slot_keys"]
+    # Before cutoff: checkbox label distinguishes hypothetical new-forecast eligibility from preserved duplicate status.
+    cb0_before = at.checkbox(key=f"ledger_sel_{rec_keys[0]}").label.lower()
+    assert "if recorded as new: expected eligible" in cb0_before
+    assert "existing duplicates keep preserved eligibility" in cb0_before
+
     # Record bout 0 BEFORE cutoff -> prospectively eligible.
     at.checkbox(key=f"ledger_sel_{rec_keys[0]}").set_value(True).run()
     click_key(at, "ledger_preview_btn")
@@ -1220,6 +1225,10 @@ def test_ui_p2_duplicate_preview_preserves_original_eligibility_after_cutoff(
     # Advance clock PAST cutoff and preview the identical bout 0 again!
     clock.current = cutoff_dt + timedelta(hours=4)
     click_key(at, "ledger_preview_btn")
+    # After cutoff: checkbox label clearly states hypothetical status if recorded as new vs preserved duplicate status.
+    cb0_after = at.checkbox(key=f"ledger_sel_{rec_keys[0]}").label.lower()
+    assert "if recorded as new: expected excluded" in cb0_after
+    assert "existing duplicates keep preserved eligibility" in cb0_after
     pv = at.session_state["ledger_pending_preview"]
     assert pv.expected_duplicate_count == 1
     assert pv.expected_prospective_eligible_count == 1
@@ -1385,3 +1394,180 @@ def test_ui_p2_bounded_matchup_revision_history_over_100_and_read_only_navigatio
 
     # Confirm zero DB writes occurred throughout all history navigation!
     assert len(ledger.list_forecasts()) == before_count
+
+
+# ------------------------------------------------------------------ 36. Ferreira alias recording, cohort & ledger preservation
+WIKI_RODRIGUEZ_GARCIA_CARD = """==Fight card==
+{{MMAevent}}
+{{MMAevent card|Main card}}
+{{MMAevent bout
+|Featherweight
+|[[Yair Rodríguez]]
+|vs.
+|[[Steve Garcia]]
+|
+|
+|
+|
+}}
+{{MMAevent bout
+|Lightweight
+|[[Carlos Diego Ferreira]]
+|vs.
+|[[MarQuel Mederos]]
+|
+|
+|
+|
+}}
+{{MMAevent card|Preliminary card|header=no}}
+{{MMAevent bout
+|Lightweight
+|Zzyzx Notarealfighter
+|vs.
+|[[Andre Fili]]
+|
+|
+|
+|
+}}
+{{MMAevent end|notes=yes}}
+"""
+
+
+def test_ui_carlos_diego_ferreira_alias_preview_cohort_exact_persistence_and_ledger_preservation(
+    launch_app, predictor, tmp_path: Path
+):
+    """End-to-end offline Streamlit recording test for Carlos Diego Ferreira -> Diego Ferreira."""
+    from src.forecast_ledger import FighterCohort
+    from src.upcoming import parse_fight_card
+
+    diego_id = predictor.resolve("Diego Ferreira")
+    mederos_id = predictor.resolve("MarQuel Mederos")
+    direct = predictor.predict_ids(
+        diego_id, mederos_id, weight_class="Lightweight", scheduled_rounds=3, is_title=False,
+    )
+    neutral = predictor.predict_ids(
+        "new_carlosdiegoferreira", mederos_id, weight_class="Lightweight", scheduled_rounds=3, is_title=False,
+    )
+    assert direct["a_prior_fights"] > 0 and direct["b_prior_fights"] > 0
+
+    rec_dt, safe_ev_date = safe_prospective_dates(predictor)
+    ev_date = max(date(2027, 1, 16), safe_ev_date)
+    clock = SteppableClock(rec_dt)
+    db_path = tmp_path / "ferreira_alias_ledger.sqlite3"
+    ledger = ForecastLedger(db_path, clock=clock)
+    ledger.initialize()
+
+    # Seed an existing prospective forecast in the temporary ledger to confirm preservation.
+    seeded_a = predictor.resolve("Islam Makhachev")
+    seeded_b = predictor.resolve("Charles Oliveira")
+    seeded_pred = predictor.predict_ids(
+        seeded_a, seeded_b, weight_class="Lightweight", scheduled_rounds=5, is_title=True,
+    )
+    seeded = ledger.record_forecast(
+        ForecastSubmission.from_prediction(
+            event=EventRef("UFC Existing Seeded", ev_date + timedelta(days=7), event_source_ref="wikipedia:UFC_Seeded"),
+            fighter_a=FighterEntry(seeded_a, "Islam Makhachev", ResolutionStatus.EXACT, seeded_pred["a_prior_fights"]),
+            fighter_b=FighterEntry(seeded_b, "Charles Oliveira", ResolutionStatus.EXACT, seeded_pred["b_prior_fights"]),
+            context=BoutContext("Lightweight", 5, True),
+            prediction=seeded_pred,
+            provenance=predictor.provenance,
+        )
+    )
+    assert seeded.created is True
+    seeded_before = seeded.record
+
+    parsed_card = parse_fight_card(WIKI_RODRIGUEZ_GARCIA_CARD)
+    events = make_events([
+        ("UFC Fight Night: Rodríguez vs. Garcia", "UFC_Fight_Night:_Rodríguez_vs._Garcia", ev_date),
+    ])
+    at = launch_app(
+        events_df=events,
+        cards_by_page={"UFC_Fight_Night:_Rodríguez_vs._Garcia": parsed_card},
+        enable_ledger="1",
+        db_path=db_path,
+        clock=clock,
+    )
+
+    rec_keys = at.session_state["ledger_ui_state"]["recordable_slot_keys"]
+    assert len(rec_keys) == 3
+
+    # Bout #2 (index 1: Ferreira vs. Mederos) is in primary cohort; bout #3 (index 2) is unknown-external.
+    cb_ferreira = at.checkbox(key=f"ledger_sel_{rec_keys[1]}").label
+    cb_unknown = at.checkbox(key=f"ledger_sel_{rec_keys[2]}").label
+    assert "Diego Ferreira vs. MarQuel Mederos" in cb_ferreira
+    assert "Lightweight · 3 rds" in cb_ferreira
+    assert "title" not in cb_ferreira.lower()
+    assert "unknown-external" not in cb_ferreira.lower()
+    assert "if recorded as new: expected eligible" in cb_ferreira.lower()
+    assert "existing duplicates keep preserved eligibility" in cb_ferreira.lower()
+    assert "unknown-external cohort" in cb_unknown.lower()
+
+    # Select Ferreira vs. Mederos and open recording preview.
+    at.checkbox(key=f"ledger_sel_{rec_keys[1]}").set_value(True).run()
+    click_key(at, "ledger_preview_btn")
+
+    pv = at.session_state["ledger_pending_preview"]
+    assert pv is not None
+    assert len(pv.items) == 1
+    assert pv.expected_new_count == 1
+    assert pv.expected_prospective_eligible_count == 1
+    assert pv.unknown_external_count == 0
+    item = pv.items[0]
+    assert item.preview.fighter_a_id == diego_id
+    assert item.preview.fighter_b_id == mederos_id
+    assert item.preview.matchup_cohort is MatchupCohort.KNOWN_WITH_HISTORY
+    assert item.preview.expected_eligibility_status is EligibilityStatus.PROSPECTIVE_ELIGIBLE
+
+    # Preview table visibly explains the alias match and primary cohort classification.
+    pv_df = next(d.value for d in at.dataframe if "Fighter matching" in d.value.columns)
+    assert "alias" in pv_df.at[0, "Fighter matching"].lower()
+    assert "Diego Ferreira" in pv_df.at[0, "Fighter matching"]
+    assert pv_df.at[0, "Context"] == "Lightweight · 3 rds"
+    assert "primary" in pv_df.at[0, "Cohort"].lower()
+
+    # Confirm & persist to the temporary ledger.
+    clock.advance(minutes=5)
+    click_key(at, "ledger_confirm_btn")
+    assert "ledger_pending_preview" not in at.session_state
+    last = at.session_state["ledger_last_result"]
+    assert last.new_forecast_count == 1
+    assert last.prospective_eligible_count == 1
+    assert last.unknown_external_count == 0
+
+    all_recs = ledger.list_forecasts()
+    assert len(all_recs) == 2
+
+    # Pre-existing forecast in the temporary ledger is preserved verbatim.
+    by_id = {r.forecast_id: r for r in all_recs}
+    assert by_id[seeded_before.forecast_id] == seeded_before
+
+    # Newly persisted Ferreira vs. Mederos forecast has exact historical ID, cohort, context, and IEEE-754 probabilities.
+    rec = next(r for r in all_recs if r.forecast_id != seeded_before.forecast_id)
+    assert rec.fighter_a_id == diego_id
+    assert rec.fighter_b_id == mederos_id
+    assert rec.fighter_a_name == "Diego Ferreira"
+    assert rec.fighter_b_name == "MarQuel Mederos"
+    assert rec.fighter_a_resolution_status is ResolutionStatus.ALIAS
+    assert rec.fighter_b_resolution_status is ResolutionStatus.EXACT
+    assert "alias" in (rec.fighter_a_resolution_reason or "").lower()
+    assert rec.fighter_a_prior_fights == direct["a_prior_fights"]
+    assert rec.fighter_b_prior_fights == direct["b_prior_fights"]
+    assert rec.fighter_a_history_cohort is FighterCohort.KNOWN_WITH_HISTORY
+    assert rec.fighter_b_history_cohort is FighterCohort.KNOWN_WITH_HISTORY
+    assert rec.matchup_cohort is MatchupCohort.KNOWN_WITH_HISTORY
+    assert (rec.weight_class, rec.scheduled_rounds, rec.is_title) == ("Lightweight", 3, False)
+    assert rec.eligibility_status is EligibilityStatus.PROSPECTIVE_ELIGIBLE
+
+    # Full-precision equality against direct Predictor inference using the roster IDs.
+    assert rec.prob_a == direct["prob_a"]
+    assert rec.prob_b == direct["prob_b"]
+    assert rec.prob_a != neutral["prob_a"]
+    assert rec.method_overall == direct["method"]["overall"]
+    assert rec.joint_a == direct["method"]["A"]
+    assert rec.joint_b == direct["method"]["B"]
+    assert rec.given_a_wins == direct["method"]["given_A_wins"]
+    assert rec.given_b_wins == direct["method"]["given_B_wins"]
+    assert rec.round_distance_prob == direct["method"]["rounds"]["distance"]
+    assert rec.round_probs == tuple(direct["method"]["rounds"]["by_round"])
