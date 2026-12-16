@@ -1,18 +1,23 @@
-# Prospective Forecast Ledger (M5A.1)
+# Prospective Forecast Ledger (M5A.1 & M5A.2a)
 
 This document describes Gidigbo's standalone, opt-in SQLite prospective forecast ledger
 implemented in [`src/forecast_ledger.py`](../src/forecast_ledger.py),
-[`src/model_provenance.py`](../src/model_provenance.py), and load-time predictor
-provenance binding in [`src/predict.py`](../src/predict.py).
+[`src/model_provenance.py`](../src/model_provenance.py), load-time predictor
+provenance binding in [`src/predict.py`](../src/predict.py), and the opt-in local
+forecast recording and read-only history UI in [`src/local_ledger.py`](../src/local_ledger.py)
+and [`app.py`](../app.py).
 
 The ledger records pre-event fight forecasts and post-event outcomes in an append-only
 SQLite database so prospective model performance can later be audited without relying on
 historical backtests or silent overwrites.
 
-> **Scope note (M5A.1):** This milestone provides the core storage, validation,
-> load-time model provenance binding, and outcome-recording layer only. Streamlit UI
-> integration, automated outcome ingestion, and the prospective performance dashboard
-> are intentionally deferred to subsequent milestones.
+> **Scope note (M5A.1 + M5A.2a):** M5A.1 provides the core append-only SQLite storage,
+> validation, load-time model provenance binding, and outcome-recording layer. M5A.2a
+> adds opt-in local Streamlit forecast recording (with explicit initialization,
+> snapshot-bound preview/confirmation, atomic batch writes, and optimistic concurrency)
+> plus a read-only local **Forecast History** view. Outcome settlement UI, automated
+> outcome ingestion, and prospective performance analytics are intentionally deferred to
+> M5A.2b and M5B.
 
 ---
 
@@ -385,12 +390,135 @@ notary or tamper-proof commitment scheme:
 
 ## 10. Local vs. Hosted Persistence Separation
 
-- **Local persistence (M5A.1):** `data/local/forecasts.sqlite3` is explicitly local and
-  ignored by Git. It works offline on a developer workstation using only Python's
-  standard library.
+- **Local persistence (M5A.1 & M5A.2a):** `data/local/forecasts.sqlite3` is explicitly
+  local and ignored by Git. It works offline on a developer workstation using only
+  Python's standard library.
 - **Hosted persistence (deferred):** Cloud deployments such as Streamlit Community Cloud
   use ephemeral container filesystems that reset on redeploy or sleep and cannot reliably
-  host a durable local SQLite file across restarts or replicas. Enabling prospective
-  ledger persistence in a hosted deployment requires a separate architectural decision
-  (for example, a managed external relational database with authenticated server-side
-  timestamps and clear multi-user write policies).
+  host a durable local SQLite file across restarts or replicas. Leave
+  `GIDIGBO_ENABLE_LOCAL_LEDGER` unset on hosted deployments; the app runs in its standard
+  five-tab mode with zero database access. Enabling prospective ledger persistence in a
+  hosted deployment requires a separate architectural decision (for example, a managed
+  external relational database with authenticated server-side timestamps and clear
+  multi-user write policies).
+
+---
+
+## 11. Local Streamlit Recording and Read-Only History UI (M5A.2a)
+
+### Feature Activation and Local-Only Trust Boundary
+- **Disabled by default:** Local ledger UI features are completely inactive unless the
+  server environment explicitly sets `GIDIGBO_ENABLE_LOCAL_LEDGER=1` (accepted explicit
+  enable tokens: `1`, `true`, `yes`, `on`; all other or unset values remain disabled).
+- **Zero DB access when disabled:** When disabled, `app.py` preserves its exact five-tab
+  experience and never initializes, opens, reads, or writes a forecast database.
+- **Server-side path only (never browser-editable):** By default the UI uses
+  `data/local/forecasts.sqlite3` (`DEFAULT_LEDGER_PATH`). For isolated local development
+  or testing, set `GIDIGBO_LOCAL_LEDGER_PATH=/path/to/ledger.sqlite3` in the server
+  environment. `:memory:` is rejected and no browser input can choose or alter the
+  database path.
+- **Local-only trust boundary:** The UI is intended strictly for a trusted local machine.
+  Recording timestamps come from the host clock, and filesystem access rests with the
+  local OS user.
+
+### Explicit Database Initialization and Migration
+- **No silent database creation:** Enabling `GIDIGBO_ENABLE_LOCAL_LEDGER=1` and starting
+  Streamlit, switching tabs, loading fight cards, or editing widgets never creates a
+  database file or parent directory.
+- **Explicit initialization:** When the database is missing or empty, both **Upcoming
+  Card** and **Forecast History** display an explicit **Initialize local forecast
+  ledger** button that invokes `ForecastLedger.initialize()`.
+- **Explicit migration:** Existing schema v1 databases are detected without modifying the
+  file and require clicking **Migrate local forecast ledger (v1 → v2)** explicitly. If any
+  historical row fails v2 integrity/eligibility checks, migration rolls back completely
+  with actionable diagnostics and preserves the v1 database intact.
+- **No silent reset or deletion:** Inaccessible, corrupt, foreign, tampered, or newer
+  unsupported-version databases produce actionable errors without ever recreating,
+  resetting, or deleting the file.
+
+### Structured Recording Workflow, Preview, and Confirmation Semantics
+1. **Single inference & structured snapshots:** On the **Upcoming Card** tab,
+   `evaluate_card_predictions()` runs `Predictor.predict_ids()` once per predictable bout
+   and preserves the complete structured output (fighter resolutions, prior fight counts,
+   resolved bout context, full-precision win/method/joint/conditional/round probabilities,
+   and bound predictor provenance). Display strings and rounded table values are never
+   parsed, unavailable optional outputs remain `None`, and no second inference is run to
+   build recording snapshots.
+2. **Distinguishing predictable, recordable, and eligible bouts:**
+   - **Predictable:** Both fighters resolved or mapped as unknown external (`new_*`) with
+     distinct IDs.
+   - **Recordable:** Predictable, passes full ledger payload & provenance validation, and
+     not a suppressed identical duplicate card row. Blocked bouts (ambiguous, invalid,
+     placeholder `TBD`/`TBA`/`TBC`, duplicate fighter ID, invalid payload/provenance, or
+     identical repeated card row) remain visible with explicit explanations and are never
+     recorded.
+   - **Prospectively eligible:** Valid pre-cutoff forecasts with leakage-safe data/model
+     chronology. Valid late or excluded snapshots may still be recorded with their
+     `excluded` status after clear warning and confirmation.
+   - **Unknown-external cohort:** Fighters absent from UFCStats are segregated in the
+     `unknown_external` cohort and explicitly separated from the primary evaluation cohort
+     (`known_with_history` / `known_zero_history`).
+3. **Stable selection keys and two-step preview/confirmation:**
+   - Selection checkboxes are keyed by order-independent, event-scoped bout slot keys
+     (never DataFrame row indices) and support single-bout, multi-bout, and **Select all
+     recordable** selection.
+   - Clicking **Preview forecast recording** verifies on-disk model artifacts and dataset
+     `SOURCE_COMMIT` via `collect_model_provenance()`, checks current ledger heads for the
+     selected matchups, and displays event metadata, fighter resolution statuses,
+     probabilities, context, cutoff UTC/source, non-authoritative expected eligibility,
+     exclusion warnings, cohort segregation, model fingerprint/dataset attribution, and
+     expected ledger action (`New`, `Revision`, or `Duplicate`).
+   - **Non-authoritative preview:** Preview eligibility is explicitly labelled as an
+     estimate. Authoritative `recorded_at_utc` and final eligibility are always determined
+     inside the SQLite write transaction at commit time. If eligibility changes between
+     preview and commit (for example, crossing the eligibility cutoff), the persisted
+     result summary highlights the exact change.
+4. **Snapshot & provenance safety:**
+   - Each pending preview is bound to a deterministic SHA-256 card snapshot digest,
+     selected submission digest, ledger configuration key, and load-time `ModelProvenance`.
+   - Streamlit `on_click` callbacks never commit forecasts. Pending previews are
+     automatically invalidated (writing zero rows) if the event, card content, opponent,
+     manual fighter resolution, bout context, probabilities, selection, or ledger
+     configuration changes, or if card loading fails or returns empty.
+   - Immediately before committing, `verify_predictor_for_recording()` re-verifies on-disk
+     model artifacts and `SOURCE_COMMIT` against the loaded predictor and preview binding;
+     any drift aborts recording with zero writes.
+
+### Atomic Batch Recording, Deduplication, and Optimistic Concurrency
+- `ForecastLedger.record_forecasts_batch(submissions, expected_head_forecast_ids=...)`
+  reuses the same internal transaction-aware insertion helper as `record_forecast()`,
+  validating all submissions before acquiring a single `BEGIN IMMEDIATE` write
+  transaction and stamping one authoritative transaction-time UTC timestamp across all
+  newly created rows in the batch.
+- **All-or-nothing atomicity:** Any validation failure, stale-revision conflict,
+  integrity error, or unexpected storage failure rolls back every newly inserted row in
+  the batch while preserving all previously committed rows.
+- **Duplicate matchups:** Conflicting submissions for the same `matchup_id` within one
+  batch are rejected pre-lock. Identical repeated card rows are suppressed in the UI and
+  deduplicated safely in the ledger without creating duplicate rows or revisions.
+- **Optimistic concurrency protection:** Previews capture each selected matchup's head
+  `forecast_id` (or `None`). If another session writes a materially different revision
+  before confirmation, `record_forecasts_batch()` raises `StaleRevisionConflictError` and
+  rolls back the batch rather than silently creating an unintended superseding revision.
+  Existing identical submissions still deduplicate cleanly, and intentional A → B → A
+  reversions succeed once confirmed from a fresh preview.
+- **Safe reruns:** Pending confirmation state is cleared immediately after a successful
+  commit, and the persisted result summary renders directly from committed ledger records,
+  preventing repeated writes on double clicks, ordinary Streamlit reruns, or tab switches.
+
+### Read-Only Forecast History
+- Accessible via the **Forecast History** tab only when local ledger functionality is
+  explicitly enabled.
+- Handles an empty ledger gracefully, preserves historical snapshots verbatim, and uses
+  deterministic ordering (`recorded_at_utc DESC, scheduled_date DESC, event_id ASC,
+  matchup_id ASC, revision_number DESC, forecast_id ASC`) with bounded pagination (25 / 50 /
+  100 rows per page).
+- Supports filtering by event, fighter name/ID, eligibility status, matchup cohort, and
+  revision scope (`All revisions`, `Current only`, `Superseded only`), accurately
+  computing current-vs-superseded status against each matchup's true head revision even
+  when filtered.
+- Provides a read-only snapshot & full matchup revision-chain inspector displaying exact
+  stored probabilities, fighter orientation, model fingerprint, dataset commit, bout
+  context, cohorts, and human-readable exclusion explanations.
+- Exposes no direct SQL input, no editable database path, no destructive controls, and no
+  outcome settlement or performance analytics (deferred to M5A.2b / M5B).

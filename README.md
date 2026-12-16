@@ -482,6 +482,28 @@ in its data, and its website now blocks scripted access with a JavaScript browse
   results, such as every event being in the past, still return empty.
 - **Accuracy.** Cards change late, and Wikipedia can lag or be edited, so check official sources.
 
+### Local forecast recording & history (opt-in)
+
+To record pre-event upcoming-card forecasts into a local append-only SQLite ledger and browse a
+read-only **Forecast History** tab, start Streamlit locally with the explicit opt-in flag:
+
+```bash
+GIDIGBO_ENABLE_LOCAL_LEDGER=1 streamlit run app.py
+```
+
+- **Disabled by default:** Leaving `GIDIGBO_ENABLE_LOCAL_LEDGER` unset (including on Streamlit
+  Community Cloud and other hosted deployments) keeps the standard five-tab UI and performs zero
+  database initialization, reads, or writes.
+- **Explicit initialization & storage:** The default local path is `data/local/forecasts.sqlite3`
+  (git-ignored; overrideable server-side via `GIDIGBO_LOCAL_LEDGER_PATH`, never editable from the
+  browser). Databases are never created or migrated silently—use the explicit **Initialize** /
+  **Migrate** action in the UI.
+- **Two-step preview & atomic recording:** Select individual matchups or all recordable bouts,
+  inspect the non-authoritative preview (context, cohorts, cutoffs, expected eligibility, and
+  model/dataset provenance), and explicitly confirm to commit atomically.
+- See [`docs/forecast-ledger.md`](docs/forecast-ledger.md) for full schema, provenance,
+  concurrency, backup, and local-only trust boundary details.
+
 ## Explanations
 
 - **Model factors.** The app shows *model factors*, not causes. For each feature group it measures how

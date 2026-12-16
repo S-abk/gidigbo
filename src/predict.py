@@ -242,11 +242,17 @@ class Predictor:
         if fid_a == fid_b:
             raise ValueError("Fighter A and Fighter B must be different fighters.")
         p_a = float(self.model.predict_proba_symmetric(self.matchup(fid_a, fid_b))[0])
-        return {"prob_a": p_a, "prob_b": 1 - p_a,
-                "a_prior_fights": int(self.profile_row(fid_a)["n_fights"].iloc[0]),
-                "b_prior_fights": int(self.profile_row(fid_b)["n_fights"].iloc[0]),
-                "method": self.predict_method(fid_a, fid_b, p_a,
-                                              self.bout_context(fid_a, fid_b, weight_class, scheduled_rounds, is_title))}
+        ctx = self.bout_context(fid_a, fid_b, weight_class, scheduled_rounds, is_title)
+        return {
+            "prob_a": p_a,
+            "prob_b": 1 - p_a,
+            "a_prior_fights": int(self.profile_row(fid_a)["n_fights"].iloc[0]),
+            "b_prior_fights": int(self.profile_row(fid_b)["n_fights"].iloc[0]),
+            "context": ctx,
+            "method": self.predict_method(fid_a, fid_b, p_a, ctx),
+            "model_type": self.model.kind,
+            "as_of": str(self.as_of.date()),
+        }
 
     # ------------------------------------------------------------------ method of victory
     def latest_division(self, fid: str) -> str | None:

@@ -14,6 +14,7 @@ import hashlib
 import json
 import math
 import numbers
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -52,6 +53,7 @@ __all__ = [
     "ALLOWED_RESOLUTION_STATUSES",
     "ALLOWED_OUTCOME_METHODS",
     "PREDICTION_ARTIFACTS",
+    "EXCLUSION_REASON_LABELS",
     "LedgerError",
     "LedgerNotInitializedError",
     "SchemaVersionError",
@@ -59,8 +61,10 @@ __all__ = [
     "ForecastValidationError",
     "OutcomeValidationError",
     "MatchupNotFoundError",
+    "StaleRevisionConflictError",
     "ModelProvenanceError",
     "ModelProvenanceMismatchError",
+    "LedgerState",
     "FighterCohort",
     "MatchupCohort",
     "EligibilityStatus",
@@ -73,17 +77,24 @@ __all__ = [
     "FighterEntry",
     "BoutContext",
     "ForecastSubmission",
+    "ForecastSubmissionPreview",
     "OutcomeSubmission",
     "EventRecord",
     "MatchupRecord",
     "ForecastRecord",
     "ForecastWriteResult",
+    "ForecastBatchWriteResult",
+    "ForecastHistoryEntry",
+    "ForecastHistoryPage",
+    "LedgerStatus",
     "OutcomeRecord",
     "OutcomeWriteResult",
     "ForecastLedger",
     "derive_event_id",
     "derive_matchup_id",
     "compute_eligibility_cutoff",
+    "inspect_forecast_submission",
+    "format_exclusion_reasons",
     "compute_artifact_fingerprint",
     "collect_model_provenance",
     "get_predictor_provenance",
@@ -111,6 +122,35 @@ _METHOD_KEY_SET: frozenset[str] = frozenset(_METHOD_KEYS)
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _BUSY_TIMEOUT_MS = 30000
 _MAX_LOCK_RETRIES = 12
+_UNSET: Any = object()
+
+EXCLUSION_REASON_LABELS: Mapping[str, str] = {
+    "historical_replay": "Explicitly marked as a historical replay",
+    "historical_data_reaches_or_exceeds_event_date": (
+        "Historical fight dataset already reaches or exceeds the scheduled event date"
+    ),
+    "predictor_as_of_after_event_date": "Predictor as-of date is after the scheduled event date",
+    "historical_data_after_recording_date": "Historical fight dataset date is after the recording date",
+    "model_trained_before_historical_data_cutoff": (
+        "Model training timestamp precedes the historical data cutoff date"
+    ),
+    "model_trained_after_recording": "Model training timestamp is after the recording timestamp",
+    "model_trained_at_or_after_cutoff": "Model training timestamp is at or after the eligibility cutoff",
+    "recorded_at_or_after_cutoff": "Recorded at or after the pre-event eligibility cutoff",
+}
+
+
+def format_exclusion_reasons(reasons: Sequence[str] | str | None) -> str:
+    """Format canonical exclusion reason codes into human-readable explanations."""
+    if not reasons:
+        return ""
+    if isinstance(reasons, str):
+        tokens = [part.strip() for part in reasons.split(";") if part.strip()]
+    else:
+        tokens = [str(part).strip() for part in reasons if str(part).strip()]
+    if not tokens:
+        return ""
+    return "; ".join(EXCLUSION_REASON_LABELS.get(tok, tok) for tok in tokens)
 
 
 # ------------------------------------------------------------------ exceptions
@@ -142,7 +182,35 @@ class MatchupNotFoundError(LedgerError):
     """Raised when an operation references a matchup_id that does not exist in the ledger."""
 
 
+class StaleRevisionConflictError(LedgerError):
+    """Raised when a matchup's head revision changed materially between preview and commit."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        matchup_id: str,
+        expected_head_forecast_id: str | None,
+        actual_head_forecast_id: str | None,
+        actual_revision_number: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.matchup_id = matchup_id
+        self.expected_head_forecast_id = expected_head_forecast_id
+        self.actual_head_forecast_id = actual_head_forecast_id
+        self.actual_revision_number = actual_revision_number
+
+
 # ------------------------------------------------------------------ enums
+class LedgerState(str, Enum):
+    UNINITIALIZED = "uninitialized"
+    NEEDS_MIGRATION = "needs_migration"
+    READY = "ready"
+    UNSUPPORTED_VERSION = "unsupported_version"
+    INVALID_SCHEMA = "invalid_schema"
+    INACCESSIBLE = "inaccessible"
+
+
 class FighterCohort(str, Enum):
     KNOWN_WITH_HISTORY = "known_with_history"
     KNOWN_ZERO_HISTORY = "known_zero_history"
@@ -572,6 +640,145 @@ class ForecastWriteResult:
     record: ForecastRecord
     created: bool
     deduplicated: bool
+
+
+@dataclass(frozen=True)
+class ForecastBatchWriteResult:
+    """Structured per-forecast result returned by ``ForecastLedger.record_forecasts_batch``."""
+
+    results: tuple[ForecastWriteResult, ...]
+    recorded_at_utc: str | None
+
+    @property
+    def total_count(self) -> int:
+        return len(self.results)
+
+    @property
+    def created_count(self) -> int:
+        return sum(1 for item in self.results if item.created)
+
+    @property
+    def new_forecast_count(self) -> int:
+        return sum(1 for item in self.results if item.created and item.record.revision_number == 1)
+
+    @property
+    def revision_count(self) -> int:
+        return sum(1 for item in self.results if item.created and item.record.revision_number > 1)
+
+    @property
+    def deduplicated_count(self) -> int:
+        return sum(1 for item in self.results if item.deduplicated)
+
+    @property
+    def prospective_eligible_count(self) -> int:
+        return sum(
+            1 for item in self.results
+            if item.record.eligibility_status is EligibilityStatus.PROSPECTIVE_ELIGIBLE
+        )
+
+    @property
+    def excluded_count(self) -> int:
+        return sum(
+            1 for item in self.results
+            if item.record.eligibility_status is EligibilityStatus.EXCLUDED
+        )
+
+    @property
+    def unknown_external_count(self) -> int:
+        return sum(
+            1 for item in self.results
+            if item.record.matchup_cohort is MatchupCohort.UNKNOWN_EXTERNAL
+        )
+
+
+@dataclass(frozen=True)
+class ForecastSubmissionPreview:
+    """Non-authoritative preview evaluation of a validated ``ForecastSubmission``."""
+
+    event_id: str
+    event_name: str
+    scheduled_date: str
+    event_start_utc: str | None
+    event_source_ref: str | None
+    matchup_id: str
+    fighter_a_id: str
+    fighter_b_id: str
+    fighter_a_name: str
+    fighter_b_name: str
+    original_orientation: FighterOrientation
+    fighter_a_resolution_status: ResolutionStatus
+    fighter_b_resolution_status: ResolutionStatus
+    fighter_a_prior_fights: int
+    fighter_b_prior_fights: int
+    fighter_a_history_cohort: FighterCohort
+    fighter_b_history_cohort: FighterCohort
+    matchup_cohort: MatchupCohort
+    weight_class: str
+    canonical_weight_class: str
+    scheduled_rounds: int
+    is_title: bool
+    prob_a: float
+    prob_b: float
+    method_overall: dict[str, float] | None
+    round_distance_prob: float | None
+    round_probs: tuple[float, ...] | None
+    model_artifact_fingerprint: str
+    model_type: str
+    model_version: str
+    data_source_commit: str
+    latest_historical_fight_date: str
+    predictor_as_of_date: str
+    eligibility_cutoff_utc: str
+    eligibility_cutoff_source: CutoffSource
+    expected_eligibility_status: EligibilityStatus
+    expected_exclusion_reasons: tuple[str, ...]
+    expected_is_historical_replay: bool
+    preview_evaluated_at_utc: str
+    dedup_fingerprint: str
+
+
+@dataclass(frozen=True)
+class ForecastHistoryEntry:
+    """One historical forecast revision annotated with its current-head status."""
+
+    record: ForecastRecord
+    is_current_revision: bool
+    latest_revision_number: int
+
+
+@dataclass(frozen=True)
+class ForecastHistoryPage:
+    """Bounded, deterministically ordered page of forecast history entries."""
+
+    entries: tuple[ForecastHistoryEntry, ...]
+    total_count: int
+    total_ledger_forecasts: int
+    limit: int
+    offset: int
+
+
+@dataclass(frozen=True)
+class LedgerStatus:
+    """Read-only health and schema status for a local ledger path."""
+
+    state: LedgerState
+    db_path: Path
+    schema_version: int | None
+    target_schema_version: int
+    message: str
+    writable: bool = True
+
+    @property
+    def is_ready(self) -> bool:
+        return self.state is LedgerState.READY and self.writable
+
+    @property
+    def can_initialize(self) -> bool:
+        return self.state is LedgerState.UNINITIALIZED
+
+    @property
+    def can_migrate(self) -> bool:
+        return self.state is LedgerState.NEEDS_MIGRATION
 
 
 @dataclass(frozen=True)
@@ -1352,6 +1559,65 @@ def _evaluate_forecast_eligibility(
     if exclusion_reasons:
         return EligibilityStatus.EXCLUDED, ";".join(exclusion_reasons), is_replay
     return EligibilityStatus.PROSPECTIVE_ELIGIBLE, None, False
+
+
+def inspect_forecast_submission(
+    submission: ForecastSubmission,
+    *,
+    as_of_utc: datetime | None = None,
+) -> ForecastSubmissionPreview:
+    """Validate a submission and compute its non-authoritative preview metadata.
+
+    Reuses the exact payload validator, deduplication fingerprint, and eligibility
+    rules enforced during persistence without opening or modifying any database.
+    Final eligibility is always determined inside the ledger's write transaction.
+    """
+    payload = _validate_forecast_payload(submission)
+    eval_dt = _default_utc_clock() if as_of_utc is None else _validate_aware_utc_datetime(as_of_utc, "as_of_utc")
+    exp_status, exp_reason_str, exp_replay = _evaluate_forecast_eligibility(payload, eval_dt)
+    exp_reasons = tuple(part for part in (exp_reason_str or "").split(";") if part)
+    return ForecastSubmissionPreview(
+        event_id=payload.event_id,
+        event_name=payload.event_name,
+        scheduled_date=payload.scheduled_date.isoformat(),
+        event_start_utc=payload.event_start_utc.isoformat() if payload.event_start_utc is not None else None,
+        event_source_ref=payload.event_source_ref,
+        matchup_id=payload.matchup_id,
+        fighter_a_id=payload.fighter_a_id,
+        fighter_b_id=payload.fighter_b_id,
+        fighter_a_name=payload.fighter_a_name,
+        fighter_b_name=payload.fighter_b_name,
+        original_orientation=payload.original_orientation,
+        fighter_a_resolution_status=payload.fighter_a_resolution_status,
+        fighter_b_resolution_status=payload.fighter_b_resolution_status,
+        fighter_a_prior_fights=payload.fighter_a_prior_fights,
+        fighter_b_prior_fights=payload.fighter_b_prior_fights,
+        fighter_a_history_cohort=payload.fighter_a_history_cohort,
+        fighter_b_history_cohort=payload.fighter_b_history_cohort,
+        matchup_cohort=payload.matchup_cohort,
+        weight_class=payload.weight_class,
+        canonical_weight_class=payload.canonical_weight_class,
+        scheduled_rounds=payload.scheduled_rounds,
+        is_title=payload.is_title,
+        prob_a=payload.prob_a,
+        prob_b=payload.prob_b,
+        method_overall=dict(payload.method_overall) if payload.method_overall is not None else None,
+        round_distance_prob=payload.round_distance_prob,
+        round_probs=payload.round_probs,
+        model_artifact_fingerprint=payload.model_artifact_fingerprint,
+        model_type=payload.model_type,
+        model_version=payload.model_version,
+        data_source_commit=payload.data_source_commit,
+        latest_historical_fight_date=payload.latest_historical_fight_date.isoformat(),
+        predictor_as_of_date=payload.predictor_as_of_date.isoformat(),
+        eligibility_cutoff_utc=payload.eligibility_cutoff_utc.isoformat(),
+        eligibility_cutoff_source=payload.eligibility_cutoff_source,
+        expected_eligibility_status=exp_status,
+        expected_exclusion_reasons=exp_reasons,
+        expected_is_historical_replay=exp_replay,
+        preview_evaluated_at_utc=eval_dt.isoformat(),
+        dedup_fingerprint=payload.dedup_fingerprint,
+    )
 
 
 @dataclass(frozen=True)
@@ -2377,227 +2643,484 @@ class ForecastLedger:
         finally:
             conn.close()
 
+    def inspect_status(self) -> LedgerStatus:
+        """Inspect ledger existence, accessibility, and schema state without creating or modifying files."""
+        if self._db_path.is_dir():
+            return LedgerStatus(
+                state=LedgerState.INACCESSIBLE,
+                db_path=self._db_path,
+                schema_version=None,
+                target_schema_version=SCHEMA_VERSION,
+                message=f"Configured ledger path is a directory, not a SQLite file: {self._db_path}",
+                writable=False,
+            )
+        if not self._db_path.exists():
+            return LedgerStatus(
+                state=LedgerState.UNINITIALIZED,
+                db_path=self._db_path,
+                schema_version=None,
+                target_schema_version=SCHEMA_VERSION,
+                message=f"Local forecast ledger has not been initialized yet ({self._db_path}).",
+                writable=True,
+            )
+        if not self._db_path.is_file():
+            return LedgerStatus(
+                state=LedgerState.INACCESSIBLE,
+                db_path=self._db_path,
+                schema_version=None,
+                target_schema_version=SCHEMA_VERSION,
+                message=f"Configured ledger path is not a regular file: {self._db_path}",
+                writable=False,
+            )
+        if not os.access(self._db_path, os.R_OK):
+            return LedgerStatus(
+                state=LedgerState.INACCESSIBLE,
+                db_path=self._db_path,
+                schema_version=None,
+                target_schema_version=SCHEMA_VERSION,
+                message=f"Ledger database file is not readable: {self._db_path}",
+                writable=False,
+            )
+        writable = os.access(self._db_path, os.W_OK) and os.access(self._db_path.parent, os.W_OK)
+        if not writable:
+            return LedgerStatus(
+                state=LedgerState.INACCESSIBLE,
+                db_path=self._db_path,
+                schema_version=None,
+                target_schema_version=SCHEMA_VERSION,
+                message=(
+                    f"Ledger database or its parent directory is not writable: {self._db_path}. "
+                    "Check filesystem permissions before recording."
+                ),
+                writable=False,
+            )
+
+        try:
+            conn = self._connect_existing()
+        except (sqlite3.Error, OSError) as exc:
+            return LedgerStatus(
+                state=LedgerState.INACCESSIBLE,
+                db_path=self._db_path,
+                schema_version=None,
+                target_schema_version=SCHEMA_VERSION,
+                message=f"Could not open ledger database at {self._db_path}: {exc}",
+                writable=False,
+            )
+
+        try:
+            version = self._inspect_schema_version(conn, allow_empty=True, allow_migratable=True)
+        except UnsupportedSchemaVersionError as exc:
+            return LedgerStatus(
+                state=LedgerState.UNSUPPORTED_VERSION,
+                db_path=self._db_path,
+                schema_version=None,
+                target_schema_version=SCHEMA_VERSION,
+                message=str(exc),
+                writable=False,
+            )
+        except SchemaVersionError as exc:
+            return LedgerStatus(
+                state=LedgerState.INVALID_SCHEMA,
+                db_path=self._db_path,
+                schema_version=None,
+                target_schema_version=SCHEMA_VERSION,
+                message=str(exc),
+                writable=False,
+            )
+        except (sqlite3.Error, OSError) as exc:
+            return LedgerStatus(
+                state=LedgerState.INACCESSIBLE,
+                db_path=self._db_path,
+                schema_version=None,
+                target_schema_version=SCHEMA_VERSION,
+                message=f"Ledger file at {self._db_path} is not a valid readable SQLite database: {exc}",
+                writable=False,
+            )
+        finally:
+            conn.close()
+
+        if version is None:
+            return LedgerStatus(
+                state=LedgerState.UNINITIALIZED,
+                db_path=self._db_path,
+                schema_version=None,
+                target_schema_version=SCHEMA_VERSION,
+                message=f"Ledger file at {self._db_path} is empty and requires explicit initialization.",
+                writable=True,
+            )
+        if version < SCHEMA_VERSION:
+            return LedgerStatus(
+                state=LedgerState.NEEDS_MIGRATION,
+                db_path=self._db_path,
+                schema_version=version,
+                target_schema_version=SCHEMA_VERSION,
+                message=(
+                    f"Ledger database at {self._db_path} uses schema v{version}; "
+                    f"explicit migration to v{SCHEMA_VERSION} is required before use."
+                ),
+                writable=True,
+            )
+        return LedgerStatus(
+            state=LedgerState.READY,
+            db_path=self._db_path,
+            schema_version=version,
+            target_schema_version=SCHEMA_VERSION,
+            message=f"Local forecast ledger ready (schema v{version}).",
+            writable=True,
+        )
+
     # ------------------------------------------------------------------ forecasts
-    def record_forecast(self, submission: ForecastSubmission) -> ForecastWriteResult:
+    def _record_payload_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        payload: _ValidatedForecastPayload,
+        *,
+        batch_recorded_at_utc: datetime | None = None,
+        expected_head_forecast_id: Any = _UNSET,
+    ) -> tuple[ForecastWriteResult, datetime | None]:
+        """Insert or deduplicate one validated forecast inside an active ``BEGIN IMMEDIATE`` transaction."""
+        existing_event = conn.execute(
+            "SELECT scheduled_date FROM events WHERE event_id = ?",
+            (payload.event_id,),
+        ).fetchone()
+        if existing_event is not None and existing_event["scheduled_date"] != payload.scheduled_date.isoformat():
+            raise ForecastValidationError(
+                f"Event {payload.event_id!r} already exists with scheduled_date "
+                f"{existing_event['scheduled_date']!r}, cannot record conflicting date "
+                f"{payload.scheduled_date.isoformat()!r}"
+            )
+
+        latest_row = conn.execute(
+            """
+            SELECT * FROM forecasts
+            WHERE matchup_id = ?
+            ORDER BY revision_number DESC
+            LIMIT 1
+            """,
+            (payload.matchup_id,),
+        ).fetchone()
+
+        if latest_row is not None and latest_row["dedup_fingerprint"] == payload.dedup_fingerprint:
+            return (
+                ForecastWriteResult(
+                    record=self._row_to_forecast(latest_row),
+                    created=False,
+                    deduplicated=True,
+                ),
+                batch_recorded_at_utc,
+            )
+
+        if expected_head_forecast_id is not _UNSET:
+            actual_head_id = None if latest_row is None else str(latest_row["forecast_id"])
+            actual_rev = None if latest_row is None else int(latest_row["revision_number"])
+            if actual_head_id != expected_head_forecast_id:
+                raise StaleRevisionConflictError(
+                    f"Matchup {payload.matchup_id!r} changed between preview and confirmation "
+                    f"(expected head forecast_id={expected_head_forecast_id!r}, "
+                    f"found {actual_head_id!r}, rev={actual_rev!r}). "
+                    "Refresh the preview before recording.",
+                    matchup_id=payload.matchup_id,
+                    expected_head_forecast_id=expected_head_forecast_id,
+                    actual_head_forecast_id=actual_head_id,
+                    actual_revision_number=actual_rev,
+                )
+
+        # Generate authoritative recording timestamp and eligibility inside the write lock.
+        recorded_at_utc = batch_recorded_at_utc if batch_recorded_at_utc is not None else self._now_utc()
+        eligibility_status, exclusion_reason, is_replay = _evaluate_forecast_eligibility(
+            payload, recorded_at_utc
+        )
+        now_iso = recorded_at_utc.isoformat()
+
+        if existing_event is None:
+            conn.execute(
+                """
+                INSERT INTO events (
+                    event_id, event_name, scheduled_date, event_start_utc, event_source_ref, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    payload.event_id,
+                    payload.event_name,
+                    payload.scheduled_date.isoformat(),
+                    payload.event_start_utc.isoformat() if payload.event_start_utc is not None else None,
+                    payload.event_source_ref,
+                    now_iso,
+                ),
+            )
+
+        existing_matchup = conn.execute(
+            "SELECT matchup_id FROM matchups WHERE matchup_id = ?",
+            (payload.matchup_id,),
+        ).fetchone()
+        if existing_matchup is None:
+            conn.execute(
+                """
+                INSERT INTO matchups (
+                    matchup_id, event_id, canonical_fighter_1_id, canonical_fighter_2_id, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    payload.matchup_id,
+                    payload.event_id,
+                    payload.canonical_fighter_1_id,
+                    payload.canonical_fighter_2_id,
+                    now_iso,
+                ),
+            )
+
+        forecast_id = f"fc_{uuid.uuid4().hex}"
+        revision_number = 1 if latest_row is None else int(latest_row["revision_number"]) + 1
+        supersedes_id = None if latest_row is None else str(latest_row["forecast_id"])
+
+        m_ov = payload.method_overall
+        j_a = payload.joint_a
+        j_b = payload.joint_b
+        g_a = payload.given_a_wins
+        g_b = payload.given_b_wins
+
+        conn.execute(
+            """
+            INSERT INTO forecasts (
+                forecast_id, forecast_format_version, recorded_at_utc,
+                event_id, event_name, scheduled_date, event_start_utc, event_source_ref,
+                matchup_id, fighter_a_id, fighter_b_id, fighter_a_name, fighter_b_name, original_orientation,
+                fighter_a_resolution_status, fighter_b_resolution_status,
+                fighter_a_resolution_reason, fighter_b_resolution_reason,
+                fighter_a_prior_fights, fighter_b_prior_fights,
+                fighter_a_history_cohort, fighter_b_history_cohort, matchup_cohort,
+                weight_class, canonical_weight_class, scheduled_rounds, is_title,
+                prob_a, prob_b,
+                method_overall_ko_tko, method_overall_sub, method_overall_dec,
+                joint_a_ko_tko, joint_a_sub, joint_a_dec,
+                joint_b_ko_tko, joint_b_sub, joint_b_dec,
+                given_a_ko_tko, given_a_sub, given_a_dec,
+                given_b_ko_tko, given_b_sub, given_b_dec,
+                round_distance_prob, round_probs_json,
+                data_source_commit, latest_historical_fight_date, predictor_as_of_date,
+                model_trained_at_utc, model_artifact_fingerprint, model_artifact_manifest_json,
+                model_type, model_version, app_git_revision,
+                eligibility_status, exclusion_reason, eligibility_cutoff_utc, eligibility_cutoff_source,
+                is_historical_replay,
+                revision_number, supersedes_forecast_id, dedup_fingerprint
+            ) VALUES (
+                ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?,
+                ?, ?,
+                ?, ?,
+                ?, ?,
+                ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?,
+                ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?,
+                ?, ?,
+                ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?, ?,
+                ?,
+                ?, ?, ?
+            )
+            """,
+            (
+                forecast_id,
+                payload.forecast_format_version,
+                now_iso,
+                payload.event_id,
+                payload.event_name,
+                payload.scheduled_date.isoformat(),
+                payload.event_start_utc.isoformat() if payload.event_start_utc is not None else None,
+                payload.event_source_ref,
+                payload.matchup_id,
+                payload.fighter_a_id,
+                payload.fighter_b_id,
+                payload.fighter_a_name,
+                payload.fighter_b_name,
+                payload.original_orientation.value,
+                payload.fighter_a_resolution_status.value,
+                payload.fighter_b_resolution_status.value,
+                payload.fighter_a_resolution_reason,
+                payload.fighter_b_resolution_reason,
+                payload.fighter_a_prior_fights,
+                payload.fighter_b_prior_fights,
+                payload.fighter_a_history_cohort.value,
+                payload.fighter_b_history_cohort.value,
+                payload.matchup_cohort.value,
+                payload.weight_class,
+                payload.canonical_weight_class,
+                payload.scheduled_rounds,
+                1 if payload.is_title else 0,
+                payload.prob_a,
+                payload.prob_b,
+                None if m_ov is None else m_ov["KO/TKO"],
+                None if m_ov is None else m_ov["SUB"],
+                None if m_ov is None else m_ov["DEC"],
+                None if j_a is None else j_a["KO/TKO"],
+                None if j_a is None else j_a["SUB"],
+                None if j_a is None else j_a["DEC"],
+                None if j_b is None else j_b["KO/TKO"],
+                None if j_b is None else j_b["SUB"],
+                None if j_b is None else j_b["DEC"],
+                None if g_a is None else g_a["KO/TKO"],
+                None if g_a is None else g_a["SUB"],
+                None if g_a is None else g_a["DEC"],
+                None if g_b is None else g_b["KO/TKO"],
+                None if g_b is None else g_b["SUB"],
+                None if g_b is None else g_b["DEC"],
+                payload.round_distance_prob,
+                None if payload.round_probs is None else json.dumps(list(payload.round_probs), separators=(",", ":")),
+                payload.data_source_commit,
+                payload.latest_historical_fight_date.isoformat(),
+                payload.predictor_as_of_date.isoformat(),
+                payload.model_trained_at_utc.isoformat() if payload.model_trained_at_utc is not None else None,
+                payload.model_artifact_fingerprint,
+                payload.model_artifact_manifest_json,
+                payload.model_type,
+                payload.model_version,
+                payload.app_git_revision,
+                eligibility_status.value,
+                exclusion_reason,
+                payload.eligibility_cutoff_utc.isoformat(),
+                payload.eligibility_cutoff_source.value,
+                1 if is_replay else 0,
+                revision_number,
+                supersedes_id,
+                payload.dedup_fingerprint,
+            ),
+        )
+
+        inserted = conn.execute(
+            "SELECT * FROM forecasts WHERE forecast_id = ?",
+            (forecast_id,),
+        ).fetchone()
+        assert inserted is not None
+        return (
+            ForecastWriteResult(
+                record=self._row_to_forecast(inserted),
+                created=True,
+                deduplicated=False,
+            ),
+            recorded_at_utc,
+        )
+
+    def record_forecast(
+        self,
+        submission: ForecastSubmission,
+        *,
+        expected_head_forecast_id: Any = _UNSET,
+    ) -> ForecastWriteResult:
         """Validate and append a forecast revision, deduplicating identical head retries atomically.
 
         Non-temporal validation runs outside the write lock. For new forecast rows,
         the authoritative ``recorded_at_utc`` and eligibility decision are computed
         inside the acquired ``BEGIN IMMEDIATE`` write transaction.
+
+        When ``expected_head_forecast_id`` is provided (``None`` for a new matchup or
+        the previewed head ``forecast_id``), a materially different concurrent revision
+        raises ``StaleRevisionConflictError`` rather than creating an unintended
+        superseding revision.
         """
         payload = _validate_forecast_payload(submission)
+        if expected_head_forecast_id is not _UNSET and expected_head_forecast_id is not None:
+            expected_head_forecast_id = _validate_fighter_id(
+                expected_head_forecast_id, "expected_head_forecast_id"
+            )
 
         conn = self._connect_existing()
         try:
             with self._transaction(conn, immediate=True):
                 self._inspect_schema_version(conn, allow_empty=False)
-
-                existing_event = conn.execute(
-                    "SELECT scheduled_date FROM events WHERE event_id = ?",
-                    (payload.event_id,),
-                ).fetchone()
-                if existing_event is not None and existing_event["scheduled_date"] != payload.scheduled_date.isoformat():
-                    raise ForecastValidationError(
-                        f"Event {payload.event_id!r} already exists with scheduled_date "
-                        f"{existing_event['scheduled_date']!r}, cannot record conflicting date "
-                        f"{payload.scheduled_date.isoformat()!r}"
-                    )
-
-                latest_row = conn.execute(
-                    """
-                    SELECT * FROM forecasts
-                    WHERE matchup_id = ?
-                    ORDER BY revision_number DESC
-                    LIMIT 1
-                    """,
-                    (payload.matchup_id,),
-                ).fetchone()
-
-                if latest_row is not None and latest_row["dedup_fingerprint"] == payload.dedup_fingerprint:
-                    return ForecastWriteResult(
-                        record=self._row_to_forecast(latest_row),
-                        created=False,
-                        deduplicated=True,
-                    )
-
-                # Generate authoritative recording timestamp and eligibility inside the write lock.
-                recorded_at_utc = self._now_utc()
-                eligibility_status, exclusion_reason, is_replay = _evaluate_forecast_eligibility(
-                    payload, recorded_at_utc
+                result, _ = self._record_payload_in_tx(
+                    conn,
+                    payload,
+                    expected_head_forecast_id=expected_head_forecast_id,
                 )
-                now_iso = recorded_at_utc.isoformat()
+                return result
+        finally:
+            conn.close()
 
-                if existing_event is None:
-                    conn.execute(
-                        """
-                        INSERT INTO events (
-                            event_id, event_name, scheduled_date, event_start_utc, event_source_ref, created_at_utc
-                        ) VALUES (?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            payload.event_id,
-                            payload.event_name,
-                            payload.scheduled_date.isoformat(),
-                            payload.event_start_utc.isoformat() if payload.event_start_utc is not None else None,
-                            payload.event_source_ref,
-                            now_iso,
-                        ),
+    def record_forecasts_batch(
+        self,
+        submissions: Sequence[ForecastSubmission],
+        *,
+        expected_head_forecast_ids: Mapping[str, str | None] | None = None,
+    ) -> ForecastBatchWriteResult:
+        """Atomically validate and record a batch of forecasts inside one write transaction.
+
+        All non-temporal validation—including checking for conflicting submissions targeting
+        the same ``matchup_id`` or conflicting event dates—runs before acquiring the SQLite
+        write lock. Identical repeated submissions within a batch or against the current head
+        deduplicate cleanly. Any validation, stale-revision conflict, integrity, or storage
+        failure rolls back every newly inserted row in the batch while preserving all
+        previously committed historical records.
+        """
+        if isinstance(submissions, (str, bytes)) or not isinstance(submissions, Sequence):
+            raise ForecastValidationError("submissions must be a non-empty sequence of ForecastSubmission")
+        submission_list = tuple(submissions)
+        if not submission_list:
+            raise ForecastValidationError("Batch must contain at least one forecast submission")
+
+        validated_expected: dict[str, str | None] | None = None
+        if expected_head_forecast_ids is not None:
+            if not isinstance(expected_head_forecast_ids, Mapping):
+                raise ForecastValidationError("expected_head_forecast_ids must be a mapping or None")
+            validated_expected = {}
+            for raw_mu_id, raw_head_id in expected_head_forecast_ids.items():
+                mu_id = _validate_fighter_id(raw_mu_id, "expected_head_forecast_ids key")
+                if raw_head_id is None:
+                    validated_expected[mu_id] = None
+                else:
+                    validated_expected[mu_id] = _validate_fighter_id(
+                        raw_head_id, f"expected_head_forecast_ids[{mu_id!r}]"
                     )
 
-                existing_matchup = conn.execute(
-                    "SELECT matchup_id FROM matchups WHERE matchup_id = ?",
-                    (payload.matchup_id,),
-                ).fetchone()
-                if existing_matchup is None:
-                    conn.execute(
-                        """
-                        INSERT INTO matchups (
-                            matchup_id, event_id, canonical_fighter_1_id, canonical_fighter_2_id, created_at_utc
-                        ) VALUES (?, ?, ?, ?, ?)
-                        """,
-                        (
-                            payload.matchup_id,
-                            payload.event_id,
-                            payload.canonical_fighter_1_id,
-                            payload.canonical_fighter_2_id,
-                            now_iso,
-                        ),
-                    )
+        payloads = [_validate_forecast_payload(sub) for sub in submission_list]
 
-                forecast_id = f"fc_{uuid.uuid4().hex}"
-                revision_number = 1 if latest_row is None else int(latest_row["revision_number"]) + 1
-                supersedes_id = None if latest_row is None else str(latest_row["forecast_id"])
-
-                m_ov = payload.method_overall
-                j_a = payload.joint_a
-                j_b = payload.joint_b
-                g_a = payload.given_a_wins
-                g_b = payload.given_b_wins
-
-                conn.execute(
-                    """
-                    INSERT INTO forecasts (
-                        forecast_id, forecast_format_version, recorded_at_utc,
-                        event_id, event_name, scheduled_date, event_start_utc, event_source_ref,
-                        matchup_id, fighter_a_id, fighter_b_id, fighter_a_name, fighter_b_name, original_orientation,
-                        fighter_a_resolution_status, fighter_b_resolution_status,
-                        fighter_a_resolution_reason, fighter_b_resolution_reason,
-                        fighter_a_prior_fights, fighter_b_prior_fights,
-                        fighter_a_history_cohort, fighter_b_history_cohort, matchup_cohort,
-                        weight_class, canonical_weight_class, scheduled_rounds, is_title,
-                        prob_a, prob_b,
-                        method_overall_ko_tko, method_overall_sub, method_overall_dec,
-                        joint_a_ko_tko, joint_a_sub, joint_a_dec,
-                        joint_b_ko_tko, joint_b_sub, joint_b_dec,
-                        given_a_ko_tko, given_a_sub, given_a_dec,
-                        given_b_ko_tko, given_b_sub, given_b_dec,
-                        round_distance_prob, round_probs_json,
-                        data_source_commit, latest_historical_fight_date, predictor_as_of_date,
-                        model_trained_at_utc, model_artifact_fingerprint, model_artifact_manifest_json,
-                        model_type, model_version, app_git_revision,
-                        eligibility_status, exclusion_reason, eligibility_cutoff_utc, eligibility_cutoff_source,
-                        is_historical_replay,
-                        revision_number, supersedes_forecast_id, dedup_fingerprint
-                    ) VALUES (
-                        ?, ?, ?,
-                        ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?,
-                        ?, ?,
-                        ?, ?,
-                        ?, ?,
-                        ?, ?, ?,
-                        ?, ?, ?, ?,
-                        ?, ?,
-                        ?, ?, ?,
-                        ?, ?, ?,
-                        ?, ?, ?,
-                        ?, ?, ?,
-                        ?, ?, ?,
-                        ?, ?,
-                        ?, ?, ?,
-                        ?, ?, ?,
-                        ?, ?, ?,
-                        ?, ?, ?, ?,
-                        ?,
-                        ?, ?, ?
-                    )
-                    """,
-                    (
-                        forecast_id,
-                        payload.forecast_format_version,
-                        now_iso,
-                        payload.event_id,
-                        payload.event_name,
-                        payload.scheduled_date.isoformat(),
-                        payload.event_start_utc.isoformat() if payload.event_start_utc is not None else None,
-                        payload.event_source_ref,
-                        payload.matchup_id,
-                        payload.fighter_a_id,
-                        payload.fighter_b_id,
-                        payload.fighter_a_name,
-                        payload.fighter_b_name,
-                        payload.original_orientation.value,
-                        payload.fighter_a_resolution_status.value,
-                        payload.fighter_b_resolution_status.value,
-                        payload.fighter_a_resolution_reason,
-                        payload.fighter_b_resolution_reason,
-                        payload.fighter_a_prior_fights,
-                        payload.fighter_b_prior_fights,
-                        payload.fighter_a_history_cohort.value,
-                        payload.fighter_b_history_cohort.value,
-                        payload.matchup_cohort.value,
-                        payload.weight_class,
-                        payload.canonical_weight_class,
-                        payload.scheduled_rounds,
-                        1 if payload.is_title else 0,
-                        payload.prob_a,
-                        payload.prob_b,
-                        None if m_ov is None else m_ov["KO/TKO"],
-                        None if m_ov is None else m_ov["SUB"],
-                        None if m_ov is None else m_ov["DEC"],
-                        None if j_a is None else j_a["KO/TKO"],
-                        None if j_a is None else j_a["SUB"],
-                        None if j_a is None else j_a["DEC"],
-                        None if j_b is None else j_b["KO/TKO"],
-                        None if j_b is None else j_b["SUB"],
-                        None if j_b is None else j_b["DEC"],
-                        None if g_a is None else g_a["KO/TKO"],
-                        None if g_a is None else g_a["SUB"],
-                        None if g_a is None else g_a["DEC"],
-                        None if g_b is None else g_b["KO/TKO"],
-                        None if g_b is None else g_b["SUB"],
-                        None if g_b is None else g_b["DEC"],
-                        payload.round_distance_prob,
-                        None if payload.round_probs is None else json.dumps(list(payload.round_probs), separators=(",", ":")),
-                        payload.data_source_commit,
-                        payload.latest_historical_fight_date.isoformat(),
-                        payload.predictor_as_of_date.isoformat(),
-                        payload.model_trained_at_utc.isoformat() if payload.model_trained_at_utc is not None else None,
-                        payload.model_artifact_fingerprint,
-                        payload.model_artifact_manifest_json,
-                        payload.model_type,
-                        payload.model_version,
-                        payload.app_git_revision,
-                        eligibility_status.value,
-                        exclusion_reason,
-                        payload.eligibility_cutoff_utc.isoformat(),
-                        payload.eligibility_cutoff_source.value,
-                        1 if is_replay else 0,
-                        revision_number,
-                        supersedes_id,
-                        payload.dedup_fingerprint,
-                    ),
+        seen_events: dict[str, date] = {}
+        seen_matchups: dict[str, str] = {}
+        for payload in payloads:
+            prev_date = seen_events.get(payload.event_id)
+            if prev_date is not None and prev_date != payload.scheduled_date:
+                raise ForecastValidationError(
+                    f"Batch contains conflicting scheduled dates for event {payload.event_id!r}: "
+                    f"{prev_date.isoformat()!r} vs {payload.scheduled_date.isoformat()!r}"
                 )
+            seen_events[payload.event_id] = payload.scheduled_date
 
-                inserted = conn.execute(
-                    "SELECT * FROM forecasts WHERE forecast_id = ?",
-                    (forecast_id,),
-                ).fetchone()
-                assert inserted is not None
-                return ForecastWriteResult(
-                    record=self._row_to_forecast(inserted),
-                    created=True,
-                    deduplicated=False,
+            prev_fp = seen_matchups.get(payload.matchup_id)
+            if prev_fp is not None and prev_fp != payload.dedup_fingerprint:
+                raise ForecastValidationError(
+                    f"Batch contains conflicting submissions for matchup {payload.matchup_id!r} "
+                    f"({payload.fighter_a_name} vs. {payload.fighter_b_name}); "
+                    "cannot record multiple conflicting forecasts for the same matchup in one batch"
+                )
+            seen_matchups[payload.matchup_id] = payload.dedup_fingerprint
+
+        conn = self._connect_existing()
+        try:
+            with self._transaction(conn, immediate=True):
+                self._inspect_schema_version(conn, allow_empty=False)
+                batch_recorded_at: datetime | None = None
+                results: list[ForecastWriteResult] = []
+                for payload in payloads:
+                    expected_head: Any = _UNSET
+                    if validated_expected is not None and payload.matchup_id in validated_expected:
+                        expected_head = validated_expected[payload.matchup_id]
+                    res, batch_recorded_at = self._record_payload_in_tx(
+                        conn,
+                        payload,
+                        batch_recorded_at_utc=batch_recorded_at,
+                        expected_head_forecast_id=expected_head,
+                    )
+                    results.append(res)
+                return ForecastBatchWriteResult(
+                    results=tuple(results),
+                    recorded_at_utc=None if batch_recorded_at is None else batch_recorded_at.isoformat(),
                 )
         finally:
             conn.close()
@@ -2638,6 +3161,171 @@ class ForecastLedger:
                     (matchup_id,),
                 ).fetchone()
                 return None if row is None else self._row_to_forecast(row)
+        finally:
+            conn.close()
+
+    def get_latest_forecasts_for_matchups(self, matchup_ids: Sequence[str]) -> dict[str, ForecastRecord]:
+        """Fetch the latest persisted forecast revision for each requested ``matchup_id`` in one read transaction."""
+        unique_ids = list(dict.fromkeys(str(m) for m in matchup_ids if m))
+        conn = self._connect_existing()
+        try:
+            with self._transaction(conn, immediate=False):
+                self._inspect_schema_version(conn, allow_empty=False)
+                if not unique_ids:
+                    return {}
+                placeholders = ", ".join("?" for _ in unique_ids)
+                rows = conn.execute(
+                    f"""
+                    WITH heads AS (
+                        SELECT matchup_id, MAX(revision_number) AS max_rev
+                        FROM forecasts
+                        WHERE matchup_id IN ({placeholders})
+                        GROUP BY matchup_id
+                    )
+                    SELECT f.*
+                    FROM forecasts f
+                    JOIN heads h ON f.matchup_id = h.matchup_id AND f.revision_number = h.max_rev
+                    """,
+                    tuple(unique_ids),
+                ).fetchall()
+                return {str(r["matchup_id"]): self._row_to_forecast(r) for r in rows}
+        finally:
+            conn.close()
+
+    def query_forecast_history(
+        self,
+        *,
+        event_id: str | None = None,
+        fighter_query: str | None = None,
+        eligibility_status: EligibilityStatus | str | None = None,
+        matchup_cohort: MatchupCohort | str | None = None,
+        current_only: bool | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> ForecastHistoryPage:
+        """Query bounded, deterministically ordered forecast history with current/superseded flags."""
+        if _is_bool_like(limit) or not isinstance(limit, numbers.Integral) or int(limit) < 1 or int(limit) > 500:
+            raise LedgerError(f"limit must be an integer between 1 and 500, got {limit!r}")
+        if _is_bool_like(offset) or not isinstance(offset, numbers.Integral) or int(offset) < 0:
+            raise LedgerError(f"offset must be a non-negative integer, got {offset!r}")
+        lim = int(limit)
+        off = int(offset)
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if event_id is not None:
+            clauses.append("f.event_id = ?")
+            params.append(event_id)
+        if fighter_query is not None:
+            cleaned_q = _collapse_spaces(fighter_query)
+            if cleaned_q:
+                escaped = cleaned_q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                pattern = f"%{escaped}%"
+                clauses.append(
+                    "("
+                    "LOWER(f.fighter_a_name) LIKE LOWER(?) ESCAPE '\\' "
+                    "OR LOWER(f.fighter_b_name) LIKE LOWER(?) ESCAPE '\\' "
+                    "OR LOWER(f.fighter_a_id) LIKE LOWER(?) ESCAPE '\\' "
+                    "OR LOWER(f.fighter_b_id) LIKE LOWER(?) ESCAPE '\\'"
+                    ")"
+                )
+                params.extend([pattern, pattern, pattern, pattern])
+        if eligibility_status is not None:
+            status_val = (
+                eligibility_status.value
+                if isinstance(eligibility_status, EligibilityStatus)
+                else EligibilityStatus(eligibility_status).value
+            )
+            clauses.append("f.eligibility_status = ?")
+            params.append(status_val)
+        if matchup_cohort is not None:
+            cohort_val = (
+                matchup_cohort.value
+                if isinstance(matchup_cohort, MatchupCohort)
+                else MatchupCohort(matchup_cohort).value
+            )
+            clauses.append("f.matchup_cohort = ?")
+            params.append(cohort_val)
+        if current_only is True:
+            clauses.append("f.revision_number = h.max_rev")
+        elif current_only is False:
+            clauses.append("f.revision_number < h.max_rev")
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        cte = (
+            "WITH heads AS ("
+            "SELECT matchup_id, MAX(revision_number) AS max_rev "
+            "FROM forecasts GROUP BY matchup_id"
+            ") "
+        )
+
+        conn = self._connect_existing()
+        try:
+            with self._transaction(conn, immediate=False):
+                self._inspect_schema_version(conn, allow_empty=False)
+                total_all = int(conn.execute("SELECT COUNT(*) FROM forecasts").fetchone()[0])
+                total_matching = int(
+                    conn.execute(
+                        f"{cte} SELECT COUNT(*) FROM forecasts f JOIN heads h ON f.matchup_id = h.matchup_id {where}",
+                        tuple(params),
+                    ).fetchone()[0]
+                )
+                rows = conn.execute(
+                    f"""
+                    {cte}
+                    SELECT f.*, h.max_rev AS latest_revision_number
+                    FROM forecasts f
+                    JOIN heads h ON f.matchup_id = h.matchup_id
+                    {where}
+                    ORDER BY
+                        f.recorded_at_utc DESC,
+                        f.scheduled_date DESC,
+                        f.event_id ASC,
+                        f.matchup_id ASC,
+                        f.revision_number DESC,
+                        f.forecast_id ASC
+                    LIMIT ? OFFSET ?
+                    """,
+                    tuple(params + [lim, off]),
+                ).fetchall()
+                entries = tuple(
+                    ForecastHistoryEntry(
+                        record=self._row_to_forecast(r),
+                        is_current_revision=(int(r["revision_number"]) == int(r["latest_revision_number"])),
+                        latest_revision_number=int(r["latest_revision_number"]),
+                    )
+                    for r in rows
+                )
+                return ForecastHistoryPage(
+                    entries=entries,
+                    total_count=total_matching,
+                    total_ledger_forecasts=total_all,
+                    limit=lim,
+                    offset=off,
+                )
+        finally:
+            conn.close()
+
+    def list_events(self) -> list[EventRecord]:
+        """List all persisted events in deterministic newest-date-first order."""
+        conn = self._connect_existing()
+        try:
+            with self._transaction(conn, immediate=False):
+                self._inspect_schema_version(conn, allow_empty=False)
+                rows = conn.execute(
+                    "SELECT * FROM events ORDER BY scheduled_date DESC, event_id ASC"
+                ).fetchall()
+                return [
+                    EventRecord(
+                        event_id=r["event_id"],
+                        event_name=r["event_name"],
+                        scheduled_date=r["scheduled_date"],
+                        event_start_utc=r["event_start_utc"],
+                        event_source_ref=r["event_source_ref"],
+                        created_at_utc=r["created_at_utc"],
+                    )
+                    for r in rows
+                ]
         finally:
             conn.close()
 

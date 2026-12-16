@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -17,6 +18,45 @@ from src.config import MODELS_DIR
 RED, GOLD, STEEL, GRID = "#d7263d", "#f2b134", "#8a8f98", "#2a2d33"
 DISCLAIMER = "These probabilities are statistical model estimates, not guarantees."
 DEFAULT_A, DEFAULT_B = "Islam Makhachev", "Ilia Topuria"
+_LOCAL_LEDGER_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def _is_local_ledger_flag_enabled() -> bool:
+    """Explicit opt-in check via GIDIGBO_ENABLE_LOCAL_LEDGER without touching SQLite or disk."""
+    raw = os.environ.get("GIDIGBO_ENABLE_LOCAL_LEDGER", "")
+    return isinstance(raw, str) and raw.strip().lower() in _LOCAL_LEDGER_TRUE_VALUES
+
+
+LOCAL_LEDGER_ENABLED = _is_local_ledger_flag_enabled()
+LOCAL_LEDGER_CONFIG = None
+if LOCAL_LEDGER_ENABLED:
+    from src.local_ledger import resolve_local_ledger_config
+
+    LOCAL_LEDGER_CONFIG = resolve_local_ledger_config()
+    _prev_cfg_key = st.session_state.get("ledger_config_key")
+    if _prev_cfg_key is not None and _prev_cfg_key != LOCAL_LEDGER_CONFIG.config_key:
+        if st.session_state.pop("ledger_pending_preview", None) is not None:
+            _lvl = "error" if st.session_state.get("ledger_confirm_btn") else "warning"
+            st.session_state["ledger_notice"] = (
+                _lvl,
+                "Pending forecast preview was invalidated because local ledger configuration changed. "
+                "No forecasts were recorded. Please review a refreshed preview.",
+            )
+        st.session_state.pop("ledger_last_result", None)
+        st.session_state.pop("ledger_history_state", None)
+    st.session_state["ledger_config_key"] = LOCAL_LEDGER_CONFIG.config_key
+else:
+    for _lk in (
+        "ledger_config_key",
+        "ledger_pending_preview",
+        "ledger_last_result",
+        "ledger_notice",
+        "ledger_ui_state",
+        "ledger_history_state",
+    ):
+        st.session_state.pop(_lk, None)
+    if st.session_state.get("main_tabs") == "Forecast History":
+        st.session_state.pop("main_tabs", None)
 
 st.set_page_config(page_title="Fight Predictor", page_icon="🥊", layout="wide")
 
@@ -359,9 +399,17 @@ if clicked:
         except (ValueError, KeyError) as exc:
             st.error(str(exc))
 
-tab_predict, tab_card, tab_compare, tab_perf, tab_insights = st.tabs(
-    ["Predict", "Upcoming Card", "Fighter Comparison", "Model Performance", "Model Insights"],
-    key="main_tabs", on_change="rerun")
+if LOCAL_LEDGER_ENABLED:
+    tab_predict, tab_card, tab_history, tab_compare, tab_perf, tab_insights = st.tabs(
+        ["Predict", "Upcoming Card", "Forecast History", "Fighter Comparison", "Model Performance", "Model Insights"],
+        key="main_tabs", on_change="rerun",
+    )
+else:
+    tab_history = None
+    tab_predict, tab_card, tab_compare, tab_perf, tab_insights = st.tabs(
+        ["Predict", "Upcoming Card", "Fighter Comparison", "Model Performance", "Model Insights"],
+        key="main_tabs", on_change="rerun",
+    )
 
 
 # --------------------------------------------------------------------------- tab 1: predict
@@ -546,18 +594,19 @@ def _clear_identity_override(slot_key: str, widget_key: str) -> None:
     st.session_state[widget_key] = ""
 
 
-def card_predictions(
+def evaluate_card_predictions(
     card: pd.DataFrame,
     *,
     event_key: str = "",
     manual_overrides: dict[str, str] | None = None,
-) -> tuple[pd.DataFrame, list, list[str]]:
+) -> tuple[pd.DataFrame, list, list[str], list[dict | None]]:
     from src.identity import ResolutionStatus, resolve_card
 
     bouts, stale_keys = resolve_card(
         card, predictor.fighters, roster, event_key=event_key, manual_overrides=manual_overrides,
     )
     rows = []
+    raw_predictions: list[dict | None] = []
     for r, bout in zip(card.itertuples(), bouts):
         res_1, res_2 = bout.res_1, bout.res_2
         notes = []
@@ -593,6 +642,7 @@ def card_predictions(
         scheduled_rounds = 5 if five else 3
 
         if not bout.predictable:
+            p = None
             prob_a = float("nan")
             prob_b = float("nan")
             method_overall = None
@@ -626,6 +676,7 @@ def card_predictions(
                            if m else "—")
             ko_sub_dec = (" / ".join(f"{m['overall'][k]:.0%}" for k in METHOD_LABELS) if m else "—")
 
+        raw_predictions.append(p)
         card_note = str(r.notes).strip() if r.notes is not None and not pd.isna(r.notes) else ""
         rows.append({
             "segment": r.segment, "Weight class": r.weight_class,
@@ -644,7 +695,19 @@ def card_predictions(
             "predictable": bout.predictable, "block_reason": bout.block_reason,
             "method_overall": method_overall,
         })
-    return pd.DataFrame(rows), bouts, stale_keys
+    return pd.DataFrame(rows), bouts, stale_keys, raw_predictions
+
+
+def card_predictions(
+    card: pd.DataFrame,
+    *,
+    event_key: str = "",
+    manual_overrides: dict[str, str] | None = None,
+) -> tuple[pd.DataFrame, list, list[str]]:
+    preds, bouts, stale_keys, _ = evaluate_card_predictions(
+        card, event_key=event_key, manual_overrides=manual_overrides,
+    )
+    return preds, bouts, stale_keys
 
 
 def _open_bout(display_a: str, display_b: str, weight_class: str, scheduled_rounds: int, is_title: bool):
@@ -666,11 +729,759 @@ def _bout_open_label(row: pd.Series) -> str:
     return f"{f1} vs. {f2}"
 
 
+def _ledger_select_all(slot_keys: tuple[str, ...]) -> None:
+    """Select all non-conflicting recordable bouts by stable slot key (never commits to DB)."""
+    for sk in slot_keys:
+        st.session_state[f"ledger_sel_{sk}"] = True
+    st.session_state.pop("ledger_pending_preview", None)
+
+
+def _ledger_clear_selection(slot_keys: tuple[str, ...]) -> None:
+    """Clear all bout recording selections on the current card (never commits to DB)."""
+    for sk in slot_keys:
+        st.session_state[f"ledger_sel_{sk}"] = False
+    st.session_state.pop("ledger_pending_preview", None)
+
+
+def _fmt_method_summary(method_overall: dict[str, float] | None) -> str:
+    if method_overall is None:
+        return "— (not modelled)"
+    return " / ".join(f"{method_overall[k]:.1%}" for k in METHOD_LABELS)
+
+
+def _render_ledger_notice() -> None:
+    notice = st.session_state.get("ledger_notice")
+    if not notice:
+        return
+    level, message = notice
+    if level == "error":
+        st.error(message)
+    elif level == "warning":
+        st.warning(message)
+    elif level == "success":
+        st.success(message)
+    else:
+        st.info(message)
+
+
+def _render_ledger_lifecycle_banner(ledger_cfg, *, key_prefix: str):
+    """Inspect local ledger status without creating a DB; render explicit init/migration/error controls.
+
+    Returns ``(ledger, status)`` when the ledger path is configured, or ``(None, None)`` on config error.
+    """
+    import sqlite3
+    from src.forecast_ledger import LedgerError
+    from src.local_ledger import open_local_ledger
+
+    st.caption(
+        "Local-only SQLite forecast ledger (opt-in on this machine). Recording timestamps come from the "
+        "local system clock and are not intended for ephemeral hosted deployments."
+    )
+    if ledger_cfg.config_error:
+        st.error(ledger_cfg.config_error)
+        return None, None
+
+    path_label = f"`{ledger_cfg.db_path}`" + (" (configured via server environment)" if ledger_cfg.using_custom_path else " (default local path)")
+    st.caption(f"Ledger location (read-only): {path_label}")
+
+    ledger = open_local_ledger(ledger_cfg)
+    status = ledger.inspect_status()
+
+    if status.can_initialize:
+        st.info(
+            f"{status.message} Gidigbo never creates a forecast database automatically during startup, "
+            "navigation, or reruns."
+        )
+        if st.button(
+            "Initialize local forecast ledger",
+            key=f"ledger_init_{key_prefix}_btn",
+            type="primary",
+        ):
+            try:
+                version = ledger.initialize()
+            except (LedgerError, sqlite3.Error, OSError) as exc:
+                st.error(f"Could not initialize local forecast ledger: {exc}")
+            else:
+                st.session_state["ledger_notice"] = (
+                    "success",
+                    f"Initialized local forecast ledger (schema v{version}) at {ledger.db_path}.",
+                )
+                st.rerun()
+        return ledger, status
+
+    if status.can_migrate:
+        st.warning(
+            f"{status.message} Existing historical records are immutable and will be validated before "
+            "upgrading; if any record fails validation, migration rolls back without modifying the database."
+        )
+        if st.button(
+            f"Migrate local forecast ledger (v{status.schema_version} → v{status.target_schema_version})",
+            key=f"ledger_migrate_{key_prefix}_btn",
+            type="primary",
+        ):
+            try:
+                version = ledger.initialize()
+            except (LedgerError, sqlite3.Error, OSError) as exc:
+                st.error(f"Local forecast ledger migration failed (database preserved unchanged): {exc}")
+            else:
+                st.session_state["ledger_notice"] = (
+                    "success",
+                    f"Migrated local forecast ledger to schema v{version}.",
+                )
+                st.rerun()
+        return ledger, status
+
+    if not status.is_ready:
+        st.error(
+            f"{status.message} Gidigbo never silently recreates, resets, or deletes an existing ledger database."
+        )
+        return ledger, status
+
+    return ledger, status
+
+
+def _render_local_ledger_card_section(
+    ledger_cfg,
+    *,
+    card_snapshot,
+    unavailable_reason: str | None = None,
+) -> None:
+    """Render local forecast recording controls inside the Upcoming Card tab."""
+    import sqlite3
+    from src.forecast_ledger import (
+        EligibilityStatus,
+        ForecastValidationError,
+        LedgerError,
+        MatchupCohort,
+        ModelProvenanceError,
+        StaleRevisionConflictError,
+        format_exclusion_reasons,
+    )
+    from src.local_ledger import (
+        StalePreviewError,
+        build_recording_preview,
+        commit_recording_preview,
+        format_cohort_label,
+        validate_pending_preview,
+    )
+
+    st.divider()
+    st.markdown("##### Local forecast recording")
+
+    if card_snapshot is None and st.session_state.get("ledger_pending_preview") is not None:
+        st.session_state.pop("ledger_pending_preview", None)
+        reason_text = unavailable_reason or "the fight card is not currently loaded"
+        msg = (
+            f"Pending forecast preview was invalidated because {reason_text}. "
+            "No forecasts were recorded. Load a valid fight card and review a fresh preview."
+        )
+        if st.session_state.get("ledger_confirm_btn"):
+            st.error(msg)
+        else:
+            st.warning(msg)
+
+    _render_ledger_notice()
+    ledger, status = _render_ledger_lifecycle_banner(ledger_cfg, key_prefix="card")
+
+    if ledger is None or status is None or not status.is_ready:
+        if st.session_state.pop("ledger_pending_preview", None) is not None:
+            st.warning("Pending forecast preview was cleared because the local ledger is not ready.")
+        st.session_state["ledger_ui_state"] = {
+            "enabled": True,
+            "state": None if status is None else status.state.value,
+            "is_ready": False,
+            "has_pending_preview": False,
+            "snapshot_digest": None,
+        }
+        return
+
+    if card_snapshot is None:
+        st.caption("Load an upcoming event card above to select and record pre-event forecasts.")
+        st.session_state["ledger_ui_state"] = {
+            "enabled": True,
+            "state": status.state.value,
+            "is_ready": True,
+            "has_pending_preview": False,
+            "snapshot_digest": None,
+        }
+        return
+
+    # Distinction between predictable, recordable, expected prospectively eligible, cohort, and blocked.
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Predictable", len(card_snapshot.predictable_bouts))
+    m2.metric("Recordable", len(card_snapshot.recordable_bouts))
+    m3.metric("Expected eligible (preview)", card_snapshot.expected_prospective_eligible_count)
+    m4.metric("Unknown-external cohort", card_snapshot.unknown_external_count)
+    m5.metric("Blocked", len(card_snapshot.blocked_bouts))
+
+    if card_snapshot.provenance_error:
+        st.error(
+            f"Loaded predictor provenance is invalid or unavailable ({card_snapshot.provenance_error}). "
+            "Forecast recording is disabled until a valid model and dataset are loaded."
+        )
+
+    recordable_bouts = card_snapshot.recordable_bouts
+    if recordable_bouts:
+        c_all, c_clr, _ = st.columns([2, 2, 6])
+        with c_all:
+            st.button(
+                "Select all recordable",
+                key="ledger_select_all_btn",
+                width="stretch",
+                disabled=len(card_snapshot.non_conflicting_recordable_slot_keys) == 0,
+                on_click=_ledger_select_all,
+                args=(card_snapshot.non_conflicting_recordable_slot_keys,),
+            )
+        with c_clr:
+            st.button(
+                "Clear selection",
+                key="ledger_clear_sel_btn",
+                width="stretch",
+                on_click=_ledger_clear_selection,
+                args=(tuple(b.slot_key for b in recordable_bouts),),
+            )
+
+        if card_snapshot.conflicting_matchup_ids:
+            st.warning(
+                "This card contains multiple rows for the same matchup with conflicting details or corner "
+                "orientation. Select at most one row per matchup (excluded from 'Select all recordable')."
+            )
+
+        for bout in recordable_bouts:
+            assert bout.preview is not None
+            tags: list[str] = []
+            if bout.preview.matchup_cohort is MatchupCohort.UNKNOWN_EXTERNAL:
+                tags.append("Unknown-external cohort — separate from primary")
+            elif bout.preview.matchup_cohort is MatchupCohort.KNOWN_ZERO_HISTORY:
+                tags.append("Known UFCStats (0 prior fights)")
+            if bout.preview.expected_eligibility_status is EligibilityStatus.PROSPECTIVE_ELIGIBLE:
+                tags.append("Preview: expected eligible")
+            else:
+                tags.append("Preview: expected excluded")
+            if bout.has_conflicting_duplicate:
+                tags.append("Conflicting duplicate matchup on card")
+
+            chk_label = (
+                f"#{bout.card_position} · {bout.matchup_label} ({bout.context_label}) · "
+                f"{bout.preview.prob_a:.1%} / {bout.preview.prob_b:.1%} · "
+                + " · ".join(tags)
+            )
+            st.checkbox(chk_label, key=f"ledger_sel_{bout.slot_key}")
+    else:
+        st.info("No bouts on this card are currently recordable.")
+
+    selected_slot_keys = [
+        b.slot_key for b in recordable_bouts if bool(st.session_state.get(f"ledger_sel_{b.slot_key}", False))
+    ]
+
+    if card_snapshot.blocked_bouts:
+        st.markdown("**Blocked bouts (cannot be recorded)**")
+        blocked_df = pd.DataFrame([
+            {
+                "#": b.card_position,
+                "Matchup": b.matchup_label,
+                "Predictable": "Yes" if b.predictable else "No",
+                "Recordable": "Blocked",
+                "Explanation": b.block_reason or "Not recordable",
+            }
+            for b in card_snapshot.blocked_bouts
+        ])
+        st.dataframe(blocked_df, hide_index=True, width="stretch")
+
+    # Validate any existing pending preview against the CURRENT live card, selection, and config
+    # BEFORE allowing confirmation.
+    pending = st.session_state.get("ledger_pending_preview")
+    if pending is not None:
+        is_valid, stale_reasons = validate_pending_preview(
+            pending,
+            current_config=ledger_cfg,
+            current_snapshot=card_snapshot,
+            current_selected_slot_keys=selected_slot_keys,
+        )
+        if not is_valid:
+            st.session_state.pop("ledger_pending_preview", None)
+            pending = None
+            reason_summary = " ".join(stale_reasons)
+            msg = (
+                f"Pending forecast preview was invalidated ({reason_summary}) "
+                "No forecasts were recorded. Please review a refreshed preview."
+            )
+            if st.session_state.get("ledger_confirm_btn"):
+                st.error(msg)
+            else:
+                st.warning(msg)
+
+    preview_clicked = st.button(
+        "Preview forecast recording",
+        key="ledger_preview_btn",
+        type="primary",
+        disabled=(len(selected_slot_keys) == 0 or card_snapshot.provenance is None),
+    )
+    if preview_clicked:
+        st.session_state.pop("ledger_notice", None)
+        st.session_state.pop("ledger_last_result", None)
+        try:
+            pending = build_recording_preview(
+                snapshot=card_snapshot,
+                selected_slot_keys=selected_slot_keys,
+                ledger=ledger,
+                ledger_config=ledger_cfg,
+                predictor=predictor,
+            )
+        except (ForecastValidationError, ModelProvenanceError, LedgerError, sqlite3.Error, OSError) as exc:
+            st.session_state.pop("ledger_pending_preview", None)
+            pending = None
+            st.error(f"Could not prepare forecast recording preview: {exc}")
+        else:
+            st.session_state["ledger_pending_preview"] = pending
+
+    if pending is not None:
+        st.markdown("###### Forecast recording preview (confirmation required — nothing written yet)")
+        st.info(
+            f"Preview evaluated at `{pending.preview_generated_at_utc}`. Preview eligibility is **not "
+            "authoritative** — final UTC recording timestamps and prospective eligibility are determined "
+            "by the ledger inside the SQLite write transaction when you confirm."
+        )
+        st.caption(
+            f"Event: **{pending.event_name}** ({pending.scheduled_date}, source: `{pending.event_source_ref or 'name'}`, "
+            f"event_id: `{pending.event_id}`) · "
+            f"Model: `{pending.provenance.model_type}` v{pending.provenance.model_version} "
+            f"(fingerprint `{pending.provenance.model_artifact_fingerprint[:16]}…`) · "
+            f"Dataset: `{pending.provenance.data_source_commit[:12]}` "
+            f"(fights ≤ {pending.provenance.latest_historical_fight_date}, as_of {pending.provenance.predictor_as_of_date}) · "
+            f"Snapshot: `{pending.card_snapshot_digest[:12]}`"
+        )
+        st.caption(
+            f"Planned batch ({len(pending.items)} selected): "
+            f"{pending.expected_new_count} new · {pending.expected_revision_count} revision(s) · "
+            f"{pending.expected_duplicate_count} duplicate(s) · "
+            f"{pending.expected_prospective_eligible_count} expected eligible · "
+            f"{pending.expected_excluded_count} expected excluded · "
+            f"{pending.unknown_external_count} unknown-external cohort"
+        )
+
+        if pending.expected_excluded_count > 0:
+            excl_lines = [
+                f"- **{item.matchup_label}**: {format_exclusion_reasons(item.preview.expected_exclusion_reasons)}"
+                for item in pending.items
+                if item.preview.expected_eligibility_status is EligibilityStatus.EXCLUDED
+            ]
+            st.warning(
+                f"{pending.expected_excluded_count} selected forecast(s) are expected to be stored as "
+                "**excluded from prospective evaluation** (valid snapshot stored with exclusion status):\n"
+                + "\n".join(excl_lines)
+            )
+
+        if pending.unknown_external_count > 0:
+            st.info(
+                f"{pending.unknown_external_count} selected forecast(s) include fighter(s) absent from "
+                "UFCStats and will be recorded in the **unknown_external** cohort (kept separate from the "
+                "primary evaluation cohort)."
+            )
+
+        preview_rows = []
+        for item in pending.items:
+            pv = item.preview
+            ctx_txt = f"{pv.weight_class} · {pv.scheduled_rounds} rds" + (" · title" if pv.is_title else "")
+            preview_rows.append({
+                "Matchup": item.matchup_label,
+                "Fighter matching": f"A: {item.fighter_a_resolution_note} | B: {item.fighter_b_resolution_note}",
+                "Context": ctx_txt,
+                "Win probs (A / B)": f"{pv.prob_a:.1%} / {pv.prob_b:.1%}",
+                "Method (KO / Sub / Dec)": _fmt_method_summary(pv.method_overall),
+                "Cohort": format_cohort_label(pv.matchup_cohort),
+                "Cutoff (UTC)": f"{pv.eligibility_cutoff_utc} ({pv.eligibility_cutoff_source.value})",
+                "Expected eligibility (preview)": pv.expected_eligibility_status.value,
+                "Exclusion / warning": format_exclusion_reasons(pv.expected_exclusion_reasons) or "—",
+                "Expected ledger action": item.expected_action_label,
+            })
+        st.dataframe(pd.DataFrame(preview_rows), hide_index=True, width="stretch")
+
+        c_conf, c_canc, _ = st.columns([3, 2, 5])
+        with c_conf:
+            confirm_clicked = st.button(
+                "Confirm & record forecasts",
+                key="ledger_confirm_btn",
+                type="primary",
+                width="stretch",
+            )
+        with c_canc:
+            cancel_clicked = st.button(
+                "Cancel preview",
+                key="ledger_cancel_btn",
+                width="stretch",
+            )
+
+        if cancel_clicked:
+            st.session_state.pop("ledger_pending_preview", None)
+            st.session_state["ledger_notice"] = (
+                "info",
+                "Forecast recording cancelled. No records were written to the local ledger.",
+            )
+            st.rerun()
+
+        if confirm_clicked:
+            try:
+                summary = commit_recording_preview(
+                    pending,
+                    current_config=ledger_cfg,
+                    current_snapshot=card_snapshot,
+                    current_selected_slot_keys=selected_slot_keys,
+                    ledger=ledger,
+                    predictor=predictor,
+                )
+            except (StalePreviewError, StaleRevisionConflictError, ModelProvenanceError) as exc:
+                st.session_state.pop("ledger_pending_preview", None)
+                st.session_state["ledger_notice"] = (
+                    "error",
+                    f"Forecast recording rejected (no rows written): {exc}",
+                )
+                st.rerun()
+            except (LedgerError, sqlite3.Error, OSError) as exc:
+                st.session_state.pop("ledger_pending_preview", None)
+                st.session_state["ledger_notice"] = (
+                    "error",
+                    f"Forecast recording failed and rolled back cleanly (no rows written): {exc}",
+                )
+                st.rerun()
+            else:
+                st.session_state.pop("ledger_pending_preview", None)
+                st.session_state.pop("ledger_notice", None)
+                st.session_state["ledger_last_result"] = summary
+                st.rerun()
+
+    last_result = st.session_state.get("ledger_last_result")
+    if last_result is not None and last_result.ledger_config_key == ledger_cfg.config_key:
+        st.markdown("###### Last recorded batch (persisted)")
+        ts_note = f" at `{last_result.batch_recorded_at_utc}`" if last_result.batch_recorded_at_utc else " (all deduplicated)"
+        st.success(
+            f"Recorded for **{last_result.event_name}** ({last_result.scheduled_date}){ts_note}: "
+            f"**{last_result.new_forecast_count}** new · "
+            f"**{last_result.revision_count}** revision(s) · "
+            f"**{last_result.deduplicated_count}** deduplicated · "
+            f"**{last_result.prospective_eligible_count}** prospectively eligible · "
+            f"**{last_result.excluded_count}** excluded · "
+            f"**{last_result.unknown_external_count}** unknown-external cohort · "
+            f"**{last_result.blocked_count}** blocked · "
+            f"**{last_result.unselected_recordable_count}** unselected."
+        )
+        if last_result.eligibility_changes:
+            st.warning(
+                "Final persisted eligibility differed from preview:\n"
+                + "\n".join(f"- {msg}" for msg in last_result.eligibility_changes)
+            )
+        persisted_rows = []
+        for out in last_result.outcomes:
+            wr = out.write_result
+            rec = wr.record
+            if wr.deduplicated:
+                action_str = f"Deduplicated (rev {rec.revision_number})"
+            elif rec.revision_number == 1:
+                action_str = "New (rev 1)"
+            else:
+                action_str = f"Revision (rev {rec.revision_number})"
+            persisted_rows.append({
+                "Recorded (UTC)": rec.recorded_at_utc,
+                "Matchup": f"{rec.fighter_a_name} vs. {rec.fighter_b_name}",
+                "Result": action_str,
+                "Eligibility": rec.eligibility_status.value,
+                "Exclusion explanation": format_exclusion_reasons(rec.exclusion_reasons) or "—",
+                "Cohort": format_cohort_label(rec.matchup_cohort),
+                "Forecast ID": rec.forecast_id,
+                "Matchup ID": rec.matchup_id,
+            })
+        st.dataframe(pd.DataFrame(persisted_rows), hide_index=True, width="stretch")
+
+    st.session_state["ledger_ui_state"] = {
+        "enabled": True,
+        "state": status.state.value,
+        "is_ready": True,
+        "has_pending_preview": pending is not None,
+        "snapshot_digest": card_snapshot.snapshot_digest,
+        "recordable_slot_keys": [b.slot_key for b in recordable_bouts],
+        "blocked_count": len(card_snapshot.blocked_bouts),
+        "selected_slot_keys": list(selected_slot_keys),
+    }
+
+
+def _render_local_ledger_history_tab(ledger_cfg) -> None:
+    """Render the local-only, read-only Forecast History tab."""
+    import math
+    import sqlite3
+    from src.forecast_ledger import (
+        EligibilityStatus,
+        LedgerError,
+        MatchupCohort,
+        format_exclusion_reasons,
+    )
+    from src.local_ledger import format_cohort_label
+
+    st.markdown("#### Forecast history (local read-only)")
+    ledger, status = _render_ledger_lifecycle_banner(ledger_cfg, key_prefix="hist")
+
+    if ledger is None or status is None or not status.is_ready:
+        st.session_state["ledger_history_state"] = {
+            "is_ready": False,
+            "total_ledger_forecasts": 0,
+            "total_matching": 0,
+            "visible_forecast_ids": [],
+        }
+        return
+
+    try:
+        events_list = ledger.list_events()
+    except (LedgerError, sqlite3.Error, OSError) as exc:
+        st.error(f"Could not read local forecast history: {exc}")
+        return
+
+    event_options = ["__all__"] + [ev.event_id for ev in events_list]
+    event_labels = {
+        "__all__": "All events",
+        **{ev.event_id: f"{ev.event_name} · {ev.scheduled_date}" for ev in events_list},
+    }
+    if st.session_state.get("hist_event") not in event_options:
+        st.session_state["hist_event"] = "__all__"
+
+    c1, c2, c3 = st.columns([3, 3, 2])
+    with c1:
+        sel_event = st.selectbox("Filter by event", event_options, key="hist_event", format_func=event_labels.get)
+    with c2:
+        fighter_q = st.text_input(
+            "Filter by fighter",
+            key="hist_fighter",
+            placeholder="Fighter name or ID",
+        )
+    with c3:
+        elig_labels = {
+            "all": "All eligibility",
+            EligibilityStatus.PROSPECTIVE_ELIGIBLE.value: "Prospectively eligible",
+            EligibilityStatus.EXCLUDED.value: "Excluded",
+        }
+        sel_elig = st.selectbox("Eligibility", list(elig_labels), key="hist_eligibility", format_func=elig_labels.get)
+
+    c4, c5, c6, c7 = st.columns([3, 3, 2, 2])
+    with c4:
+        cohort_labels = {
+            "all": "All cohorts",
+            MatchupCohort.KNOWN_WITH_HISTORY.value: format_cohort_label(MatchupCohort.KNOWN_WITH_HISTORY),
+            MatchupCohort.KNOWN_ZERO_HISTORY.value: format_cohort_label(MatchupCohort.KNOWN_ZERO_HISTORY),
+            MatchupCohort.UNKNOWN_EXTERNAL.value: format_cohort_label(MatchupCohort.UNKNOWN_EXTERNAL),
+        }
+        sel_cohort = st.selectbox("Cohort", list(cohort_labels), key="hist_cohort", format_func=cohort_labels.get)
+    with c5:
+        rev_labels = {
+            "all": "All revisions (full history)",
+            "current": "Current revisions only",
+            "superseded": "Superseded revisions only",
+        }
+        sel_rev_scope = st.selectbox("Revisions", list(rev_labels), key="hist_revision_scope", format_func=rev_labels.get)
+    with c6:
+        page_size = st.selectbox("Rows per page", [25, 50, 100], key="hist_page_size")
+
+    current_only = True if sel_rev_scope == "current" else (False if sel_rev_scope == "superseded" else None)
+    ev_filter = None if sel_event == "__all__" else sel_event
+    elig_filter = None if sel_elig == "all" else sel_elig
+    cohort_filter = None if sel_cohort == "all" else sel_cohort
+
+    requested_page = int(st.session_state.get("hist_page") or 1)
+    if requested_page < 1:
+        requested_page = 1
+
+    try:
+        page = ledger.query_forecast_history(
+            event_id=ev_filter,
+            fighter_query=fighter_q or None,
+            eligibility_status=elig_filter,
+            matchup_cohort=cohort_filter,
+            current_only=current_only,
+            limit=int(page_size),
+            offset=(requested_page - 1) * int(page_size),
+        )
+        total_pages = max(1, math.ceil(page.total_count / int(page_size))) if page.total_count else 1
+        if requested_page > total_pages:
+            requested_page = 1
+            st.session_state["hist_page"] = 1
+            page = ledger.query_forecast_history(
+                event_id=ev_filter,
+                fighter_query=fighter_q or None,
+                eligibility_status=elig_filter,
+                matchup_cohort=cohort_filter,
+                current_only=current_only,
+                limit=int(page_size),
+                offset=0,
+            )
+    except (LedgerError, sqlite3.Error, OSError) as exc:
+        st.error(f"Could not query local forecast history: {exc}")
+        return
+
+    with c7:
+        page_choices = list(range(1, total_pages + 1))
+        if st.session_state.get("hist_page") not in page_choices:
+            st.session_state["hist_page"] = 1
+        cur_page = st.selectbox("Page", page_choices, key="hist_page", format_func=lambda p: f"Page {p} of {total_pages}")
+
+    if cur_page != requested_page:
+        page = ledger.query_forecast_history(
+            event_id=ev_filter,
+            fighter_query=fighter_q or None,
+            eligibility_status=elig_filter,
+            matchup_cohort=cohort_filter,
+            current_only=current_only,
+            limit=int(page_size),
+            offset=(int(cur_page) - 1) * int(page_size),
+        )
+
+    st.session_state["ledger_history_state"] = {
+        "is_ready": True,
+        "total_ledger_forecasts": page.total_ledger_forecasts,
+        "total_matching": page.total_count,
+        "page": int(cur_page),
+        "total_pages": total_pages,
+        "visible_forecast_ids": [e.record.forecast_id for e in page.entries],
+        "visible_revisions": [
+            {
+                "forecast_id": e.record.forecast_id,
+                "matchup_id": e.record.matchup_id,
+                "revision_number": e.record.revision_number,
+                "is_current_revision": e.is_current_revision,
+                "latest_revision_number": e.latest_revision_number,
+                "recorded_at_utc": e.record.recorded_at_utc,
+                "eligibility_status": e.record.eligibility_status.value,
+                "matchup_cohort": e.record.matchup_cohort.value,
+            }
+            for e in page.entries
+        ],
+    }
+
+    if page.total_ledger_forecasts == 0:
+        st.info(
+            "No forecasts have been recorded in this local ledger yet. "
+            "Use the **Upcoming Card** tab to preview and record forecasts."
+        )
+        return
+
+    if page.total_count == 0:
+        st.info(f"No forecast records match the current filters ({page.total_ledger_forecasts} total in ledger).")
+        return
+
+    start_idx = page.offset + 1
+    end_idx = page.offset + len(page.entries)
+    st.caption(
+        f"Showing {start_idx}–{end_idx} of {page.total_count} matching forecast record(s) "
+        f"({page.total_ledger_forecasts} total in ledger) · read-only historical snapshots preserved verbatim."
+    )
+
+    hist_rows = []
+    for entry in page.entries:
+        rec = entry.record
+        rev_status = (
+            f"rev {rec.revision_number} · Current"
+            if entry.is_current_revision
+            else f"rev {rec.revision_number} · Superseded (latest rev {entry.latest_revision_number})"
+        )
+        ctx_txt = f"{rec.weight_class} · {rec.scheduled_rounds} rds" + (" · title" if rec.is_title else "")
+        hist_rows.append({
+            "Recorded (UTC)": rec.recorded_at_utc,
+            "Event": rec.event_name,
+            "Scheduled date": rec.scheduled_date,
+            "Matchup": f"{rec.fighter_a_name} vs. {rec.fighter_b_name}",
+            "Orientation": rec.original_orientation.value,
+            "Revision": rev_status,
+            "P(A)": f"{rec.prob_a:.1%}",
+            "P(B)": f"{rec.prob_b:.1%}",
+            "Method (KO/Sub/Dec)": _fmt_method_summary(rec.method_overall),
+            "Context": ctx_txt,
+            "Cohort": format_cohort_label(rec.matchup_cohort),
+            "Eligibility": rec.eligibility_status.value,
+            "Exclusion explanation": format_exclusion_reasons(rec.exclusion_reasons) or "—",
+            "Model": f"{rec.model_type} · {rec.model_artifact_fingerprint[:12]}",
+            "Dataset": f"{rec.data_source_commit[:10]} (≤ {rec.latest_historical_fight_date})",
+            "Forecast ID": rec.forecast_id,
+        })
+    st.dataframe(pd.DataFrame(hist_rows), hide_index=True, width="stretch")
+
+    # Read-only detailed snapshot and revision-chain inspector for one visible record.
+    inspect_ids = [e.record.forecast_id for e in page.entries]
+    inspect_map = {e.record.forecast_id: e for e in page.entries}
+    if st.session_state.get("hist_inspect_forecast") not in inspect_map:
+        st.session_state["hist_inspect_forecast"] = inspect_ids[0]
+
+    def _inspect_label(fid: str) -> str:
+        e = inspect_map[fid]
+        r = e.record
+        state_lbl = "Current" if e.is_current_revision else "Superseded"
+        return f"{r.fighter_a_name} vs. {r.fighter_b_name} · rev {r.revision_number} ({state_lbl}) · {r.recorded_at_utc}"
+
+    selected_fid = st.selectbox(
+        "Inspect stored forecast snapshot",
+        inspect_ids,
+        key="hist_inspect_forecast",
+        format_func=_inspect_label,
+    )
+    sel_entry = inspect_map[selected_fid]
+    rec = sel_entry.record
+
+    st.markdown(
+        f"**Snapshot `{rec.forecast_id}`** · Matchup `{rec.matchup_id}` · "
+        f"Revision **{rec.revision_number}** ({'Current' if sel_entry.is_current_revision else 'Superseded'}) · "
+        f"Recorded `{rec.recorded_at_utc}`"
+    )
+    st.caption(
+        f"Event `{rec.event_id}` ({rec.event_name}, {rec.scheduled_date}, source `{rec.event_source_ref or 'name'}`) · "
+        f"Orientation `{rec.original_orientation.value}` · "
+        f"Fighter A: `{rec.fighter_a_id}` ({rec.fighter_a_resolution_status.value}, {rec.fighter_a_prior_fights} prior fights, {rec.fighter_a_history_cohort.value}) · "
+        f"Fighter B: `{rec.fighter_b_id}` ({rec.fighter_b_resolution_status.value}, {rec.fighter_b_prior_fights} prior fights, {rec.fighter_b_history_cohort.value})"
+    )
+    st.caption(
+        f"Exact stored probabilities: P(A)={rec.prob_a!r}, P(B)={rec.prob_b!r} · "
+        f"Method overall={rec.method_overall!r} · "
+        f"Rounds distance={rec.round_distance_prob!r}, by_round={rec.round_probs!r}"
+    )
+    st.caption(
+        f"Provenance: model `{rec.model_type}` v{rec.model_version}, "
+        f"fingerprint `{rec.model_artifact_fingerprint}`, "
+        f"dataset commit `{rec.data_source_commit}`, "
+        f"latest historical fight `{rec.latest_historical_fight_date}`, "
+        f"predictor as-of `{rec.predictor_as_of_date}`, "
+        f"trained_at_utc `{rec.model_trained_at_utc}`, "
+        f"app_git_revision `{rec.app_git_revision}`"
+    )
+    st.caption(
+        f"Eligibility: `{rec.eligibility_status.value}` · "
+        f"cutoff `{rec.eligibility_cutoff_utc}` ({rec.eligibility_cutoff_source.value}) · "
+        f"historical_replay={rec.is_historical_replay} · "
+        f"exclusion={format_exclusion_reasons(rec.exclusion_reasons) or 'none'}"
+    )
+
+    chain = ledger.get_matchup_forecasts(rec.matchup_id)
+    if len(chain) > 1:
+        st.markdown("**Full matchup revision chain**")
+        latest_rev = chain[-1].revision_number
+        chain_df = pd.DataFrame([
+            {
+                "Revision": f"rev {c.revision_number} ({'Current' if c.revision_number == latest_rev else 'Superseded'})",
+                "Recorded (UTC)": c.recorded_at_utc,
+                "Matchup": f"{c.fighter_a_name} vs. {c.fighter_b_name}",
+                "Orientation": c.original_orientation.value,
+                "Context": f"{c.weight_class} · {c.scheduled_rounds} rds" + (" · title" if c.is_title else ""),
+                "P(A) / P(B)": f"{c.prob_a:.6f} / {c.prob_b:.6f}",
+                "Eligibility": c.eligibility_status.value,
+                "Supersedes": c.supersedes_forecast_id or "— (root)",
+                "Forecast ID": c.forecast_id,
+            }
+            for c in chain
+        ])
+        st.dataframe(chain_df, hide_index=True, width="stretch")
+
+
 with tab_card:
     st.markdown("#### Upcoming card")
     st.caption("Scheduled events and bouts come from Wikipedia, fetched only when you ask, and cached "
                "for an hour. Cards change often, so check official sources before relying on them.")
+    _card_snapshot = None
+    _card_unavailable_reason: str | None = None
     if not st.session_state.get("upcoming_on"):
+        _card_unavailable_reason = "upcoming events have not been loaded"
         st.button("Load upcoming events", icon=":material/event:", type="primary",
                   on_click=lambda: st.session_state.update(upcoming_on=True))
     else:
@@ -678,8 +1489,10 @@ with tab_card:
             events = cached_events()
         except Exception as exc:  # network down, API change, ...
             events = None
+            _card_unavailable_reason = f"scheduled events failed to load ({exc})"
             st.error(f"Could not fetch scheduled events from Wikipedia ({exc}).")
         if events is not None and events.empty:
+            _card_unavailable_reason = "no scheduled events were returned"
             st.info("No scheduled events found.")
         elif events is not None:
             if st.session_state.get("card_event") not in range(len(events)):
@@ -692,26 +1505,46 @@ with tab_card:
                 if st.button("Refresh", icon=":material/refresh:", width="stretch"):
                     cached_events.clear()
                     cached_card.clear()
+                    if st.session_state.pop("ledger_pending_preview", None) is not None:
+                        st.session_state["ledger_notice"] = (
+                            "warning",
+                            "Pending forecast preview was cleared because the fight card was refreshed. "
+                            "Review a refreshed preview before recording.",
+                        )
                     st.rerun()
             event = events.iloc[ev_i]
             try:
                 card = cached_card(event.page)
             except Exception as exc:
                 card = None
+                _card_unavailable_reason = f"the fight card for {event.event} failed to load ({exc})"
                 st.error(f"Could not fetch the fight card for {event.event} ({exc}).")
             if card is not None and card.empty:
+                _card_unavailable_reason = f"no bouts are currently listed for {event.event}"
                 st.info("No bouts announced on Wikipedia for this event yet.")
             elif card is not None:
                 from src.identity import ResolutionStatus, make_event_key
 
                 event_key = make_event_key(event.page, event.event, event.date)
                 overrides = st.session_state.setdefault("card_identity_overrides", {})
-                preds, bouts, stale_keys = card_predictions(
+                preds, bouts, stale_keys, raw_predictions = evaluate_card_predictions(
                     card, event_key=event_key, manual_overrides=overrides,
                 )
                 for sk in stale_keys:
                     overrides.pop(sk, None)
                     st.session_state[f"id_pick_{sk}"] = ""
+
+                if LOCAL_LEDGER_ENABLED and LOCAL_LEDGER_CONFIG is not None:
+                    from src.local_ledger import build_card_forecast_snapshot, build_event_ref
+
+                    _card_snapshot = build_card_forecast_snapshot(
+                        event_key=event_key,
+                        event_ref=build_event_ref(event.event, event.date, event.page),
+                        preds_df=preds,
+                        bouts=bouts,
+                        raw_predictions=raw_predictions,
+                        predictor=predictor,
+                    )
 
                 st.session_state["card_state"] = {
                     "event_key": event_key,
@@ -869,6 +1702,18 @@ with tab_card:
                             "necessarily confirmed UFC debutants. Bouts with ambiguous or invalid identities are "
                             "held until resolved.</p>",
                             unsafe_allow_html=True)
+
+    if LOCAL_LEDGER_ENABLED and LOCAL_LEDGER_CONFIG is not None:
+        _render_local_ledger_card_section(
+            LOCAL_LEDGER_CONFIG,
+            card_snapshot=_card_snapshot,
+            unavailable_reason=_card_unavailable_reason,
+        )
+
+
+if LOCAL_LEDGER_ENABLED and tab_history is not None and LOCAL_LEDGER_CONFIG is not None:
+    with tab_history:
+        _render_local_ledger_history_tab(LOCAL_LEDGER_CONFIG)
 
 
 # --------------------------------------------------------------------------- tab 2: comparison
