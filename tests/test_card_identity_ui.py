@@ -529,3 +529,114 @@ def test_wikipedia_parsed_card_withholds_placeholders_while_preserving_unknown_k
     open_opts = list(at.selectbox(key="card_bout").options)
     assert len(open_opts) == 2
     assert not any(tok in opt for opt in open_opts for tok in ("TBD", "T.B.A.", "To be confirmed"))
+
+
+# ------------------------------------------------------------------ 15: Carlos Diego Ferreira curated upcoming alias UI integration
+WIKI_FERREIRA_CARD = """==Fight card==
+{{MMAevent}}
+{{MMAevent card|Main card}}
+{{MMAevent bout
+|Featherweight
+|[[Yair Rodríguez]]
+|vs.
+|[[Steve Garcia]]
+|
+|
+|
+|
+}}
+{{MMAevent bout
+|Lightweight
+|[[Carlos Diego Ferreira]]
+|vs.
+|[[MarQuel Mederos]]
+|
+|
+|
+|
+}}
+{{MMAevent card|Preliminary card|header=no}}
+{{MMAevent bout
+|Lightweight
+|Zzyzx Notarealfighter
+|vs.
+|[[Andre Fili]]
+|
+|
+|
+|
+}}
+{{MMAevent end|notes=yes}}
+"""
+
+
+def test_upcoming_card_carlos_diego_ferreira_alias_resolution_and_predict_handoff(launch_card, predictor):
+    """Offline Wikipedia card -> Streamlit Upcoming Card -> Predict tab integration for Ferreira alias."""
+    from src.upcoming import parse_fight_card
+
+    diego_id = predictor.resolve("Diego Ferreira")
+    mederos_id = predictor.resolve("MarQuel Mederos")
+    diego_prior = int(predictor.profile_row(diego_id)["n_fights"].iloc[0])
+    mederos_prior = int(predictor.profile_row(mederos_id)["n_fights"].iloc[0])
+    assert diego_prior > 0 and mederos_prior > 0
+
+    parsed_card = parse_fight_card(WIKI_FERREIRA_CARD)
+    assert len(parsed_card) == 3
+    events = pd.DataFrame([
+        {
+            "event": "UFC Fight Night: Rodríguez vs. Garcia",
+            "page": "UFC_Fight_Night:_Rodríguez_vs._Garcia",
+            "date": dt.date(2027, 1, 16),
+        }
+    ])
+    at = launch_card(events, {"UFC_Fight_Night:_Rodríguez_vs._Garcia": parsed_card})
+
+    # Bout 1: Carlos Diego Ferreira vs. MarQuel Mederos (Lightweight, 3 rds, non-title)
+    b1 = bout_state(at, 1)
+    assert b1["predictable"] is True
+    assert b1["status_1"] == "alias"
+    assert b1["status_2"] == "exact"
+    assert b1["id_1"] == diego_id
+    assert b1["id_2"] == mederos_id
+    assert b1["display_1"] == "Diego Ferreira"
+    assert b1["display_2"] == "MarQuel Mederos"
+    assert (b1["weight_class"], b1["scheduled_rounds"], b1["is_title"]) == ("Lightweight", 3, False)
+
+    rows = card_df(at)
+    assert rows.loc[1, "Bout"] == "Lightweight · 3 rds"
+    assert "matched via alias (Diego Ferreira)" in rows.loc[1, "Notes"]
+    assert "not in ufcstats" not in rows.loc[1, "Notes"].lower()
+
+    # Full-precision equality against direct Predictor.predict_ids using roster IDs
+    exp = predictor.predict_ids(
+        diego_id, mederos_id, weight_class="Lightweight", scheduled_rounds=3, is_title=False,
+    )
+    neutral = predictor.predict_ids(
+        "new_carlosdiegoferreira", mederos_id, weight_class="Lightweight", scheduled_rounds=3, is_title=False,
+    )
+    assert b1["prob_a"] == exp["prob_a"]
+    assert b1["prob_b"] == exp["prob_b"]
+    assert b1["prob_a"] != neutral["prob_a"]
+    assert b1["method_overall"] == exp["method"]["overall"]
+    assert rows.loc[1, "F1 win"] == exp["prob_a"]
+    assert rows.loc[1, "F2 win"] == exp["prob_b"]
+
+    # Genuine unknown fighter on bout 2 remains unknown external
+    b2 = bout_state(at, 2)
+    assert b2["status_1"] == "unknown"
+    assert b2["id_1"] == "new_zzyzxnotarealfighter"
+
+    # Opening the Ferreira bout in Predict tab preserves historical IDs, prior fights, and 3-rd Lightweight context
+    at.selectbox(key="card_bout").select(1).run()
+    click(at, "Open in Predict tab")
+    res = at.session_state["result"]
+    assert res["fighter_a"]["fighter_id"] == diego_id
+    assert res["fighter_b"]["fighter_id"] == mederos_id
+    assert res["fighter_a"]["n_fights"] == diego_prior
+    assert res["fighter_b"]["n_fights"] == mederos_prior
+    ctx = res["method"]["context"]
+    assert (ctx["weight_class"], ctx["scheduled_rounds"], ctx["is_title"]) == ("Lightweight", 3, False)
+    assert res["prob_a"] == exp["prob_a"]
+    assert res["prob_b"] == exp["prob_b"]
+    assert res["method"]["overall"] == exp["method"]["overall"]
+    assert len(res["method"]["rounds"]["by_round"]) == 3

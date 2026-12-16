@@ -724,3 +724,260 @@ def test_real_dataset_all_duplicate_groups_are_order_independent(predictor):
             b = resolve_fighter(name, wc, f_rev, r_rev)
             assert a == b, (name, wc)
             assert match_fighter(name, wc, f_fwd, r_fwd) == match_fighter(name, wc, f_rev, r_rev)
+
+
+# ------------------------------------------------------------------ upcoming curated alias regressions (Ferreira)
+def _ferreira_synthetic_fixtures():
+    fighters = make_synthetic_fighters([
+        {"fighter_id": "f_diego_ferreira", "name": "Diego Ferreira", "tott_weight_lbs": 155.0},
+        {"fighter_id": "f_cezar_ferreira", "name": "Cezar Ferreira", "tott_weight_lbs": 185.0},
+        {"fighter_id": "f_brunno_ferreira", "name": "Brunno Ferreira", "tott_weight_lbs": 185.0},
+        {"fighter_id": "f_alexandre_ferreira", "name": "Alexandre Ferreira", "tott_weight_lbs": 205.0},
+        # Known zero-history Ferreira (in fighters table, absent from active roster)
+        {"fighter_id": "f_erisson_ferreira", "name": "Erisson Ferreira", "tott_weight_lbs": 125.0},
+        {"fighter_id": "f_marquel_mederos", "name": "MarQuel Mederos", "tott_weight_lbs": 155.0},
+    ])
+    roster = make_synthetic_roster([
+        {"fighter_id": "f_diego_ferreira", "name": "Diego Ferreira", "last_weight_class": "Lightweight",
+         "n_fights": 18, "last_fight": "2026-08-08", "display_name": "Diego Ferreira"},
+        {"fighter_id": "f_cezar_ferreira", "name": "Cezar Ferreira", "last_weight_class": "Middleweight",
+         "n_fights": 15, "last_fight": "2019-07-13", "display_name": "Cezar Ferreira"},
+        {"fighter_id": "f_brunno_ferreira", "name": "Brunno Ferreira", "last_weight_class": "Middleweight",
+         "n_fights": 11, "last_fight": "2026-09-19", "display_name": "Brunno Ferreira"},
+        {"fighter_id": "f_alexandre_ferreira", "name": "Alexandre Ferreira", "last_weight_class": "Light Heavyweight",
+         "n_fights": 1, "last_fight": "2010-11-13", "display_name": "Alexandre Ferreira"},
+        {"fighter_id": "f_marquel_mederos", "name": "MarQuel Mederos", "last_weight_class": "Lightweight",
+         "n_fights": 5, "last_fight": "2026-06-01", "display_name": "MarQuel Mederos"},
+    ])
+    return fighters, roster
+
+
+def test_upcoming_alias_stays_in_identity_layer_not_build_dataset():
+    """Curated upcoming aliases must not alter historical build_dataset.NAME_ALIASES."""
+    from src.build_dataset import NAME_ALIASES
+    from src.identity import DEFAULT_NAME_ALIASES, UPCOMING_NAME_ALIASES
+
+    assert "Carlos Diego Ferreira" not in NAME_ALIASES
+    assert UPCOMING_NAME_ALIASES["Carlos Diego Ferreira"] == "Diego Ferreira"
+    assert DEFAULT_NAME_ALIASES["Carlos Diego Ferreira"] == "Diego Ferreira"
+    for k, v in NAME_ALIASES.items():
+        assert DEFAULT_NAME_ALIASES[k] == v
+
+
+@pytest.mark.parametrize("variant", [
+    "Carlos Diego Ferreira",
+    "carlos diego ferreira",
+    "CARLOS DIEGO FERREIRA",
+    "  Carlos   Diego   Ferreira  ",
+    "Carlos-Diego Ferreira",
+    "Carlos Diego Ferreira.",
+    "Cárlos Diégo Ferreira",
+])
+def test_carlos_diego_ferreira_alias_and_variants_synthetic(variant):
+    fighters, roster = _ferreira_synthetic_fixtures()
+    res = resolve_fighter(variant, "Lightweight", fighters, roster)
+    assert res.status is ResolutionStatus.ALIAS
+    assert res.fighter_id == "f_diego_ferreira"
+    assert res.prediction_fighter_id == "f_diego_ferreira"
+    assert res.display_name == "Diego Ferreira"
+    assert res.match_route == "alias"
+    assert "alias_match:Carlos Diego Ferreira->Diego Ferreira" in res.evidence
+    assert "alias" in res.reason.lower() and "Diego Ferreira" in res.reason
+    assert res.resolved_candidate is not None
+    assert res.resolved_candidate.n_fights == 18
+    assert match_fighter(variant, "Lightweight", fighters, roster) == ("f_diego_ferreira", "matched")
+
+
+@pytest.mark.parametrize("exact_name", [
+    "Diego Ferreira",
+    "diego ferreira",
+    "  Diego   Ferreira ",
+])
+def test_diego_ferreira_exact_matching_preserved(exact_name):
+    fighters, roster = _ferreira_synthetic_fixtures()
+    res = resolve_fighter(exact_name, "Lightweight", fighters, roster)
+    assert res.status is ResolutionStatus.EXACT
+    assert res.fighter_id == "f_diego_ferreira"
+    assert res.match_route == "exact"
+    assert "exact_name_match" in res.evidence
+    assert match_fighter(exact_name, "Lightweight", fighters, roster) == ("f_diego_ferreira", "matched")
+
+
+@pytest.mark.parametrize("unknown_name", [
+    "Carlos Ferreira",
+    "Marcos Diego Ferreira",
+    "Paulo Ferreira",
+    "Diego Carlos Ferreira",
+    "Carlos Diego Silva",
+    "Carlos Diego Ferreira Jr.",
+    "Zzyzx Notarealfighter",
+])
+def test_unrelated_unknown_and_similar_ferreira_names_remain_unknown(unknown_name):
+    """No fuzzy matching or general first-name stripping: unrelated names stay unknown."""
+    fighters, roster = _ferreira_synthetic_fixtures()
+    res = resolve_fighter(unknown_name, "Lightweight", fighters, roster)
+    assert res.status is ResolutionStatus.UNKNOWN
+    assert res.fighter_id is None
+    assert res.prediction_fighter_id == f"new_{normalize_name(unknown_name)}"
+    assert res.is_unknown_external
+    assert res.candidates == ()
+
+
+def test_unrelated_ferreira_fighters_remain_distinct_synthetic():
+    fighters, roster = _ferreira_synthetic_fixtures()
+    expected = [
+        ("Cezar Ferreira", "Middleweight", "f_cezar_ferreira", False),
+        ("Brunno Ferreira", "Middleweight", "f_brunno_ferreira", False),
+        ("Alexandre Ferreira", "Light Heavyweight", "f_alexandre_ferreira", False),
+        ("Erisson Ferreira", "Flyweight", "f_erisson_ferreira", True),
+    ]
+    for name, wc, exp_id, exp_zero in expected:
+        res = resolve_fighter(name, wc, fighters, roster)
+        assert res.status is ResolutionStatus.EXACT
+        assert res.fighter_id == exp_id
+        assert res.is_known_zero_history is exp_zero
+
+
+def test_exact_roster_name_takes_precedence_over_curated_alias():
+    """If a literal 'Carlos Diego Ferreira' exists in fighters, exact matching wins over the alias."""
+    base_f, base_r = _ferreira_synthetic_fixtures()
+    fighters = pd.concat([
+        base_f,
+        make_synthetic_fighters([
+            {"fighter_id": "f_literal_cdf", "name": "Carlos Diego Ferreira", "tott_weight_lbs": 170.0},
+        ]),
+    ], ignore_index=True)
+    roster = pd.concat([
+        base_r,
+        make_synthetic_roster([
+            {"fighter_id": "f_literal_cdf", "name": "Carlos Diego Ferreira", "last_weight_class": "Welterweight",
+             "n_fights": 2, "last_fight": "2026-01-01", "display_name": "Carlos Diego Ferreira"},
+        ]),
+    ], ignore_index=True)
+
+    res = resolve_fighter("Carlos Diego Ferreira", "Lightweight", fighters, roster)
+    assert res.status is ResolutionStatus.EXACT
+    assert res.fighter_id == "f_literal_cdf"
+    assert res.match_route == "exact"
+    assert "exact_name_match" in res.evidence
+
+    # Diego Ferreira still resolves cleanly to its own ID.
+    res_df = resolve_fighter("Diego Ferreira", "Lightweight", fighters, roster)
+    assert res_df.status is ResolutionStatus.EXACT
+    assert res_df.fighter_id == "f_diego_ferreira"
+
+
+def test_ambiguous_alias_target_handled_safely_and_order_independently():
+    """If an alias target matches multiple fighters, conservative disambiguation applies."""
+    # Two same-division Diego Ferreiras -> must remain AMBIGUOUS regardless of row order.
+    same_div_f = make_synthetic_fighters([
+        {"fighter_id": "f_df_1", "name": "Diego Ferreira", "tott_weight_lbs": 155.0},
+        {"fighter_id": "f_df_2", "name": "Diego Ferreira", "tott_weight_lbs": 155.0},
+    ])
+    same_div_r = make_synthetic_roster([
+        {"fighter_id": "f_df_1", "name": "Diego Ferreira", "last_weight_class": "Lightweight",
+         "n_fights": 18, "last_fight": "2026-08-08", "display_name": "Diego Ferreira (Lightweight, last 2026)"},
+        {"fighter_id": "f_df_2", "name": "Diego Ferreira", "last_weight_class": "Lightweight",
+         "n_fights": 3, "last_fight": "2024-05-01", "display_name": "Diego Ferreira (Lightweight, last 2024)"},
+    ])
+
+    fwd = resolve_fighter("Carlos Diego Ferreira", "Lightweight", same_div_f, same_div_r)
+    rev = resolve_fighter(
+        "Carlos Diego Ferreira", "Lightweight",
+        same_div_f.iloc[::-1].reset_index(drop=True),
+        same_div_r.iloc[::-1].reset_index(drop=True),
+    )
+    assert fwd == rev
+    assert fwd.status is ResolutionStatus.AMBIGUOUS
+    assert fwd.fighter_id is None
+    assert fwd.prediction_fighter_id is None
+    assert not fwd.can_predict
+    assert fwd.match_route == "alias"
+    assert "alias_match:Carlos Diego Ferreira->Diego Ferreira" in fwd.evidence
+    assert {c.fighter_id for c in fwd.candidates} == {"f_df_1", "f_df_2"}
+    assert match_fighter("Carlos Diego Ferreira", "Lightweight", same_div_f, same_div_r)[0] is None
+
+    # Distinct divisions (Lightweight vs Heavyweight): Catch Weight stays AMBIGUOUS; Lightweight is INFERRED with alternatives.
+    split_f = make_synthetic_fighters([
+        {"fighter_id": "f_df_lw", "name": "Diego Ferreira", "tott_weight_lbs": 155.0},
+        {"fighter_id": "f_df_hw", "name": "Diego Ferreira", "tott_weight_lbs": 240.0},
+    ])
+    split_r = make_synthetic_roster([
+        {"fighter_id": "f_df_lw", "name": "Diego Ferreira", "last_weight_class": "Lightweight",
+         "n_fights": 18, "last_fight": "2026-08-08", "display_name": "Diego Ferreira (Lightweight, last 2026)"},
+        {"fighter_id": "f_df_hw", "name": "Diego Ferreira", "last_weight_class": "Heavyweight",
+         "n_fights": 4, "last_fight": "2025-01-01", "display_name": "Diego Ferreira (Heavyweight, last 2025)"},
+    ])
+    cw = resolve_fighter("Carlos Diego Ferreira", "Catch Weight", split_f, split_r)
+    assert cw.status is ResolutionStatus.AMBIGUOUS and cw.fighter_id is None
+    lw = resolve_fighter("Carlos Diego Ferreira", "Lightweight", split_f, split_r)
+    assert lw.status is ResolutionStatus.INFERRED
+    assert lw.fighter_id == "f_df_lw"
+    assert lw.has_alternatives
+    assert {c.fighter_id for c in lw.candidates} == {"f_df_lw", "f_df_hw"}
+
+
+def test_real_dataset_carlos_diego_ferreira_resolution_profile_and_distinct_ferreiras(predictor):
+    """Real-dataset integration test deriving expected IDs, prior fights, and predictions dynamically."""
+    diego_id = predictor.resolve("Diego Ferreira")
+    mederos_id = predictor.resolve("MarQuel Mederos")
+    diego_prior = int(predictor.profile_row(diego_id)["n_fights"].iloc[0])
+    mederos_prior = int(predictor.profile_row(mederos_id)["n_fights"].iloc[0])
+    assert diego_prior > 0 and mederos_prior > 0
+
+    # Alias resolves Carlos Diego Ferreira -> Diego Ferreira with full historical profile.
+    res_alias = resolve_fighter("Carlos Diego Ferreira", "Lightweight", predictor.fighters, predictor.roster)
+    assert res_alias.status is ResolutionStatus.ALIAS
+    assert res_alias.fighter_id == diego_id
+    assert res_alias.prediction_fighter_id == diego_id
+    assert res_alias.display_name == "Diego Ferreira"
+    assert res_alias.match_route == "alias"
+    assert "alias_match:Carlos Diego Ferreira->Diego Ferreira" in res_alias.evidence
+    assert res_alias.resolved_candidate is not None
+    assert res_alias.resolved_candidate.n_fights == diego_prior
+    assert not res_alias.is_unknown_external
+    assert not res_alias.is_known_zero_history
+
+    # Exact Diego Ferreira matching remains intact.
+    res_exact = resolve_fighter("Diego Ferreira", "Lightweight", predictor.fighters, predictor.roster)
+    assert res_exact.status is ResolutionStatus.EXACT
+    assert res_exact.fighter_id == diego_id
+    assert res_exact.match_route == "exact"
+
+    # Full-precision prediction equality against direct Predictor inference using the roster ID,
+    # and distinct from a neutral-profile fallback prediction.
+    pred_via_alias = predictor.predict_ids(
+        res_alias.prediction_fighter_id, mederos_id,
+        weight_class="Lightweight", scheduled_rounds=3, is_title=False,
+    )
+    pred_direct = predictor.predict_ids(
+        diego_id, mederos_id,
+        weight_class="Lightweight", scheduled_rounds=3, is_title=False,
+    )
+    pred_neutral = predictor.predict_ids(
+        "new_carlosdiegoferreira", mederos_id,
+        weight_class="Lightweight", scheduled_rounds=3, is_title=False,
+    )
+    assert pred_via_alias["a_prior_fights"] == diego_prior
+    assert pred_via_alias["b_prior_fights"] == mederos_prior
+    assert pred_via_alias["prob_a"] == pred_direct["prob_a"]
+    assert pred_via_alias["prob_b"] == pred_direct["prob_b"]
+    assert pred_via_alias["method"] == pred_direct["method"]
+    assert pred_via_alias["prob_a"] != pred_neutral["prob_a"]
+
+    # Unrelated real Ferreira fighters in UFCStats stay distinct (including known zero-history Erisson Ferreira).
+    ferreiras = predictor.fighters[predictor.fighters["name"].str.contains("ferreira", case=False, na=False)]
+    other_names = [n for n in ferreiras["name"].unique() if n != "Diego Ferreira"]
+    assert len(other_names) >= 1
+    for other_name in other_names:
+        res_other = resolve_fighter(other_name, "Lightweight", predictor.fighters, predictor.roster)
+        assert res_other.status is ResolutionStatus.EXACT
+        assert res_other.fighter_id != diego_id
+    erisson_rows = ferreiras[ferreiras["name"] == "Erisson Ferreira"]
+    if not erisson_rows.empty:
+        res_erisson = resolve_fighter("Erisson Ferreira", "Flyweight", predictor.fighters, predictor.roster)
+        assert res_erisson.status is ResolutionStatus.EXACT
+        assert res_erisson.fighter_id == str(erisson_rows["fighter_id"].iloc[0])
+        assert res_erisson.fighter_id != diego_id
+        if res_erisson.fighter_id not in set(predictor.roster["fighter_id"].astype(str)):
+            assert res_erisson.is_known_zero_history and not res_erisson.is_unknown_external

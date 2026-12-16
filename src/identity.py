@@ -539,9 +539,23 @@ def _disambiguate_candidates(
     )
 
 
+# Curated upcoming-card name aliases (external card spelling -> UFCStats spelling).
+# Kept strictly in the upcoming identity layer so historical dataset construction
+# (src/build_dataset.py) and historical fighter IDs remain untouched.
+UPCOMING_NAME_ALIASES: dict[str, str] = {
+    "Carlos Diego Ferreira": "Diego Ferreira",
+}
+
+# Combined default curated alias map for upcoming resolution. Historical NAME_ALIASES
+# entries retain precedence if a key ever appears in both maps.
+DEFAULT_NAME_ALIASES: dict[str, str] = {
+    **UPCOMING_NAME_ALIASES,
+    **NAME_ALIASES,
+}
+
 # Precomputed normalized alias lookup for the default curated alias map.
 _DEFAULT_NORM_ALIASES: dict[str, tuple[str, str]] = {
-    normalize_name(k): (k, v) for k, v in NAME_ALIASES.items() if normalize_name(k)
+    normalize_name(k): (k, v) for k, v in DEFAULT_NAME_ALIASES.items() if normalize_name(k)
 }
 
 
@@ -617,7 +631,7 @@ def resolve_fighter(
     cleaned_cf = cleaned.casefold()
 
     if aliases is None:
-        alias_map = NAME_ALIASES
+        alias_map = DEFAULT_NAME_ALIASES
         norm_alias_map = _DEFAULT_NORM_ALIASES
     else:
         alias_map = aliases
@@ -626,7 +640,7 @@ def resolve_fighter(
     # Lookup routes in strict evidence-strength order:
     # 1. Exact literal name match (case/whitespace-insensitive; subset of normalized matches)
     # 2. Normalized name match (accents/punctuation-insensitive)
-    # 3. Curated recognized alias (NAME_ALIASES)
+    # 3. Curated recognized alias (NAME_ALIASES + UPCOMING_NAME_ALIASES)
     # 4. Supported trailing suffix fallback (Jr./Sr./II/III/IV)
     routes: list[tuple[str, str, pd.DataFrame, tuple[str, ...]]] = []
 
