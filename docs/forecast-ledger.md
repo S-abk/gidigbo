@@ -1,23 +1,27 @@
-# Prospective Forecast Ledger (M5A.1 & M5A.2a)
+# Prospective Forecast Ledger (M5A.1, M5A.2a & M5A.2b)
 
 This document describes Gidigbo's standalone, opt-in SQLite prospective forecast ledger
 implemented in [`src/forecast_ledger.py`](../src/forecast_ledger.py),
 [`src/model_provenance.py`](../src/model_provenance.py), load-time predictor
-provenance binding in [`src/predict.py`](../src/predict.py), and the opt-in local
+provenance binding in [`src/predict.py`](../src/predict.py), the opt-in local
 forecast recording and read-only history UI in [`src/local_ledger.py`](../src/local_ledger.py)
-and [`app.py`](../app.py).
+and [`app.py`](../app.py), and the local-only outcome settlement and correction workflow in
+[`src/outcome_settlement.py`](../src/outcome_settlement.py) and
+[`src/outcome_settlement_ui.py`](../src/outcome_settlement_ui.py).
 
 The ledger records pre-event fight forecasts and post-event outcomes in an append-only
 SQLite database so prospective model performance can later be audited without relying on
 historical backtests or silent overwrites.
 
-> **Scope note (M5A.1 + M5A.2a):** M5A.1 provides the core append-only SQLite storage,
-> validation, load-time model provenance binding, and outcome-recording layer. M5A.2a
-> adds opt-in local Streamlit forecast recording (with explicit initialization,
-> snapshot-bound preview/confirmation, atomic batch writes, and optimistic concurrency)
-> plus a read-only local **Forecast History** view. Outcome settlement UI, automated
-> outcome ingestion, and prospective performance analytics are intentionally deferred to
-> M5A.2b and M5B.
+> **Scope note (M5A.1 + M5A.2a + M5A.2b):** M5A.1 provides the core append-only SQLite
+> storage, validation, load-time model provenance binding, and outcome-recording layer
+> (schema v2). M5A.2a adds opt-in local Streamlit forecast recording (with explicit
+> initialization, snapshot-bound preview/confirmation, atomic batch writes, and optimistic
+> concurrency) plus a read-only local **Forecast History** view. M5A.2b adds the opt-in
+> local **Outcome Settlement** workflow, temporal safeguards, optimistic concurrency for
+> outcome writes, append-only corrections, and paginated outcome audit history on schema v2.
+> Prospective performance analytics (accuracy, log loss, Brier score dashboards) and hosted
+> persistence remain intentionally deferred to M5B and future deployment milestones.
 
 ---
 
@@ -538,4 +542,184 @@ notary or tamper-proof commitment scheme:
   superseded status is computed independently of the visible page, and invalid or previous
   page selections reset automatically when the inspected matchup changes.
 - Exposes no direct SQL input, no editable database path, no destructive controls, and no
-  outcome settlement or performance analytics (deferred to M5A.2b / M5B).
+  prospective performance analytics (deferred to M5B).
+
+---
+
+## 12. Local Outcome Settlement and Corrections (M5A.2b)
+
+Outcome settlement and corrections are implemented in [`src/outcome_settlement.py`](../src/outcome_settlement.py)
+(UI-independent business rules, preview binding, and commit orchestration),
+[`src/outcome_settlement_ui.py`](../src/outcome_settlement_ui.py) (Streamlit interface),
+and backwards-compatible concurrency, temporal, validation, and bounded-query extensions
+in [`src/forecast_ledger.py`](../src/forecast_ledger.py) on **schema version 2** (no
+schema migration required).
+
+### Local-Only Workflow and Activation
+- **Disabled by default:** The **Outcome Settlement** tab appears only when
+  `GIDIGBO_ENABLE_LOCAL_LEDGER` is explicitly enabled (`1`, `true`, `yes`, `on`). When
+  disabled, the app runs in its standard five-tab mode with zero SQLite access.
+- **Requires an initialized, valid schema v2 ledger:** Opening or navigating the
+  **Outcome Settlement** tab never creates, initializes, or migrates a database file. If
+  the configured ledger is missing, empty, at schema v1, corrupt, unsupported, or
+  inaccessible, the tab displays an actionable message without altering any file.
+- **No external network calls:** Outcome settlement is strictly manual and local; Gidigbo
+  never scrapes live results, runs background polling jobs, or fetches external data to
+  settle outcomes.
+- **Matchup-scoped, orientation-independent settlement:** Outcomes attach to `matchup_id`
+  across **all** forecast revisions for that matchup, independent of fighter corner
+  orientation (`canonical` vs `reversed`). Winners are resolved exclusively by stable
+  `fighter_id` and displayed alongside human-readable fighter names. The UI never
+  preselects an outcome status or winner, and never creates one outcome per forecast
+  revision.
+
+### Pending vs. Completed, Cancelled, and Replaced Matchups
+The settlement workflow explicitly separates four operational states for every recorded
+matchup:
+
+| Category | Meaning | Current `outcome_status` |
+|---|---|---|
+| **Pending** | Recorded matchup with no outcome row yet. Eligible for initial settlement. | None |
+| **Completed** | The scheduled bout took place and produced a competitive outcome. | `win`, `draw`, `no_contest` |
+| **Cancelled** | The bout was called off and did not take place. | `cancelled` |
+| **Opponent replaced** | One participant was replaced, creating a different matchup. | `opponent_replaced` |
+
+Event summaries and filters distinguish pending matchups from settled matchups (`All
+matchups`, `Pending only`, `Settled only`) and separate completed bouts from cancelled
+and opponent-replaced bouts so downstream evaluation never conflates non-occurring fights
+with competitive outcomes.
+
+### Supported Outcomes, Methods, Rounds, and Validation Rules
+Validation is enforced in both `OutcomeSettlementService` and `ForecastLedger.record_outcome()`,
+never solely through disabled UI controls:
+
+- **`win`:** Requires `winner_fighter_id` matching one of the two canonical participants
+  in `matchups`. Optional `outcome_method` in `{KO/TKO, SUB, DEC, DQ, OTHER}` and optional
+  `end_round` within `1..scheduled_rounds` (from the matchup's latest forecast revision:
+  `3` or `5`). Supplying `end_round` on a `win` requires selecting `outcome_method`.
+  For `outcome_method = 'DEC'`, `end_round` must be at least `(scheduled_rounds // 2) + 1`
+  (round `2` or `3` for 3-round bouts; round `3`, `4`, or `5` for 5-round bouts), allowing
+  both full-distance decisions and rare MMA technical decisions while rejecting impossible
+  round-1 decisions or rounds exceeding `scheduled_rounds`.
+- **`draw`:** `winner_fighter_id` and `replacement_matchup_id` must be `None`. Optional
+  `outcome_method` must be `DEC`, `OTHER`, or `None` (`KO/TKO`, `SUB`, and `DQ` are
+  rejected). `end_round` obeys the same `scheduled_rounds` and `DEC` bounds and requires a
+  method when provided.
+- **`no_contest`:** `winner_fighter_id` and `replacement_matchup_id` must be `None`.
+  Optional `outcome_method` must be `OTHER` or `None` (`KO/TKO`, `SUB`, `DEC`, and `DQ`
+  are rejected). Optional `end_round` within `1..scheduled_rounds` is permitted even when
+  `outcome_method` is omitted (e.g., an accidental foul stopping the bout in round 1).
+- **`cancelled`:** `winner_fighter_id`, `outcome_method`, `end_round`, and
+  `replacement_matchup_id` must all be `None`.
+- **`opponent_replaced`:** `winner_fighter_id`, `outcome_method`, and `end_round` must all
+  be `None`. `replacement_matchup_id` is optional (`None` when the replacement matchup has
+  not yet been recorded) and, when supplied, must reference an existing **distinct**
+  matchup in the **same `event_id`** sharing **exactly one** canonical fighter identity
+  (enforced in Python and by the schema v2 SQLite trigger).
+- **Source reference and optional notes:** Every initial settlement and every correction
+  requires a meaningful nonblank `source_ref` (at least 2 characters with alphanumeric
+  content, such as a UFCStats fight ID, athletic commission order, or official event URL).
+  `notes` are optional.
+- **Explicit operator verification:** Every submission requires explicit operator
+  confirmation (`verified_occurred=True`) confirming that a competitive bout actually
+  occurred and its official result was verified (or that a cancellation/replacement was
+  verified from the cited source).
+
+### Temporal Safeguards
+To prevent premature settlement of competitive results (`win`, `draw`, `no_contest`),
+Gidigbo evaluates temporal eligibility provisionally during preview and **authoritatively
+inside the SQLite `BEGIN IMMEDIATE` write transaction** using the ledger's UTC clock
+(injectable for deterministic tests):
+
+1. **Trustworthy explicit `event_start_utc` (`explicit_event_start_utc`):** When the event
+   has a valid timezone-aware `event_start_utc` within ±1 calendar day of `scheduled_date`
+   and no forecast revision for the matchup contradicts it, competitive results are
+   rejected strictly before `event_start_utc` (`now_utc < event_start_utc`).
+2. **Date-only events (`date_only_utc_elapsed`):** When no explicit start time is recorded
+   (the standard case for Wikipedia-sourced fight cards), competitive settlement is blocked
+   until the scheduled calendar date has **completely elapsed in UTC**:
+   `earliest_allowed_utc = (scheduled_date + 1 day) 00:00:00+00:00`. Any attempt on or
+   before `scheduled_date` in UTC (including `23:59:59+00:00`) is rejected.
+3. **Ambiguous, untrustworthy, or missing temporal metadata
+   (`conservative_fallback_ambiguous_time`):** If `scheduled_date` is missing or
+   unparseable, competitive settlement is rejected. If `event_start_utc` is malformed,
+   timezone-naive, out of range (>1 day from `scheduled_date`), or contradicted across
+   forecast revisions, Gidigbo falls back to the **strictest** bound:
+   `max((scheduled_date + 1 day) 00:00:00+00:00, all valid explicit start timestamps)`.
+4. **Forecast eligibility cutoffs are never completion timestamps:** The pre-event
+   eligibility cutoff (`scheduled_date - 1 day 00:00:00+00:00`) governs forecast timing
+   only and is never treated as proof that an event has started or finished.
+5. **Pre-event cancellations and opponent replacements (`pre_event_non_competitive`):**
+   Sourced `cancelled` and `opponent_replaced` outcomes are explicitly permitted before the
+   scheduled event date or start time.
+
+### Preview, Optimistic Concurrency, and Concurrent-Session Behavior
+- **Two-step preview and confirmation:** Every settlement or correction must be previewed
+  before persistence. The preview displays event/date/timing policy, matchup and stable
+  fighter identities, current outcome (if any), proposed outcome (winner, method, round,
+  replacement matchup, source, notes, correction reason), and expected ledger action, then
+  requires explicit **Confirm** or **Cancel**.
+- **Snapshot & head binding:** Creating a preview captures:
+  - `expected_head_outcome_id` (`None` when expecting an unsettled matchup, or the exact
+    prior `outcome_id` when recording a correction),
+  - `expected_head_forecast_id` (the matchup's latest forecast revision), and
+  - a deterministic SHA-256 digest of all operator form inputs and ledger configuration.
+- **Explicit absent expectation vs. unspecified expectation:** `ForecastLedger.record_outcome()`
+  distinguishes `expected_head_outcome_id=None` (explicitly asserting no outcome exists
+  yet) from omitting the parameter (`_UNSET`, preserving backwards-compatible idempotent
+  retries on direct ledger API calls).
+- **In-transaction revalidation:** Inside `BEGIN IMMEDIATE`, `record_outcome()` rechecks
+  both `expected_head_outcome_id` and `expected_head_forecast_id`. If another session has
+  settled or corrected the matchup—or appended a newer forecast revision—between preview
+  and confirmation, the write fails cleanly with `StaleOutcomeConflictError` (or
+  `StaleSettlementPreviewError` pre-lock) without overwriting or silently superseding the
+  unexpected outcome.
+- **Automatic preview invalidation and rerun safety:** Changing the selected event,
+  matchup, filter, mode, any form input, ledger configuration, or underlying ledger heads
+  automatically invalidates a pending preview with an actionable notice. On a successful
+  commit, pending preview state is cleared before `st.rerun()`, preventing duplicate writes
+  from double-clicks or ordinary Streamlit reruns.
+
+### Append-Only Corrections and Paginated Audit History
+- **Explicit initiation:** Already-settled matchups never open an editable form by default.
+  The operator must click **Start outcome correction** explicitly.
+- **Mandatory meaningful correction reason:** Superseding an existing outcome requires a
+  meaningful nonblank `correction_reason` (at least 3 characters containing alphanumeric
+  content) alongside a nonblank `source_ref`. Supplying a `correction_reason` on an initial
+  outcome (rev 1) is rejected.
+- **No-op correction prevention:** Corrections must change at least one substantive field
+  (`outcome_status`, `winner_fighter_id`, `outcome_method`, `end_round`,
+  `replacement_matchup_id`, `source_ref`, or `notes`). Varying only `correction_reason` (or
+  whitespace) is rejected in both preview and the ledger write transaction so empty
+  correction revisions cannot pollute the audit log.
+- **Permanent preservation:** Corrections append a new revision row (`revision_number + 1`,
+  `supersedes_outcome_id = previous.outcome_id`) while leaving every earlier outcome row
+  and every forecast field (probabilities, timestamps, eligibility, provenance) completely
+  untouched.
+- **Bounded audit history:** Outcome and correction history is queried at the SQLite level
+  via `ForecastLedger.query_outcome_history(matchup_id, limit=..., offset=...)` in
+  newest-revision-first order (`revision_number DESC, outcome_id ASC`), displaying revision
+  number, current/superseded state, recorded UTC timestamp, result, winner, source,
+  correction reason, and superseded outcome reference without loading unbounded chains.
+
+### Post-Settlement Backup Recommendation
+After recording or correcting outcomes, create a consistent online backup of the local
+SQLite ledger before closing or upgrading the workstation—using `sqlite3.Connection.backup()`
+or `VACUUM INTO '<backup_path>'` (see [Section 7](#7-backup-and-recovery-considerations)).
+Never back up a live WAL-mode ledger by copying only the `.sqlite3` file while connections
+may be active.
+
+### Operational Limitations
+- **UTC date-elapsed boundary vs. event completion time:** For date-only events in western
+  timezones (such as Saturday-evening US UFC cards that conclude early Sunday morning UTC),
+  `00:00:00 UTC` on `scheduled_date + 1 day` can occur while the event is still underway.
+  Likewise, an explicit `event_start_utc` marks card start rather than bout completion. The
+  temporal guard is therefore a conservative floor complemented by—not a replacement for—
+  explicit operator verification and authoritative source citation.
+- **Local host clock and single-user trust model:** Just as with forecast timestamps
+  (Section 9), settlement timestamps and in-transaction temporal checks rely on the local
+  system clock.
+- **Manual data entry accuracy:** Gidigbo validates structural invariants (participant
+  membership, round limits, method compatibility, replacement relationships, and temporal
+  bounds) but cannot externally verify whether the cited fight outcome is factually true;
+  factual mistakes must be rectified via the explicit append-only correction workflow.
