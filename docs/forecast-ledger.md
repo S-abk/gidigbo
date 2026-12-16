@@ -620,10 +620,17 @@ never solely through disabled UI controls:
   requires a meaningful nonblank `source_ref` (at least 2 characters with alphanumeric
   content, such as a UFCStats fight ID, athletic commission order, or official event URL).
   `notes` are optional.
-- **Explicit operator verification:** Every submission requires explicit operator
-  confirmation (`verified_occurred=True`) confirming that a competitive bout actually
-  occurred and its official result was verified (or that a cancellation/replacement was
-  verified from the cited source).
+- **Explicit operator verification (bound to current substantive inputs):** Every
+  submission requires explicit operator confirmation (`verified_occurred=True`) confirming
+  that a competitive bout actually occurred and its official result was verified (or that a
+  cancellation/replacement was verified from the cited source). In the UI, verification is
+  bound to a deterministic SHA-256 digest of all substantive settlement inputs (`event_id`,
+  `matchup_id`, correction mode, status, winner, method, end round, replacement matchup,
+  source reference, notes, and correction reason). Changing any substantive input
+  immediately clears verification and invalidates any pending preview—requiring fresh
+  explicit verification before previewing—without silently restoring verification if the
+  operator switches back to an earlier value, while preserving verification across harmless
+  unchanged reruns.
 
 ### Temporal Safeguards
 To prevent premature settlement of competitive results (`win`, `draw`, `no_contest`),
@@ -659,26 +666,42 @@ inside the SQLite `BEGIN IMMEDIATE` write transaction** using the ledger's UTC c
   fighter identities, current outcome (if any), proposed outcome (winner, method, round,
   replacement matchup, source, notes, correction reason), and expected ledger action, then
   requires explicit **Confirm** or **Cancel**.
-- **Snapshot & head binding:** Creating a preview captures:
+- **Snapshot & head binding:** Creating a preview captures a consistent single-transaction
+  read snapshot binding:
   - `expected_head_outcome_id` (`None` when expecting an unsettled matchup, or the exact
     prior `outcome_id` when recording a correction),
-  - `expected_head_forecast_id` (the matchup's latest forecast revision), and
+  - `expected_head_forecast_id` (the matchup's latest forecast revision),
+  - when `replacement_matchup_id` is linked on an `opponent_replaced` submission, the
+    linked replacement matchup's `expected_replacement_head_forecast_id` and
+    `expected_replacement_head_outcome_id` (`None` when expecting a pending replacement
+    matchup, or its exact current `outcome_id` when already settled/cancelled), and
   - a deterministic SHA-256 digest of all operator form inputs and ledger configuration.
 - **Explicit absent expectation vs. unspecified expectation:** `ForecastLedger.record_outcome()`
-  distinguishes `expected_head_outcome_id=None` (explicitly asserting no outcome exists
-  yet) from omitting the parameter (`_UNSET`, preserving backwards-compatible idempotent
-  retries on direct ledger API calls).
+  distinguishes `expected_head_outcome_id=None` and
+  `expected_replacement_head_outcome_id=None` (explicitly asserting no outcome exists yet on
+  the target or linked replacement matchup) from omitting the parameter (`_UNSET`,
+  preserving backwards-compatible direct ledger API calls and unlinked replacement
+  submissions).
 - **In-transaction revalidation:** Inside `BEGIN IMMEDIATE`, `record_outcome()` rechecks
-  both `expected_head_outcome_id` and `expected_head_forecast_id`. If another session has
-  settled or corrected the matchup—or appended a newer forecast revision—between preview
-  and confirmation, the write fails cleanly with `StaleOutcomeConflictError` (or
-  `StaleSettlementPreviewError` pre-lock) without overwriting or silently superseding the
-  unexpected outcome.
-- **Automatic preview invalidation and rerun safety:** Changing the selected event,
-  matchup, filter, mode, any form input, ledger configuration, or underlying ledger heads
-  automatically invalidates a pending preview with an actionable notice. On a successful
-  commit, pending preview state is cleared before `st.rerun()`, preventing duplicate writes
-  from double-clicks or ordinary Streamlit reruns.
+  `expected_head_outcome_id`, `expected_head_forecast_id`, and (when linked)
+  `expected_replacement_head_forecast_id` and `expected_replacement_head_outcome_id`. If
+  another session has settled or corrected the matchup or its linked replacement matchup—or
+  appended a newer forecast revision on either—between preview and confirmation, the write
+  fails cleanly with `StaleOutcomeConflictError` (or `StaleSettlementPreviewError`
+  pre-lock) without writing any row or committing an outdated replacement summary. Refreshing
+  the preview displays the current linked replacement status and permits legitimate
+  historical replacement relationships even after the replacement bout has been cancelled or
+  settled.
+- **Automatic preview invalidation, fail-closed revalidation, and rerun safety:** Changing
+  the selected event, matchup, filter, mode, any form input, ledger configuration, or
+  underlying target/linked-replacement ledger heads automatically invalidates a pending
+  preview with an actionable notice. If revalidating a pending preview encounters a ledger,
+  SQLite (e.g. transient `database is locked`), or filesystem error, the UI fails closed—
+  invalidating the pending preview, blocking confirmation, preserving all existing rows, and
+  displaying a concise operator error without raw tracebacks so the operator can recover via
+  a fresh preview once the database is available. On a successful commit, pending preview
+  state is cleared before `st.rerun()`, preventing duplicate writes from double-clicks or
+  ordinary Streamlit reruns.
 
 ### Append-Only Corrections and Paginated Audit History
 - **Explicit initiation:** Already-settled matchups never open an editable form by default.

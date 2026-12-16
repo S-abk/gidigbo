@@ -15,14 +15,15 @@ import pytest
 pytest.importorskip("streamlit.testing.v1")
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
+import src.forecast_ledger as forecast_ledger_mod  # noqa: E402
 from src.forecast_ledger import (  # noqa: E402
-    DEFAULT_LEDGER_PATH,
     ArtifactDigest,
     BoutContext,
     EventRef,
     FighterEntry,
     ForecastLedger,
     ForecastSubmission,
+    LedgerError,
     ModelProvenance,
     OutcomeStatus,
     OutcomeSubmission,
@@ -149,8 +150,10 @@ def _set_checkbox(at: AppTest, key: str, value: bool) -> AppTest:
 
 
 @pytest.fixture
-def launch_settlement_app(monkeypatch: pytest.MonkeyPatch):
-    before_default = DEFAULT_LEDGER_PATH.exists()
+def launch_settlement_app(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    sentinel_default = tmp_path / "isolated_default_sentinel" / "forecasts.sqlite3"
+    monkeypatch.setattr(local_ledger_mod, "DEFAULT_LEDGER_PATH", sentinel_default)
+    monkeypatch.setattr(forecast_ledger_mod, "DEFAULT_LEDGER_PATH", sentinel_default)
 
     def _launch(
         *,
@@ -178,7 +181,8 @@ def launch_settlement_app(monkeypatch: pytest.MonkeyPatch):
         return at
 
     yield _launch
-    assert DEFAULT_LEDGER_PATH.exists() == before_default
+    assert not sentinel_default.exists()
+    assert not sentinel_default.parent.exists()
 
 
 # ------------------------------------------------------------------ 1. Disabled ledger hides settlement completely
@@ -199,6 +203,13 @@ def test_ui_settlement_disabled_by_default_zero_db_access(
     ]
     assert "ledger_settlement_state" not in at.session_state
     assert not db_path.exists()
+
+    # Also confirm default-path resolution (isolated to temporary sentinel) never touches SQLite when disabled
+    at_default = launch_settlement_app(enable_ledger=flag_val, db_path=None, open_tab=False)
+    assert [t.label for t in at_default.tabs] == [
+        "Predict", "Upcoming Card", "Fighter Comparison", "Model Performance", "Model Insights"
+    ]
+    assert "ledger_settlement_state" not in at_default.session_state
 
 
 # ------------------------------------------------------------------ 2. Missing, v1, invalid, and empty ledgers (zero auto-create/migrate)
@@ -362,9 +373,16 @@ def test_ui_stale_preview_concurrent_write_corrections_and_bounded_history(
 
     _set_text(at, "settle_source_ref", "ufcstats:src_edited")
     assert "settlement_pending_preview" not in at.session_state
+    assert at.checkbox(key="settle_verified").value is False
     assert any("invalidated" in w.value.lower() for w in at.warning)
 
+    # Preview remains blocked until the operator freshly re-verifies the edited source!
+    _click_key(at, "settle_preview_btn")
+    assert "settlement_pending_preview" not in at.session_state
+    assert any("confirmation is required" in e.value.lower() for e in at.error)
+
     # B. External session settles fr1 before operator clicks Confirm -> stale preview rejected, NO overwrite!
+    _set_checkbox(at, "settle_verified", True)
     _click_key(at, "settle_preview_btn")
     assert at.session_state["settlement_pending_preview"] is not None
 
@@ -477,3 +495,369 @@ def test_ui_stale_preview_concurrent_write_corrections_and_bounded_history(
         _click_key(at, "settle_confirm_btn")
     assert any("failed and rolled back" in e.value.lower() for e in at.error)
     assert len(ledger.get_matchup_outcomes(fr1.record.matchup_id)) == 2
+
+
+# ------------------------------------------------------------------ 5. Fix 1: Verification bound to substantive inputs
+def test_ui_verification_invalidated_on_substantive_input_changes_and_preserved_on_reruns(
+    launch_settlement_app, tmp_path: Path
+):
+    clock = SteppableClock(datetime(2026, 12, 21, 12, 0, 0, tzinfo=timezone.utc))
+    db_path = tmp_path / "verify_bind_ui.sqlite3"
+    ledger = ForecastLedger(db_path, clock=clock)
+    ledger.initialize()
+
+    ev = EventRef("UFC Verify Bind", "2026-12-20", event_source_ref="wikipedia:UFC_Verify_Bind")
+    fr_main = ledger.record_forecast(
+        _sub(event=ev, fa_id="f_a1", fa_name="Alpha", fb_id="f_b1", fb_name="Beta", rounds=3)
+    )
+    fr_repl1 = ledger.record_forecast(
+        _sub(event=ev, fa_id="f_a1", fa_name="Alpha", fb_id="f_c1", fb_name="Charlie", rounds=3)
+    )
+    fr_repl2 = ledger.record_forecast(
+        _sub(event=ev, fa_id="f_a1", fa_name="Alpha", fb_id="f_d1", fb_name="Delta", rounds=3)
+    )
+    forecasts_before = ledger.list_forecasts()
+
+    at = launch_settlement_app(enable_ledger="1", db_path=db_path, clock=clock)
+    _select(at, "settle_matchup", fr_main.record.matchup_id)
+
+    def _assert_confirm_blocked():
+        assert at.checkbox(key="settle_verified").value is False
+        assert "settlement_pending_preview" not in at.session_state
+        assert at.session_state["ledger_settlement_state"]["has_pending_preview"] is False
+        assert not any(b.key == "settle_confirm_btn" for b in at.button)
+
+    # 1. Exact P1 reproduction: Cancelled -> enter source -> verify -> switch to Win -> select winner -> MUST block!
+    _select(at, "settle_status", OutcomeStatus.CANCELLED.value)
+    _set_text(at, "settle_source_ref", "ufc:cancel_notice")
+    _set_checkbox(at, "settle_verified", True)
+    assert at.checkbox(key="settle_verified").value is True
+
+    _select(at, "settle_status", OutcomeStatus.WIN.value)
+    _assert_confirm_blocked()
+    _select(at, "settle_winner", "f_a1")
+    _assert_confirm_blocked()
+
+    # Attempt Preview without fresh verification -> rejected, no confirm button, zero outcomes written!
+    _click_key(at, "settle_preview_btn")
+    _assert_confirm_blocked()
+    assert any("confirmation is required" in e.value.lower() for e in at.error)
+    assert ledger.get_matchup_outcomes(fr_main.record.matchup_id) == []
+
+    # Switching back to Cancelled MUST NOT silently restore verification!
+    _select(at, "settle_status", OutcomeStatus.CANCELLED.value)
+    _assert_confirm_blocked()
+    _click_key(at, "settle_preview_btn")
+    _assert_confirm_blocked()
+    assert ledger.get_matchup_outcomes(fr_main.record.matchup_id) == []
+
+    # 2. Win -> Cancelled invalidates verification and pending preview
+    _select(at, "settle_status", OutcomeStatus.WIN.value)
+    _select(at, "settle_winner", "f_a1")
+    _select(at, "settle_method", "KO/TKO")
+    _select(at, "settle_end_round", 1)
+    _set_text(at, "settle_source_ref", "ufcstats:win_src_1")
+    _set_text(at, "settle_notes", "Initial note")
+    _set_checkbox(at, "settle_verified", True)
+    _click_key(at, "settle_preview_btn")
+    assert at.session_state["settlement_pending_preview"] is not None
+
+    _select(at, "settle_status", OutcomeStatus.CANCELLED.value)
+    _assert_confirm_blocked()
+    assert any("invalidated" in w.value.lower() for w in at.warning)
+
+    # 3. Winner, method, end_round, source, and notes changes each invalidate verification AND pending preview
+    _select(at, "settle_status", OutcomeStatus.WIN.value)
+    _select(at, "settle_winner", "f_a1")
+    _select(at, "settle_method", "KO/TKO")
+    _select(at, "settle_end_round", 1)
+    _set_text(at, "settle_source_ref", "ufcstats:win_src_2")
+    _set_text(at, "settle_notes", "Note one")
+    _set_checkbox(at, "settle_verified", True)
+    _click_key(at, "settle_preview_btn")
+    assert at.session_state["settlement_pending_preview"] is not None
+
+    # Winner change
+    _select(at, "settle_winner", "f_b1")
+    _assert_confirm_blocked()
+    _click_key(at, "settle_preview_btn")
+    _assert_confirm_blocked()
+
+    # Method change
+    _set_checkbox(at, "settle_verified", True)
+    _click_key(at, "settle_preview_btn")
+    assert at.session_state["settlement_pending_preview"] is not None
+    _select(at, "settle_method", "SUB")
+    _assert_confirm_blocked()
+
+    # End round change
+    _set_checkbox(at, "settle_verified", True)
+    _click_key(at, "settle_preview_btn")
+    assert at.session_state["settlement_pending_preview"] is not None
+    _select(at, "settle_end_round", 2)
+    _assert_confirm_blocked()
+
+    # Source change
+    _set_checkbox(at, "settle_verified", True)
+    _click_key(at, "settle_preview_btn")
+    assert at.session_state["settlement_pending_preview"] is not None
+    _set_text(at, "settle_source_ref", "ufcstats:win_src_3")
+    _assert_confirm_blocked()
+
+    # Notes change
+    _set_checkbox(at, "settle_verified", True)
+    _click_key(at, "settle_preview_btn")
+    assert at.session_state["settlement_pending_preview"] is not None
+    _set_text(at, "settle_notes", "Note two")
+    _assert_confirm_blocked()
+
+    # 4. Replacement matchup change invalidates verification and pending preview
+    _select(at, "settle_status", OutcomeStatus.OPPONENT_REPLACED.value)
+    _select(at, "settle_replacement_matchup", fr_repl1.record.matchup_id)
+    _set_text(at, "settle_source_ref", "ufc:repl_src")
+    _set_checkbox(at, "settle_verified", True)
+    _click_key(at, "settle_preview_btn")
+    assert at.session_state["settlement_pending_preview"] is not None
+
+    _select(at, "settle_replacement_matchup", fr_repl2.record.matchup_id)
+    _assert_confirm_blocked()
+    _click_key(at, "settle_preview_btn")
+    _assert_confirm_blocked()
+
+    # 5. Ordinary unchanged reruns preserve verification and pending preview, then confirm succeeds!
+    _set_checkbox(at, "settle_verified", True)
+    assert at.checkbox(key="settle_verified").value is True
+    _run_on_settlement(at)
+    _run_on_settlement(at)
+    assert at.checkbox(key="settle_verified").value is True
+
+    _click_key(at, "settle_preview_btn")
+    assert at.session_state["settlement_pending_preview"] is not None
+    _run_on_settlement(at)
+    assert at.checkbox(key="settle_verified").value is True
+    assert at.session_state["settlement_pending_preview"] is not None
+
+    _click_key(at, "settle_confirm_btn")
+    outcomes_rev1 = ledger.get_matchup_outcomes(fr_main.record.matchup_id)
+    assert len(outcomes_rev1) == 1
+    assert outcomes_rev1[0].replacement_matchup_id == fr_repl2.record.matchup_id
+
+    # 6. Correction edits (correction_reason, source, status) invalidate verification & block confirm until fresh verification
+    _click_key(at, "settle_start_correction_btn")
+    _select(at, "settle_status", OutcomeStatus.WIN.value)
+    _select(at, "settle_winner", "f_a1")
+    _select(at, "settle_method", "DEC")
+    _select(at, "settle_end_round", 3)
+    _set_text(at, "settle_source_ref", "ufcstats:corr_src_1")
+    _set_text(at, "settle_correction_reason", "Original replacement entry was in error")
+    _set_checkbox(at, "settle_verified", True)
+    _click_key(at, "settle_preview_btn")
+    assert at.session_state["settlement_pending_preview"] is not None
+
+    # Edit correction reason -> invalidates verification and preview!
+    _set_text(at, "settle_correction_reason", "Bout actually took place as scheduled")
+    _assert_confirm_blocked()
+    _click_key(at, "settle_preview_btn")
+    _assert_confirm_blocked()
+    assert len(ledger.get_matchup_outcomes(fr_main.record.matchup_id)) == 1
+
+    # Fresh verification allows preview & confirm -> rev 2 recorded!
+    _set_checkbox(at, "settle_verified", True)
+    _click_key(at, "settle_preview_btn")
+    assert at.session_state["settlement_pending_preview"] is not None
+    _click_key(at, "settle_confirm_btn")
+    outcomes_rev2 = ledger.get_matchup_outcomes(fr_main.record.matchup_id)
+    assert len(outcomes_rev2) == 2
+    assert outcomes_rev2[1].outcome_status is OutcomeStatus.WIN
+    assert outcomes_rev2[1].winner_fighter_id == "f_a1"
+    assert ledger.list_forecasts() == forecasts_before
+
+
+# ------------------------------------------------------------------ 6. Fix 3: Preview revalidation DB/ledger errors fail closed & recover
+def test_ui_preview_revalidation_db_lock_and_ledger_read_errors_fail_closed_and_recover(
+    launch_settlement_app, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    clock = SteppableClock(datetime(2026, 12, 21, 12, 0, 0, tzinfo=timezone.utc))
+    db_path = tmp_path / "reval_err_ui.sqlite3"
+    ledger = ForecastLedger(db_path, clock=clock)
+    ledger.initialize()
+
+    ev = EventRef("UFC Reval Errors", "2026-12-20", event_source_ref="wikipedia:UFC_Reval_Errors")
+    fr = ledger.record_forecast(
+        _sub(event=ev, fa_id="f_1", fa_name="Alpha", fb_id="f_2", fb_name="Beta", rounds=3)
+    )
+    forecasts_before = ledger.list_forecasts()
+
+    at = launch_settlement_app(enable_ledger="1", db_path=db_path, clock=clock)
+    _select(at, "settle_matchup", fr.record.matchup_id)
+    _select(at, "settle_status", OutcomeStatus.WIN.value)
+    _select(at, "settle_winner", "f_1")
+    _select(at, "settle_method", "SUB")
+    _select(at, "settle_end_round", 2)
+    _set_text(at, "settle_source_ref", "ufcstats:reval_test")
+    _set_checkbox(at, "settle_verified", True)
+    _click_key(at, "settle_preview_btn")
+    assert at.session_state["settlement_pending_preview"] is not None
+
+    orig_detail = ForecastLedger.get_matchup_settlement_detail
+
+    # A. Transient sqlite3.OperationalError("database is locked") during validate_pending_preview on Confirm click
+    lock_calls = {"n": 0}
+
+    def _lock_on_revalidation(self, matchup_id: str):
+        lock_calls["n"] += 1
+        if lock_calls["n"] == 2:
+            raise sqlite3.OperationalError("database is locked")
+        return orig_detail(self, matchup_id)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ForecastLedger, "get_matchup_settlement_detail", _lock_on_revalidation)
+        _click_key(at, "settle_confirm_btn")
+
+    assert lock_calls["n"] == 2
+    assert not at.exception
+    assert "settlement_pending_preview" not in at.session_state
+    assert at.session_state["ledger_settlement_state"]["has_pending_preview"] is False
+    assert not any(b.key == "settle_confirm_btn" for b in at.button)
+    assert any("database is locked" in e.value.lower() and "invalidated" in e.value.lower() for e in at.error)
+    assert "traceback" not in _all_text(at).lower()
+    assert ledger.get_matchup_outcomes(fr.record.matchup_id) == []
+
+    # Recovery: prepare a fresh preview once the lock clears
+    _click_key(at, "settle_preview_btn")
+    assert at.session_state["settlement_pending_preview"] is not None
+
+    # B. LedgerError during validate_pending_preview on rerun
+    ledger_err_calls = {"n": 0}
+
+    def _ledger_err_on_revalidation(self, matchup_id: str):
+        ledger_err_calls["n"] += 1
+        if ledger_err_calls["n"] == 2:
+            raise LedgerError("simulated ledger read failure during revalidation")
+        return orig_detail(self, matchup_id)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ForecastLedger, "get_matchup_settlement_detail", _ledger_err_on_revalidation)
+        _run_on_settlement(at)
+
+    assert ledger_err_calls["n"] == 2
+    assert not at.exception
+    assert "settlement_pending_preview" not in at.session_state
+    assert at.session_state["ledger_settlement_state"]["has_pending_preview"] is False
+    assert not any(b.key == "settle_confirm_btn" for b in at.button)
+    assert any("simulated ledger read failure" in e.value.lower() and "invalidated" in e.value.lower() for e in at.error)
+    assert "traceback" not in _all_text(at).lower()
+    assert ledger.get_matchup_outcomes(fr.record.matchup_id) == []
+
+    # C. Filesystem OSError during validate_pending_preview also fails closed without raw traceback
+    _click_key(at, "settle_preview_btn")
+    assert at.session_state["settlement_pending_preview"] is not None
+    os_err_calls = {"n": 0}
+
+    def _os_err_on_revalidation(self, matchup_id: str):
+        os_err_calls["n"] += 1
+        if os_err_calls["n"] == 2:
+            raise OSError("simulated filesystem read error")
+        return orig_detail(self, matchup_id)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ForecastLedger, "get_matchup_settlement_detail", _os_err_on_revalidation)
+        _run_on_settlement(at)
+
+    assert os_err_calls["n"] == 2
+    assert not at.exception
+    assert "settlement_pending_preview" not in at.session_state
+    assert at.session_state["ledger_settlement_state"]["has_pending_preview"] is False
+    assert any("simulated filesystem read error" in e.value.lower() and "invalidated" in e.value.lower() for e in at.error)
+    assert "traceback" not in _all_text(at).lower()
+    assert ledger.get_matchup_outcomes(fr.record.matchup_id) == []
+
+    # D. Unexpected programming errors MUST NOT be broadly suppressed
+    _click_key(at, "settle_preview_btn")
+    assert at.session_state["settlement_pending_preview"] is not None
+    prog_calls = {"n": 0}
+
+    def _unexpected_bug_on_revalidation(self, matchup_id: str):
+        prog_calls["n"] += 1
+        if prog_calls["n"] == 2:
+            raise RuntimeError("unexpected programming bug")
+        return orig_detail(self, matchup_id)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ForecastLedger, "get_matchup_settlement_detail", _unexpected_bug_on_revalidation)
+        at.session_state["main_tabs"] = "Outcome Settlement"
+        at.run()
+        assert at.exception
+        assert any("unexpected programming bug" in str(ex.message) for ex in at.exception)
+
+    # E. Final full recovery after transient errors clear: fresh preview + confirm records rev 1 cleanly!
+    _run_on_settlement(at)
+    if "settlement_pending_preview" not in at.session_state:
+        _click_key(at, "settle_preview_btn")
+    assert at.session_state["settlement_pending_preview"] is not None
+    _click_key(at, "settle_confirm_btn")
+    outcomes = ledger.get_matchup_outcomes(fr.record.matchup_id)
+    assert len(outcomes) == 1
+    assert outcomes[0].winner_fighter_id == "f_1"
+    assert ledger.list_forecasts() == forecasts_before
+
+
+# ------------------------------------------------------------------ 7. Fix 2 (UI): Stale linked replacement preview invalidated & refreshed
+def test_ui_stale_linked_replacement_preview_rejected_and_refreshed_preview_commits(
+    launch_settlement_app, tmp_path: Path
+):
+    clock = SteppableClock(datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc))
+    db_path = tmp_path / "repl_stale_ui.sqlite3"
+    ledger = ForecastLedger(db_path, clock=clock)
+    ledger.initialize()
+
+    ev = EventRef("UFC Repl UI", "2026-12-20", event_source_ref="wikipedia:UFC_Repl_UI")
+    fr_ab = ledger.record_forecast(_sub(event=ev, fa_id="f_a", fa_name="Alpha", fb_id="f_b", fb_name="Beta"))
+    fr_ac = ledger.record_forecast(_sub(event=ev, fa_id="f_a", fa_name="Alpha", fb_id="f_c", fb_name="Charlie"))
+
+    at = launch_settlement_app(enable_ledger="1", db_path=db_path, clock=clock)
+    _select(at, "settle_matchup", fr_ab.record.matchup_id)
+    _select(at, "settle_status", OutcomeStatus.OPPONENT_REPLACED.value)
+    _select(at, "settle_replacement_matchup", fr_ac.record.matchup_id)
+    _set_text(at, "settle_source_ref", "ufc:replacement_announcement")
+    _set_checkbox(at, "settle_verified", True)
+    _click_key(at, "settle_preview_btn")
+
+    pending = at.session_state["settlement_pending_preview"]
+    assert pending is not None
+    assert pending.proposed_replacement_summary is not None
+    assert "[Pending]" in pending.proposed_replacement_summary
+
+    # Independent session cancels A vs C before Session 1 clicks Confirm!
+    other_ledger = ForecastLedger(db_path, clock=SteppableClock(datetime(2026, 12, 16, 13, 0, 0, tzinfo=timezone.utc)))
+    other_ledger.record_outcome(
+        OutcomeSubmission(
+            matchup_id=fr_ac.record.matchup_id,
+            outcome_status=OutcomeStatus.CANCELLED,
+            source_ref="ufc:ac_cancelled_elsewhere",
+        ),
+        expected_head_outcome_id=None,
+        enforce_temporal_safeguards=True,
+    )
+
+    _click_key(at, "settle_confirm_btn")
+    assert "settlement_pending_preview" not in at.session_state
+    assert any("linked replacement matchup" in e.value.lower() for e in at.error)
+    assert ledger.get_matchup_outcomes(fr_ab.record.matchup_id) == []
+
+    # Refresh preview -> now accurately displays [Cancelled] and commits cleanly with updated summary!
+    _click_key(at, "settle_preview_btn")
+    refreshed = at.session_state["settlement_pending_preview"]
+    assert refreshed is not None
+    assert refreshed.proposed_replacement_summary is not None
+    assert "[Cancelled]" in refreshed.proposed_replacement_summary
+    assert "[Pending]" not in refreshed.proposed_replacement_summary
+
+    _click_key(at, "settle_confirm_btn")
+    outcomes = ledger.get_matchup_outcomes(fr_ab.record.matchup_id)
+    assert len(outcomes) == 1
+    assert outcomes[0].replacement_matchup_id == fr_ac.record.matchup_id
+    last_res = at.session_state["settlement_last_result"]
+    assert last_res.replacement_summary is not None
+    assert "[Cancelled]" in last_res.replacement_summary
+    assert "[Pending]" not in last_res.replacement_summary

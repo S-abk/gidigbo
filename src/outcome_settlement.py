@@ -48,6 +48,7 @@ __all__ = [
     "SettlementCommitResult",
     "OutcomeSettlementService",
     "compute_draft_digest",
+    "compute_verification_digest",
     "format_outcome_status_label",
     "format_outcome_method_label",
     "format_settlement_category",
@@ -137,6 +138,10 @@ class SettlementPreview:
     verified_occurred: bool
     draft_digest: str
     preview_generated_at_utc: str
+    expected_replacement_head_forecast_id: str | None = None
+    expected_replacement_head_forecast_revision: int | None = None
+    expected_replacement_head_outcome_id: str | None = None
+    expected_replacement_head_outcome_revision: int | None = None
 
     @property
     def matchup_label(self) -> str:
@@ -268,6 +273,25 @@ def _status_token(value: OutcomeStatus | str | None) -> str | None:
     if isinstance(value, OutcomeStatus):
         return value.value
     return str(value)
+
+
+def compute_verification_digest(draft: SettlementDraft) -> str:
+    """Compute a deterministic SHA-256 digest over substantive settlement inputs, excluding ``verified_occurred``."""
+    payload = {
+        "v": "settlement_verification:1.0",
+        "event_id": draft.event_id,
+        "matchup_id": draft.matchup_id,
+        "is_correction": bool(draft.is_correction),
+        "outcome_status": _status_token(draft.outcome_status),
+        "winner_fighter_id": draft.winner_fighter_id,
+        "outcome_method": draft.outcome_method,
+        "end_round": draft.end_round,
+        "replacement_matchup_id": draft.replacement_matchup_id,
+        "source_ref": draft.source_ref,
+        "correction_reason": draft.correction_reason,
+        "notes": draft.notes,
+    }
+    return _sha256_canonical(payload)
 
 
 def compute_draft_digest(draft: SettlementDraft) -> str:
@@ -458,13 +482,26 @@ class OutcomeSettlementService:
                 f"{detail.matchup.matchup_id!r} (expected one of {sorted(participants)})."
             )
 
-        # Validate replacement_matchup_id relationship against live ledger matchups.
+        # Validate replacement_matchup_id relationship against the consistent detail snapshot
+        # and capture its forecast & outcome heads for optimistic concurrency validation.
         proposed_repl_summary: str | None = None
+        expected_repl_fc_id: str | None = None
+        expected_repl_fc_rev: int | None = None
+        expected_repl_oc_id: str | None = None
+        expected_repl_oc_rev: int | None = None
         if payload.replacement_matchup_id is not None:
             cand_by_id = {c.matchup.matchup_id: c for c in detail.replacement_candidates}
             matched_cand = cand_by_id.get(payload.replacement_matchup_id)
             if matched_cand is not None:
+                if matched_cand.latest_forecast_id is None:
+                    raise OutcomeValidationError(
+                        f"Linked replacement matchup {payload.replacement_matchup_id!r} has no recorded forecast revision."
+                    )
                 proposed_repl_summary = format_replacement_candidate_label(matched_cand)
+                expected_repl_fc_id = matched_cand.latest_forecast_id
+                expected_repl_fc_rev = matched_cand.latest_forecast_revision
+                expected_repl_oc_id = matched_cand.latest_outcome_id
+                expected_repl_oc_rev = matched_cand.latest_outcome_revision
             else:
                 repl_mu = self._ledger.get_matchup(payload.replacement_matchup_id)
                 if repl_mu is None:
@@ -570,6 +607,10 @@ class OutcomeSettlementService:
             verified_occurred=True,
             draft_digest=compute_draft_digest(draft),
             preview_generated_at_utc=eval_dt.isoformat(),
+            expected_replacement_head_forecast_id=expected_repl_fc_id,
+            expected_replacement_head_forecast_revision=expected_repl_fc_rev,
+            expected_replacement_head_outcome_id=expected_repl_oc_id,
+            expected_replacement_head_outcome_revision=expected_repl_oc_rev,
         )
 
     def validate_pending_preview(
@@ -613,6 +654,23 @@ class OutcomeSettlementService:
                     reasons.append(
                         "A newer forecast revision was recorded for this matchup since preview."
                     )
+                repl_id = pending.proposed_submission.replacement_matchup_id
+                if repl_id is not None:
+                    cand_by_id = {c.matchup.matchup_id: c for c in detail.replacement_candidates}
+                    matched_cand = cand_by_id.get(repl_id)
+                    if matched_cand is None:
+                        reasons.append(
+                            f"Linked replacement matchup {repl_id!r} is no longer available as a valid replacement."
+                        )
+                    else:
+                        if matched_cand.latest_forecast_id != pending.expected_replacement_head_forecast_id:
+                            reasons.append(
+                                "A newer forecast revision was recorded for the linked replacement matchup since preview."
+                            )
+                        if matched_cand.latest_outcome_id != pending.expected_replacement_head_outcome_id:
+                            reasons.append(
+                                "The linked replacement matchup's outcome state changed since preview."
+                            )
 
         return (len(reasons) == 0), reasons
 
@@ -636,13 +694,20 @@ class OutcomeSettlementService:
                 reasons=reasons,
             )
 
+        record_kwargs: dict[str, Any] = {
+            "expected_head_outcome_id": pending.expected_head_outcome_id,
+            "expected_head_forecast_id": pending.expected_head_forecast_id,
+            "enforce_temporal_safeguards": True,
+            "enforce_correction_policy": True,
+            "enforce_scheduled_rounds": True,
+        }
+        if pending.proposed_submission.replacement_matchup_id is not None:
+            record_kwargs["expected_replacement_head_outcome_id"] = pending.expected_replacement_head_outcome_id
+            record_kwargs["expected_replacement_head_forecast_id"] = pending.expected_replacement_head_forecast_id
+
         write_result = self._ledger.record_outcome(
             pending.proposed_submission,
-            expected_head_outcome_id=pending.expected_head_outcome_id,
-            expected_head_forecast_id=pending.expected_head_forecast_id,
-            enforce_temporal_safeguards=True,
-            enforce_correction_policy=True,
-            enforce_scheduled_rounds=True,
+            **record_kwargs,
         )
 
         return SettlementCommitResult(

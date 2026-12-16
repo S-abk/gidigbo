@@ -216,7 +216,7 @@ class StaleRevisionConflictError(LedgerError):
 
 
 class StaleOutcomeConflictError(LedgerError):
-    """Raised when a matchup's outcome head or forecast head changed between preview and commit."""
+    """Raised when a matchup's or linked replacement matchup's outcome/forecast head changed between preview and commit."""
 
     def __init__(
         self,
@@ -230,6 +230,13 @@ class StaleOutcomeConflictError(LedgerError):
         expected_head_forecast_id: str | None = None,
         actual_head_forecast_id: str | None = None,
         actual_forecast_revision: int | None = None,
+        replacement_matchup_id: str | None = None,
+        expected_replacement_head_outcome_id: str | None = None,
+        actual_replacement_head_outcome_id: str | None = None,
+        actual_replacement_outcome_revision: int | None = None,
+        expected_replacement_head_forecast_id: str | None = None,
+        actual_replacement_head_forecast_id: str | None = None,
+        actual_replacement_forecast_revision: int | None = None,
     ) -> None:
         super().__init__(message)
         self.matchup_id = matchup_id
@@ -240,6 +247,13 @@ class StaleOutcomeConflictError(LedgerError):
         self.expected_head_forecast_id = expected_head_forecast_id
         self.actual_head_forecast_id = actual_head_forecast_id
         self.actual_forecast_revision = actual_forecast_revision
+        self.replacement_matchup_id = replacement_matchup_id
+        self.expected_replacement_head_outcome_id = expected_replacement_head_outcome_id
+        self.actual_replacement_head_outcome_id = actual_replacement_head_outcome_id
+        self.actual_replacement_outcome_revision = actual_replacement_outcome_revision
+        self.expected_replacement_head_forecast_id = expected_replacement_head_forecast_id
+        self.actual_replacement_head_forecast_id = actual_replacement_head_forecast_id
+        self.actual_replacement_forecast_revision = actual_replacement_forecast_revision
 
 
 # ------------------------------------------------------------------ enums
@@ -956,6 +970,10 @@ class ReplacementMatchupCandidate:
     new_opponent_id: str
     new_opponent_name: str
     latest_outcome_status: OutcomeStatus | None
+    latest_forecast_id: str | None = None
+    latest_forecast_revision: int | None = None
+    latest_outcome_id: str | None = None
+    latest_outcome_revision: int | None = None
 
 
 @dataclass(frozen=True)
@@ -3944,6 +3962,8 @@ class ForecastLedger:
         *,
         expected_head_outcome_id: Any = _UNSET,
         expected_head_forecast_id: Any = _UNSET,
+        expected_replacement_head_outcome_id: Any = _UNSET,
+        expected_replacement_head_forecast_id: Any = _UNSET,
         enforce_temporal_safeguards: bool = False,
         enforce_correction_policy: bool = False,
         enforce_scheduled_rounds: bool = False,
@@ -3952,10 +3972,10 @@ class ForecastLedger:
 
         Non-temporal validation runs outside the write lock. Inside the acquired
         ``BEGIN IMMEDIATE`` write transaction, this method revalidates optimistic concurrency
-        expectations (distinguishing an explicitly expected absent outcome ``None`` from an
-        unspecified expectation), enforces optional scheduled-round/correction/temporal
-        safeguards against the authoritative in-transaction UTC clock, and preserves existing
-        idempotency guarantees.
+        expectations for both the target matchup and (when linked) its replacement matchup
+        (distinguishing an explicitly expected absent outcome ``None`` from an unspecified
+        expectation), enforces optional scheduled-round/correction/temporal safeguards against
+        the authoritative in-transaction UTC clock, and preserves existing idempotency guarantees.
         """
         payload = _validate_outcome_payload(submission)
         if expected_head_outcome_id is not _UNSET and expected_head_outcome_id is not None:
@@ -3965,6 +3985,33 @@ class ForecastLedger:
         if expected_head_forecast_id is not _UNSET and expected_head_forecast_id is not None:
             expected_head_forecast_id = _validate_fighter_id(
                 expected_head_forecast_id, "expected_head_forecast_id", exc_cls=OutcomeValidationError
+            )
+        if (
+            expected_replacement_head_outcome_id is not _UNSET
+            or expected_replacement_head_forecast_id is not _UNSET
+        ):
+            if payload.replacement_matchup_id is None:
+                raise OutcomeValidationError(
+                    "expected_replacement_head_outcome_id and expected_replacement_head_forecast_id "
+                    "may only be specified when replacement_matchup_id is set."
+                )
+        if (
+            expected_replacement_head_outcome_id is not _UNSET
+            and expected_replacement_head_outcome_id is not None
+        ):
+            expected_replacement_head_outcome_id = _validate_fighter_id(
+                expected_replacement_head_outcome_id,
+                "expected_replacement_head_outcome_id",
+                exc_cls=OutcomeValidationError,
+            )
+        if (
+            expected_replacement_head_forecast_id is not _UNSET
+            and expected_replacement_head_forecast_id is not None
+        ):
+            expected_replacement_head_forecast_id = _validate_fighter_id(
+                expected_replacement_head_forecast_id,
+                "expected_replacement_head_forecast_id",
+                exc_cls=OutcomeValidationError,
             )
 
         conn = self._connect_existing()
@@ -4077,6 +4124,63 @@ class ForecastLedger:
                             actual_head_outcome_id=actual_oc_id,
                             actual_outcome_revision=actual_oc_rev,
                         )
+
+                if payload.replacement_matchup_id is not None:
+                    if expected_replacement_head_forecast_id is not _UNSET:
+                        repl_fc_row = conn.execute(
+                            """
+                            SELECT forecast_id, revision_number
+                            FROM forecasts
+                            WHERE matchup_id = ?
+                            ORDER BY revision_number DESC
+                            LIMIT 1
+                            """,
+                            (payload.replacement_matchup_id,),
+                        ).fetchone()
+                        actual_repl_fc_id = None if repl_fc_row is None else str(repl_fc_row["forecast_id"])
+                        actual_repl_fc_rev = None if repl_fc_row is None else int(repl_fc_row["revision_number"])
+                        if actual_repl_fc_id != expected_replacement_head_forecast_id:
+                            raise StaleOutcomeConflictError(
+                                f"Forecast context for linked replacement matchup {payload.replacement_matchup_id!r} "
+                                f"changed between preview and confirmation "
+                                f"(expected head forecast_id={expected_replacement_head_forecast_id!r}, "
+                                f"found {actual_repl_fc_id!r}, rev={actual_repl_fc_rev!r}). "
+                                "Refresh the preview before recording.",
+                                matchup_id=payload.matchup_id,
+                                conflict_kind="replacement_forecast_head",
+                                replacement_matchup_id=payload.replacement_matchup_id,
+                                expected_replacement_head_forecast_id=expected_replacement_head_forecast_id,
+                                actual_replacement_head_forecast_id=actual_repl_fc_id,
+                                actual_replacement_forecast_revision=actual_repl_fc_rev,
+                            )
+
+                    if expected_replacement_head_outcome_id is not _UNSET:
+                        repl_oc_row = conn.execute(
+                            """
+                            SELECT outcome_id, revision_number, outcome_status
+                            FROM outcomes
+                            WHERE matchup_id = ?
+                            ORDER BY revision_number DESC
+                            LIMIT 1
+                            """,
+                            (payload.replacement_matchup_id,),
+                        ).fetchone()
+                        actual_repl_oc_id = None if repl_oc_row is None else str(repl_oc_row["outcome_id"])
+                        actual_repl_oc_rev = None if repl_oc_row is None else int(repl_oc_row["revision_number"])
+                        if actual_repl_oc_id != expected_replacement_head_outcome_id:
+                            raise StaleOutcomeConflictError(
+                                f"Outcome state for linked replacement matchup {payload.replacement_matchup_id!r} "
+                                f"changed between preview and confirmation "
+                                f"(expected head outcome_id={expected_replacement_head_outcome_id!r}, "
+                                f"found {actual_repl_oc_id!r}, rev={actual_repl_oc_rev!r}). "
+                                "Refresh the preview before recording.",
+                                matchup_id=payload.matchup_id,
+                                conflict_kind="replacement_outcome_head",
+                                replacement_matchup_id=payload.replacement_matchup_id,
+                                expected_replacement_head_outcome_id=expected_replacement_head_outcome_id,
+                                actual_replacement_head_outcome_id=actual_repl_oc_id,
+                                actual_replacement_outcome_revision=actual_repl_oc_rev,
+                            )
 
                 scheduled_rounds = None if latest_fc_row is None else int(latest_fc_row["scheduled_rounds"])
                 if enforce_scheduled_rounds or enforce_correction_policy:
@@ -4529,7 +4633,11 @@ class ForecastLedger:
                         GROUP BY matchup_id
                     ),
                     ev_oc_heads AS (
-                        SELECT o.matchup_id, o.outcome_status
+                        SELECT
+                            o.matchup_id,
+                            o.outcome_id,
+                            o.revision_number AS outcome_revision,
+                            o.outcome_status
                         FROM outcomes o
                         JOIN (
                             SELECT o2.matchup_id, MAX(o2.revision_number) AS max_rev
@@ -4545,10 +4653,14 @@ class ForecastLedger:
                         m.canonical_fighter_1_id,
                         m.canonical_fighter_2_id,
                         m.created_at_utc,
+                        f.forecast_id AS latest_forecast_id,
+                        f.revision_number AS latest_forecast_revision,
                         f.fighter_a_id,
                         f.fighter_a_name,
                         f.fighter_b_id,
                         f.fighter_b_name,
+                        lo.outcome_id AS latest_outcome_id,
+                        lo.outcome_revision AS latest_outcome_revision,
                         lo.outcome_status AS latest_outcome_status
                     FROM matchups m
                     JOIN ev_fc_heads fh ON fh.matchup_id = m.matchup_id
@@ -4599,6 +4711,18 @@ class ForecastLedger:
                                 None
                                 if rr["latest_outcome_status"] is None
                                 else OutcomeStatus(str(rr["latest_outcome_status"]))
+                            ),
+                            latest_forecast_id=str(rr["latest_forecast_id"]),
+                            latest_forecast_revision=int(rr["latest_forecast_revision"]),
+                            latest_outcome_id=(
+                                None
+                                if rr["latest_outcome_id"] is None
+                                else str(rr["latest_outcome_id"])
+                            ),
+                            latest_outcome_revision=(
+                                None
+                                if rr["latest_outcome_revision"] is None
+                                else int(rr["latest_outcome_revision"])
                             ),
                         )
                     )

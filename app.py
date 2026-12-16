@@ -63,6 +63,8 @@ else:
         "settlement_correction_matchup_id",
         "settlement_form_context",
         "settlement_prev_status",
+        "settlement_inputs_digest",
+        "settlement_verified_digest",
         "settlement_reset_form_on_next_run",
         "settle_event",
         "settle_filter",

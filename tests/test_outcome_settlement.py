@@ -14,8 +14,8 @@ import threading
 
 import pytest
 
+import src.forecast_ledger as forecast_ledger_mod
 from src.forecast_ledger import (
-    DEFAULT_LEDGER_PATH,
     SCHEMA_VERSION,
     ArtifactDigest,
     BoutContext,
@@ -38,6 +38,7 @@ from src.forecast_ledger import (
     evaluate_outcome_temporal_guard,
 )
 from src.identity import ResolutionStatus
+import src.local_ledger as local_ledger_mod
 from src.local_ledger import LOCAL_LEDGER_ENABLE_ENV, LOCAL_LEDGER_PATH_ENV
 from src.outcome_settlement import (
     OutcomeSettlementService,
@@ -45,6 +46,7 @@ from src.outcome_settlement import (
     SettlementDraft,
     StaleSettlementPreviewError,
     compute_draft_digest,
+    compute_verification_digest,
     format_outcome_summary,
     format_settlement_category,
 )
@@ -64,13 +66,16 @@ class SteppableClock:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_ledger_env(monkeypatch: pytest.MonkeyPatch):
-    """Ensure local ledger environment variables are always isolated during tests."""
-    before_default = DEFAULT_LEDGER_PATH.exists()
+def _isolate_ledger_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Isolate ledger environment variables and default path to a temporary sentinel."""
+    sentinel_path = tmp_path / "isolated_default_sentinel" / "forecasts.sqlite3"
+    monkeypatch.setattr(local_ledger_mod, "DEFAULT_LEDGER_PATH", sentinel_path)
+    monkeypatch.setattr(forecast_ledger_mod, "DEFAULT_LEDGER_PATH", sentinel_path)
     monkeypatch.delenv(LOCAL_LEDGER_ENABLE_ENV, raising=False)
     monkeypatch.delenv(LOCAL_LEDGER_PATH_ENV, raising=False)
-    yield
-    assert DEFAULT_LEDGER_PATH.exists() == before_default
+    yield sentinel_path
+    assert not sentinel_path.exists()
+    assert not sentinel_path.parent.exists()
 
 
 def _prov() -> ModelProvenance:
@@ -1145,3 +1150,464 @@ def test_authoritative_in_tx_clock_unlinked_replacement_and_additional_methods(t
     )
     assert r_dq.write_result.record.outcome_method == "DQ"
     assert r_dq.write_result.record.winner_fighter_id == "f_4"
+
+
+# ------------------------------------------------------------------ 8. Linked replacement matchup concurrency & stale previews (Fix 2)
+def test_linked_replacement_stale_preview_cancelled_settled_corrected_and_forecast_changed(tmp_path: Path):
+    ledger_a, clock_a, cfg_key = _make_ledger(tmp_path, name="repl_stale.sqlite3")
+    clock_b = SteppableClock(datetime(2026, 12, 16, 13, 0, 0, tzinfo=timezone.utc))
+    ledger_b = ForecastLedger(ledger_a.db_path, clock=clock_b)
+
+    ev = EventRef("UFC Replacement Concurrency", "2026-12-20", event_source_ref="wikipedia:UFC_Repl_Conc")
+    # Pair 1: pending replacement -> cancelled
+    fr_ab = ledger_a.record_forecast(_sub(event=ev, fa_id="f_a", fa_name="Alpha", fb_id="f_b", fb_name="Beta"))
+    fr_ac = ledger_a.record_forecast(_sub(event=ev, fa_id="f_a", fa_name="Alpha", fb_id="f_c", fb_name="Charlie"))
+    # Pair 2: pending replacement -> competitively settled
+    fr_de = ledger_a.record_forecast(_sub(event=ev, fa_id="f_d", fa_name="Delta", fb_id="f_e", fb_name="Echo"))
+    fr_df = ledger_a.record_forecast(_sub(event=ev, fa_id="f_d", fa_name="Delta", fb_id="f_f", fb_name="Foxtrot"))
+    # Pair 3: already-settled replacement -> corrected
+    fr_gh = ledger_a.record_forecast(_sub(event=ev, fa_id="f_g", fa_name="Golf", fb_id="f_h", fb_name="Hotel"))
+    fr_gi = ledger_a.record_forecast(_sub(event=ev, fa_id="f_g", fa_name="Golf", fb_id="f_i", fb_name="India"))
+    # Pair 4: replacement forecast revision changes
+    fr_jk = ledger_a.record_forecast(_sub(event=ev, fa_id="f_j", fa_name="Juliet", fb_id="f_k", fb_name="Kilo"))
+    fr_jl = ledger_a.record_forecast(_sub(event=ev, fa_id="f_j", fa_name="Juliet", fb_id="f_l", fb_name="Lima"))
+
+    svc_a = OutcomeSettlementService(ledger_a)
+
+    # 1. Pending replacement becoming cancelled (pre-event)
+    d_ab = SettlementDraft(
+        event_id=fr_ab.record.event_id,
+        matchup_id=fr_ab.record.matchup_id,
+        is_correction=False,
+        outcome_status=OutcomeStatus.OPPONENT_REPLACED,
+        replacement_matchup_id=fr_ac.record.matchup_id,
+        source_ref="ufc:replace_b_with_c",
+        verified_occurred=True,
+    )
+    p_ab = svc_a.build_preview(draft=d_ab, ledger_config_key=cfg_key)
+    assert p_ab.proposed_replacement_summary is not None
+    assert "[Pending]" in p_ab.proposed_replacement_summary
+
+    # Session 2 cancels replacement matchup A vs C
+    ledger_b.record_outcome(
+        OutcomeSubmission(
+            matchup_id=fr_ac.record.matchup_id,
+            outcome_status=OutcomeStatus.CANCELLED,
+            source_ref="ufc:ac_cancelled",
+        ),
+        expected_head_outcome_id=None,
+        enforce_temporal_safeguards=True,
+    )
+
+    valid_ab, reasons_ab = svc_a.validate_pending_preview(
+        p_ab,
+        current_config_key=cfg_key,
+        current_draft=d_ab,
+        check_ledger_state=True,
+    )
+    assert valid_ab is False
+    assert any("replacement" in r.lower() for r in reasons_ab)
+    with pytest.raises(StaleSettlementPreviewError, match="replacement"):
+        svc_a.commit_preview(p_ab, current_config_key=cfg_key, current_draft=d_ab)
+    assert ledger_a.get_matchup_outcomes(fr_ab.record.matchup_id) == []
+
+    # Refreshed preview accurately shows [Cancelled] and allows legitimate historical replacement!
+    p_ab_refreshed = svc_a.build_preview(draft=d_ab, ledger_config_key=cfg_key)
+    assert p_ab_refreshed.proposed_replacement_summary is not None
+    assert "[Cancelled]" in p_ab_refreshed.proposed_replacement_summary
+    assert "[Pending]" not in p_ab_refreshed.proposed_replacement_summary
+    r_ab = svc_a.commit_preview(p_ab_refreshed, current_config_key=cfg_key, current_draft=d_ab)
+    assert r_ab.write_result.created is True
+    assert r_ab.replacement_summary is not None
+    assert "[Cancelled]" in r_ab.replacement_summary
+    assert "[Pending]" not in r_ab.replacement_summary
+
+    # Advance both clocks past UTC date-elapsed boundary for competitive settlements
+    post_event = datetime(2026, 12, 21, 6, 0, 0, tzinfo=timezone.utc)
+    clock_a.current = post_event
+    clock_b.current = post_event
+
+    # 2. Pending replacement becoming competitively settled
+    d_de = SettlementDraft(
+        event_id=fr_de.record.event_id,
+        matchup_id=fr_de.record.matchup_id,
+        is_correction=False,
+        outcome_status=OutcomeStatus.OPPONENT_REPLACED,
+        replacement_matchup_id=fr_df.record.matchup_id,
+        source_ref="ufc:replace_e_with_f",
+        verified_occurred=True,
+    )
+    p_de = svc_a.build_preview(draft=d_de, ledger_config_key=cfg_key)
+    assert p_de.proposed_replacement_summary is not None
+    assert "[Pending]" in p_de.proposed_replacement_summary
+
+    ledger_b.record_outcome(
+        OutcomeSubmission(
+            matchup_id=fr_df.record.matchup_id,
+            outcome_status=OutcomeStatus.WIN,
+            winner_fighter_id="f_d",
+            outcome_method="KO/TKO",
+            end_round=1,
+            source_ref="ufcstats:df_win",
+        ),
+        expected_head_outcome_id=None,
+        enforce_temporal_safeguards=True,
+    )
+
+    valid_de, reasons_de = svc_a.validate_pending_preview(
+        p_de,
+        current_config_key=cfg_key,
+        current_draft=d_de,
+        check_ledger_state=True,
+    )
+    assert valid_de is False
+    assert any("replacement" in r.lower() for r in reasons_de)
+    with pytest.raises(StaleSettlementPreviewError, match="replacement"):
+        svc_a.commit_preview(p_de, current_config_key=cfg_key, current_draft=d_de)
+    assert ledger_a.get_matchup_outcomes(fr_de.record.matchup_id) == []
+
+    p_de_refreshed = svc_a.build_preview(draft=d_de, ledger_config_key=cfg_key)
+    assert p_de_refreshed.proposed_replacement_summary is not None
+    assert "[Win]" in p_de_refreshed.proposed_replacement_summary
+    r_de = svc_a.commit_preview(p_de_refreshed, current_config_key=cfg_key, current_draft=d_de)
+    assert r_de.write_result.created is True
+    assert r_de.replacement_summary is not None and "[Win]" in r_de.replacement_summary
+
+    # 3. Existing replacement outcome being corrected
+    gi_rev1 = ledger_b.record_outcome(
+        OutcomeSubmission(
+            matchup_id=fr_gi.record.matchup_id,
+            outcome_status=OutcomeStatus.WIN,
+            winner_fighter_id="f_g",
+            outcome_method="DEC",
+            end_round=3,
+            source_ref="ufcstats:gi_rev1",
+        ),
+        expected_head_outcome_id=None,
+        enforce_temporal_safeguards=True,
+    )
+    d_gh = SettlementDraft(
+        event_id=fr_gh.record.event_id,
+        matchup_id=fr_gh.record.matchup_id,
+        is_correction=False,
+        outcome_status=OutcomeStatus.OPPONENT_REPLACED,
+        replacement_matchup_id=fr_gi.record.matchup_id,
+        source_ref="ufc:replace_h_with_i",
+        verified_occurred=True,
+    )
+    p_gh = svc_a.build_preview(draft=d_gh, ledger_config_key=cfg_key)
+    assert p_gh.proposed_replacement_summary is not None
+    assert "[Win]" in p_gh.proposed_replacement_summary
+
+    # Session 2 corrects G vs I from Win -> No contest
+    ledger_b.record_outcome(
+        OutcomeSubmission(
+            matchup_id=fr_gi.record.matchup_id,
+            outcome_status=OutcomeStatus.NO_CONTEST,
+            outcome_method="OTHER",
+            end_round=3,
+            source_ref="nsac:gi_overturned",
+            correction_reason="Commission overturned decision to no contest",
+        ),
+        expected_head_outcome_id=gi_rev1.record.outcome_id,
+        enforce_temporal_safeguards=True,
+        enforce_correction_policy=True,
+    )
+
+    valid_gh, reasons_gh = svc_a.validate_pending_preview(
+        p_gh,
+        current_config_key=cfg_key,
+        current_draft=d_gh,
+        check_ledger_state=True,
+    )
+    assert valid_gh is False
+    assert any("replacement" in r.lower() for r in reasons_gh)
+    with pytest.raises(StaleSettlementPreviewError, match="replacement"):
+        svc_a.commit_preview(p_gh, current_config_key=cfg_key, current_draft=d_gh)
+    assert ledger_a.get_matchup_outcomes(fr_gh.record.matchup_id) == []
+
+    p_gh_refreshed = svc_a.build_preview(draft=d_gh, ledger_config_key=cfg_key)
+    assert p_gh_refreshed.proposed_replacement_summary is not None
+    assert "[No contest]" in p_gh_refreshed.proposed_replacement_summary
+    r_gh = svc_a.commit_preview(p_gh_refreshed, current_config_key=cfg_key, current_draft=d_gh)
+    assert r_gh.write_result.created is True
+    assert r_gh.replacement_summary is not None and "[No contest]" in r_gh.replacement_summary
+
+    # 4. Replacement forecast revision changing
+    d_jk = SettlementDraft(
+        event_id=fr_jk.record.event_id,
+        matchup_id=fr_jk.record.matchup_id,
+        is_correction=False,
+        outcome_status=OutcomeStatus.OPPONENT_REPLACED,
+        replacement_matchup_id=fr_jl.record.matchup_id,
+        source_ref="ufc:replace_k_with_l",
+        verified_occurred=True,
+    )
+    p_jk = svc_a.build_preview(draft=d_jk, ledger_config_key=cfg_key)
+
+    # Session 2 records forecast rev 2 on replacement matchup J vs L (reversed orientation / updated prob)
+    clock_b.advance(minutes=10)
+    ledger_b.record_forecast(
+        _sub(event=ev, fa_id="f_l", fa_name="Lima", fb_id="f_j", fb_name="Juliet", prob_a=0.45)
+    )
+
+    valid_jk, reasons_jk = svc_a.validate_pending_preview(
+        p_jk,
+        current_config_key=cfg_key,
+        current_draft=d_jk,
+        check_ledger_state=True,
+    )
+    assert valid_jk is False
+    assert any("replacement" in r.lower() and "forecast" in r.lower() for r in reasons_jk)
+    with pytest.raises(StaleSettlementPreviewError, match="replacement"):
+        svc_a.commit_preview(p_jk, current_config_key=cfg_key, current_draft=d_jk)
+    assert ledger_a.get_matchup_outcomes(fr_jk.record.matchup_id) == []
+
+    p_jk_refreshed = svc_a.build_preview(draft=d_jk, ledger_config_key=cfg_key)
+    r_jk = svc_a.commit_preview(p_jk_refreshed, current_config_key=cfg_key, current_draft=d_jk)
+    assert r_jk.write_result.created is True
+
+
+def test_linked_replacement_tx_race_unchanged_unlinked_unrelated_and_backward_compat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    ledger_a, clock_a, cfg_key = _make_ledger(tmp_path, name="repl_race.sqlite3")
+    clock_b = SteppableClock(datetime(2026, 12, 16, 14, 0, 0, tzinfo=timezone.utc))
+    ledger_b = ForecastLedger(ledger_a.db_path, clock=clock_b)
+
+    ev1 = EventRef("UFC Repl Race 1", "2026-12-20", event_source_ref="wikipedia:UFC_Repl_Race_1")
+    ev2 = EventRef("UFC Repl Race 2", "2026-12-27", event_source_ref="wikipedia:UFC_Repl_Race_2")
+
+    # Race 1 (outcome change between service validation and BEGIN IMMEDIATE)
+    fr_r1 = ledger_a.record_forecast(_sub(event=ev1, fa_id="f_1", fa_name="One", fb_id="f_2", fb_name="Two"))
+    fr_r1_new = ledger_a.record_forecast(_sub(event=ev1, fa_id="f_1", fa_name="One", fb_id="f_3", fb_name="Three"))
+    # Race 2 (forecast change between service validation and BEGIN IMMEDIATE)
+    fr_r2 = ledger_a.record_forecast(_sub(event=ev1, fa_id="f_4", fa_name="Four", fb_id="f_5", fb_name="Five"))
+    fr_r2_new = ledger_a.record_forecast(_sub(event=ev1, fa_id="f_4", fa_name="Four", fb_id="f_6", fb_name="Six"))
+    # Unchanged replacement + unrelated matchup mutation
+    fr_ok = ledger_a.record_forecast(_sub(event=ev1, fa_id="f_7", fa_name="Seven", fb_id="f_8", fb_name="Eight"))
+    fr_ok_new = ledger_a.record_forecast(_sub(event=ev1, fa_id="f_7", fa_name="Seven", fb_id="f_9", fb_name="Nine"))
+    # Unlinked replacement
+    fr_unlinked = ledger_a.record_forecast(_sub(event=ev1, fa_id="f_10", fa_name="Ten", fb_id="f_11", fb_name="Eleven"))
+    fr_unlinked_cand = ledger_a.record_forecast(_sub(event=ev1, fa_id="f_10", fa_name="Ten", fb_id="f_12", fb_name="Twelve"))
+    # Unrelated matchups (same event + other event)
+    fr_unrel_same = ledger_a.record_forecast(_sub(event=ev1, fa_id="f_20", fa_name="Twenty", fb_id="f_21", fb_name="TwentyOne"))
+    fr_unrel_other = ledger_a.record_forecast(_sub(event=ev2, fa_id="f_30", fa_name="Thirty", fb_id="f_31", fb_name="ThirtyOne"))
+
+    svc_a = OutcomeSettlementService(ledger_a)
+
+    # 1. Linked outcome state changes BETWEEN service.validate_pending_preview and record_outcome BEGIN IMMEDIATE!
+    d_r1 = SettlementDraft(
+        event_id=fr_r1.record.event_id,
+        matchup_id=fr_r1.record.matchup_id,
+        is_correction=False,
+        outcome_status=OutcomeStatus.OPPONENT_REPLACED,
+        replacement_matchup_id=fr_r1_new.record.matchup_id,
+        source_ref="ufc:race_r1",
+        verified_occurred=True,
+    )
+    p_r1 = svc_a.build_preview(draft=d_r1, ledger_config_key=cfg_key)
+    orig_validate = svc_a.validate_pending_preview
+    injected_oc: list = []
+
+    def _validate_then_cancel_replacement(*args, **kwargs):
+        res = orig_validate(*args, **kwargs)
+        assert res == (True, [])
+        if not injected_oc:
+            injected_oc.append(
+                ledger_b.record_outcome(
+                    OutcomeSubmission(
+                        matchup_id=fr_r1_new.record.matchup_id,
+                        outcome_status=OutcomeStatus.CANCELLED,
+                        source_ref="ufc:interleaved_cancel",
+                    ),
+                    expected_head_outcome_id=None,
+                    enforce_temporal_safeguards=True,
+                )
+            )
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(svc_a, "validate_pending_preview", _validate_then_cancel_replacement)
+        with pytest.raises(StaleOutcomeConflictError) as oc_race_err:
+            svc_a.commit_preview(p_r1, current_config_key=cfg_key, current_draft=d_r1)
+    assert oc_race_err.value.conflict_kind == "replacement_outcome_head"
+    assert ledger_a.get_matchup_outcomes(fr_r1.record.matchup_id) == []
+
+    # 2. Linked forecast revision changes BETWEEN service.validate_pending_preview and record_outcome BEGIN IMMEDIATE!
+    d_r2 = SettlementDraft(
+        event_id=fr_r2.record.event_id,
+        matchup_id=fr_r2.record.matchup_id,
+        is_correction=False,
+        outcome_status=OutcomeStatus.OPPONENT_REPLACED,
+        replacement_matchup_id=fr_r2_new.record.matchup_id,
+        source_ref="ufc:race_r2",
+        verified_occurred=True,
+    )
+    p_r2 = svc_a.build_preview(draft=d_r2, ledger_config_key=cfg_key)
+    injected_fc: list = []
+
+    def _validate_then_revise_replacement_forecast(*args, **kwargs):
+        res = orig_validate(*args, **kwargs)
+        assert res == (True, [])
+        if not injected_fc:
+            clock_b.advance(minutes=5)
+            injected_fc.append(
+                ledger_b.record_forecast(
+                    _sub(event=ev1, fa_id="f_4", fa_name="Four", fb_id="f_6", fb_name="Six", prob_a=0.51)
+                )
+            )
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(svc_a, "validate_pending_preview", _validate_then_revise_replacement_forecast)
+        with pytest.raises(StaleOutcomeConflictError) as fc_race_err:
+            svc_a.commit_preview(p_r2, current_config_key=cfg_key, current_draft=d_r2)
+    assert fc_race_err.value.conflict_kind == "replacement_forecast_head"
+    assert ledger_a.get_matchup_outcomes(fr_r2.record.matchup_id) == []
+
+    # 3. Unchanged replacement confirmation succeeds EVEN WHEN unrelated matchups change (same event + other event)!
+    d_ok = SettlementDraft(
+        event_id=fr_ok.record.event_id,
+        matchup_id=fr_ok.record.matchup_id,
+        is_correction=False,
+        outcome_status=OutcomeStatus.OPPONENT_REPLACED,
+        replacement_matchup_id=fr_ok_new.record.matchup_id,
+        source_ref="ufc:unchanged_ok",
+        verified_occurred=True,
+    )
+    p_ok = svc_a.build_preview(draft=d_ok, ledger_config_key=cfg_key)
+
+    clock_b.advance(minutes=5)
+    ledger_b.record_forecast(
+        _sub(event=ev1, fa_id="f_20", fa_name="Twenty", fb_id="f_21", fb_name="TwentyOne", prob_a=0.52)
+    )
+    ledger_b.record_outcome(
+        OutcomeSubmission(
+            matchup_id=fr_unrel_same.record.matchup_id,
+            outcome_status=OutcomeStatus.CANCELLED,
+            source_ref="ufc:unrelated_same_event_cancel",
+        ),
+        expected_head_outcome_id=None,
+        enforce_temporal_safeguards=True,
+    )
+    ledger_b.record_outcome(
+        OutcomeSubmission(
+            matchup_id=fr_unrel_other.record.matchup_id,
+            outcome_status=OutcomeStatus.CANCELLED,
+            source_ref="ufc:unrelated_other_event_cancel",
+        ),
+        expected_head_outcome_id=None,
+        enforce_temporal_safeguards=True,
+    )
+
+    assert svc_a.validate_pending_preview(
+        p_ok, current_config_key=cfg_key, current_draft=d_ok, check_ledger_state=True
+    ) == (True, [])
+    r_ok = svc_a.commit_preview(p_ok, current_config_key=cfg_key, current_draft=d_ok)
+    assert r_ok.write_result.created is True
+    assert r_ok.write_result.record.replacement_matchup_id == fr_ok_new.record.matchup_id
+    assert r_ok.replacement_summary is not None and "[Pending]" in r_ok.replacement_summary
+
+    # 4. Unlinked replacement confirmation succeeds even if a candidate matchup changes between preview and commit!
+    d_unlinked = SettlementDraft(
+        event_id=fr_unlinked.record.event_id,
+        matchup_id=fr_unlinked.record.matchup_id,
+        is_correction=False,
+        outcome_status=OutcomeStatus.OPPONENT_REPLACED,
+        replacement_matchup_id=None,
+        source_ref="ufc:unlinked_ok",
+        verified_occurred=True,
+    )
+    p_unlinked = svc_a.build_preview(draft=d_unlinked, ledger_config_key=cfg_key)
+    ledger_b.record_outcome(
+        OutcomeSubmission(
+            matchup_id=fr_unlinked_cand.record.matchup_id,
+            outcome_status=OutcomeStatus.CANCELLED,
+            source_ref="ufc:unlinked_candidate_cancel",
+        ),
+        expected_head_outcome_id=None,
+        enforce_temporal_safeguards=True,
+    )
+    assert svc_a.validate_pending_preview(
+        p_unlinked, current_config_key=cfg_key, current_draft=d_unlinked, check_ledger_state=True
+    ) == (True, [])
+    r_unlinked = svc_a.commit_preview(p_unlinked, current_config_key=cfg_key, current_draft=d_unlinked)
+    assert r_unlinked.write_result.created is True
+    assert r_unlinked.write_result.record.replacement_matchup_id is None
+
+    # 5. Direct ForecastLedger.record_outcome backward compatibility (omitted expectation vs explicit None)!
+    # fr_r1_new already has a CANCELLED outcome from step 1; direct caller omitting expected_replacement_* succeeds:
+    direct_sub = OutcomeSubmission(
+        matchup_id=fr_r1.record.matchup_id,
+        outcome_status=OutcomeStatus.OPPONENT_REPLACED,
+        replacement_matchup_id=fr_r1_new.record.matchup_id,
+        source_ref="ufc:direct_compat",
+    )
+    # Explicitly expecting absent replacement outcome (None) MUST fail with StaleOutcomeConflictError!
+    with pytest.raises(StaleOutcomeConflictError) as direct_err:
+        ledger_a.record_outcome(
+            direct_sub,
+            expected_head_outcome_id=None,
+            expected_replacement_head_outcome_id=None,
+        )
+    assert direct_err.value.conflict_kind == "replacement_outcome_head"
+    assert ledger_a.get_matchup_outcomes(fr_r1.record.matchup_id) == []
+
+    # Specifying replacement head expectation on an unlinked outcome raises OutcomeValidationError!
+    with pytest.raises(OutcomeValidationError, match="replacement_matchup_id"):
+        ledger_a.record_outcome(
+            OutcomeSubmission(
+                matchup_id=fr_r1.record.matchup_id,
+                outcome_status=OutcomeStatus.OPPONENT_REPLACED,
+                replacement_matchup_id=None,
+                source_ref="ufc:bad_expectation",
+            ),
+            expected_replacement_head_outcome_id=None,
+        )
+
+    # Omitting replacement expectations preserves existing direct-caller behavior!
+    compat_res = ledger_a.record_outcome(direct_sub)
+    assert compat_res.created is True
+    assert compat_res.record.replacement_matchup_id == fr_r1_new.record.matchup_id
+
+
+def test_compute_verification_digest_excludes_checkbox_and_tracks_all_substantive_fields():
+    base = SettlementDraft(
+        event_id="ev_1",
+        matchup_id="mu_1",
+        is_correction=False,
+        outcome_status=OutcomeStatus.WIN,
+        winner_fighter_id="f_a",
+        outcome_method="KO/TKO",
+        end_round=1,
+        replacement_matchup_id=None,
+        source_ref="ufcstats:src_1",
+        correction_reason=None,
+        notes="Initial note",
+        verified_occurred=False,
+    )
+    base_digest = compute_verification_digest(base)
+
+    # Toggling verified_occurred alone MUST NOT change verification digest (while draft digest changes)
+    checked = SettlementDraft(**{**base.__dict__, "verified_occurred": True})
+    assert compute_verification_digest(checked) == base_digest
+    assert compute_draft_digest(checked) != compute_draft_digest(base)
+
+    # Changing ANY substantive input MUST produce a distinct verification digest
+    mutations = [
+        {"event_id": "ev_2"},
+        {"matchup_id": "mu_2"},
+        {"is_correction": True},
+        {"outcome_status": OutcomeStatus.CANCELLED},
+        {"winner_fighter_id": "f_b"},
+        {"outcome_method": "SUB"},
+        {"end_round": 2},
+        {"replacement_matchup_id": "mu_repl"},
+        {"source_ref": "ufcstats:src_2"},
+        {"correction_reason": "Updated reason"},
+        {"notes": "Updated note"},
+    ]
+    for change in mutations:
+        mutated = SettlementDraft(**{**base.__dict__, **change})
+        assert compute_verification_digest(mutated) != base_digest, change

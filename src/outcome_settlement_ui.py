@@ -30,6 +30,7 @@ from src.outcome_settlement import (
     SettlementDraft,
     SettlementPreview,
     StaleSettlementPreviewError,
+    compute_verification_digest,
     format_fighter_identity,
     format_outcome_method_label,
     format_outcome_status_label,
@@ -52,6 +53,8 @@ SETTLEMENT_SESSION_KEYS: tuple[str, ...] = (
     "settlement_correction_matchup_id",
     "settlement_form_context",
     "settlement_prev_status",
+    "settlement_inputs_digest",
+    "settlement_verified_digest",
     "settlement_reset_form_on_next_run",
     "settle_event",
     "settle_filter",
@@ -107,6 +110,8 @@ def _reset_form_widgets() -> None:
     for key, default in _FORM_WIDGET_DEFAULTS.items():
         st.session_state[key] = default
     st.session_state["settlement_prev_status"] = ""
+    st.session_state["settlement_inputs_digest"] = None
+    st.session_state["settlement_verified_digest"] = None
 
 
 def _render_notice() -> None:
@@ -135,6 +140,43 @@ def _invalidate_pending_preview(reason_message: str) -> None:
         st.error(msg)
     else:
         st.warning(msg)
+
+
+def _revalidate_pending_preview(
+    service: OutcomeSettlementService,
+    pending: SettlementPreview,
+    *,
+    current_config_key: tuple[bool, str, str | None],
+    current_draft: SettlementDraft | None,
+    check_ledger_state: bool = True,
+    fallback_reason: str | None = None,
+) -> SettlementPreview | None:
+    """Revalidate a pending preview against live inputs and ledger state, failing closed on read errors."""
+    try:
+        is_valid, stale_reasons = service.validate_pending_preview(
+            pending,
+            current_config_key=current_config_key,
+            current_draft=current_draft,
+            check_ledger_state=check_ledger_state,
+        )
+    except (LedgerError, sqlite3.Error, OSError) as exc:
+        st.session_state.pop("settlement_pending_preview", None)
+        st.error(
+            "Pending outcome preview was invalidated because the local ledger could not be "
+            f"revalidated ({exc}). No outcome was recorded. Once the database is available, "
+            "prepare a fresh preview before confirming."
+        )
+        return None
+
+    if not is_valid:
+        detail_reason = (
+            " ".join(stale_reasons)
+            if stale_reasons
+            else (fallback_reason or "preview is no longer valid")
+        )
+        _invalidate_pending_preview(detail_reason)
+        return None
+    return pending
 
 
 def _render_last_commit_banner(ledger_cfg: LocalLedgerConfig) -> None:
@@ -376,6 +418,11 @@ def render_outcome_settlement_tab(ledger_cfg: LocalLedgerConfig) -> None:
     except (LedgerError, sqlite3.Error, OSError) as exc:
         _invalidate_pending_preview(f"could not query event matchups: {exc}")
         st.error(f"Could not query matchups for this event: {exc}")
+        st.session_state["ledger_settlement_state"] = {
+            "is_ready": False,
+            "state": "read_error",
+            "has_pending_preview": False,
+        }
         return
 
     with pc2:
@@ -390,24 +437,36 @@ def render_outcome_settlement_tab(ledger_cfg: LocalLedgerConfig) -> None:
         )
 
     if cur_mu_page != req_mu_page:
-        mu_page = service.list_event_matchups(
-            selected_event_id,
-            status_filter=status_filter,
-            limit=int(mu_page_size),
-            offset=(int(cur_mu_page) - 1) * int(mu_page_size),
-        )
+        try:
+            mu_page = service.list_event_matchups(
+                selected_event_id,
+                status_filter=status_filter,
+                limit=int(mu_page_size),
+                offset=(int(cur_mu_page) - 1) * int(mu_page_size),
+            )
+        except (LedgerError, sqlite3.Error, OSError) as exc:
+            _invalidate_pending_preview(f"could not query event matchups: {exc}")
+            st.error(f"Could not query matchups for this event: {exc}")
+            st.session_state["ledger_settlement_state"] = {
+                "is_ready": False,
+                "state": "read_error",
+                "has_pending_preview": False,
+            }
+            return
 
     if not mu_page.entries:
         pending_check: SettlementPreview | None = st.session_state.get("settlement_pending_preview")
         if pending_check is not None:
-            _, stale_reasons = service.validate_pending_preview(
+            still_valid = _revalidate_pending_preview(
+                service,
                 pending_check,
                 current_config_key=ledger_cfg.config_key,
                 current_draft=None,
                 check_ledger_state=True,
+                fallback_reason="selected matchup is no longer visible",
             )
-            detail_reason = " ".join(stale_reasons) if stale_reasons else "selected matchup is no longer visible"
-            _invalidate_pending_preview(detail_reason)
+            if still_valid is not None:
+                _invalidate_pending_preview("selected matchup is no longer visible")
         if status_filter == "pending":
             st.info(
                 "No pending matchups remain for this event — all recorded matchups are settled. "
@@ -480,11 +539,25 @@ def render_outcome_settlement_tab(ledger_cfg: LocalLedgerConfig) -> None:
     except (LedgerError, sqlite3.Error, OSError) as exc:
         _invalidate_pending_preview(f"could not load matchup details: {exc}")
         st.error(f"Could not load matchup details: {exc}")
+        st.session_state["ledger_settlement_state"] = {
+            "is_ready": False,
+            "state": "read_error",
+            "has_pending_preview": False,
+        }
         return
 
     if detail is None:
         _invalidate_pending_preview("selected matchup is no longer available in the ledger")
         st.error(f"Matchup `{selected_matchup_id}` could not be found in the ledger.")
+        st.session_state["ledger_settlement_state"] = {
+            "is_ready": True,
+            "state": status.state.value,
+            "selected_event_id": selected_event_id,
+            "status_filter": status_filter,
+            "visible_matchup_ids": visible_mu_ids,
+            "selected_matchup_id": None,
+            "has_pending_preview": False,
+        }
         return
 
     fc = detail.latest_forecast
@@ -508,7 +581,8 @@ def render_outcome_settlement_tab(ledger_cfg: LocalLedgerConfig) -> None:
         pending_existing: SettlementPreview | None = st.session_state.get("settlement_pending_preview")
         if pending_existing is not None:
             # Check live ledger state first to surface concurrent external changes accurately.
-            _, live_reasons = service.validate_pending_preview(
+            still_valid = _revalidate_pending_preview(
+                service,
                 pending_existing,
                 current_config_key=ledger_cfg.config_key,
                 current_draft=SettlementDraft(
@@ -518,8 +592,10 @@ def render_outcome_settlement_tab(ledger_cfg: LocalLedgerConfig) -> None:
                     outcome_status=None,
                 ),
                 check_ledger_state=True,
+                fallback_reason="selection changed",
             )
-            _invalidate_pending_preview(" ".join(live_reasons) if live_reasons else "selection changed")
+            if still_valid is not None:
+                _invalidate_pending_preview("selection changed")
         needs_form_reset = True
         st.session_state["settlement_form_context"] = form_context
     if needs_form_reset:
@@ -616,7 +692,13 @@ def render_outcome_settlement_tab(ledger_cfg: LocalLedgerConfig) -> None:
                     offset=0,
                 )
         except (LedgerError, sqlite3.Error, OSError) as exc:
+            _invalidate_pending_preview(f"could not query outcome history: {exc}")
             st.error(f"Could not query outcome history: {exc}")
+            st.session_state["ledger_settlement_state"] = {
+                "is_ready": False,
+                "state": "read_error",
+                "has_pending_preview": False,
+            }
             return
 
         with hc2:
@@ -631,11 +713,21 @@ def render_outcome_settlement_tab(ledger_cfg: LocalLedgerConfig) -> None:
             )
 
         if cur_h_page != req_h_page:
-            oc_hist_page = service.get_outcome_history(
-                selected_matchup_id,
-                limit=int(hist_page_size),
-                offset=(int(cur_h_page) - 1) * int(hist_page_size),
-            )
+            try:
+                oc_hist_page = service.get_outcome_history(
+                    selected_matchup_id,
+                    limit=int(hist_page_size),
+                    offset=(int(cur_h_page) - 1) * int(hist_page_size),
+                )
+            except (LedgerError, sqlite3.Error, OSError) as exc:
+                _invalidate_pending_preview(f"could not query outcome history: {exc}")
+                st.error(f"Could not query outcome history: {exc}")
+                st.session_state["ledger_settlement_state"] = {
+                    "is_ready": False,
+                    "state": "read_error",
+                    "has_pending_preview": False,
+                }
+                return
 
         visible_hist_outcome_ids = [e.record.outcome_id for e in oc_hist_page.entries]
         h_start = oc_hist_page.offset + 1 if oc_hist_page.entries else 0
@@ -896,13 +988,54 @@ def render_outcome_settlement_tab(ledger_cfg: LocalLedgerConfig) -> None:
             placeholder="Explain why the prior outcome revision is being superseded",
         )
 
+    substantive_draft = SettlementDraft(
+        event_id=selected_event_id,
+        matchup_id=selected_matchup_id,
+        is_correction=correction_mode,
+        outcome_status=selected_status_enum,
+        winner_fighter_id=winner_val,
+        outcome_method=method_val,
+        end_round=round_val,
+        replacement_matchup_id=repl_val,
+        source_ref=source_ref_val,
+        correction_reason=correction_reason_val if correction_mode else None,
+        notes=notes_val or None,
+        verified_occurred=False,
+    )
+    current_verification_digest = compute_verification_digest(substantive_draft)
+    prev_inputs_digest = st.session_state.get("settlement_inputs_digest")
+    verified_digest = st.session_state.get("settlement_verified_digest")
+    verification_invalidated = False
+    if (
+        prev_inputs_digest != current_verification_digest
+        or (verified_digest is not None and verified_digest != current_verification_digest)
+    ):
+        if st.session_state.get("settle_verified"):
+            verification_invalidated = True
+        st.session_state["settle_verified"] = False
+        st.session_state["settlement_verified_digest"] = None
+    st.session_state["settlement_inputs_digest"] = current_verification_digest
+
+    if verification_invalidated:
+        st.info(
+            "Operator verification was cleared because settlement inputs changed. "
+            "Review the updated details and check the verification box again before previewing."
+        )
+
     verify_label = (
         "I confirm this cancellation or opponent replacement has been verified from the cited source."
         if selected_status_enum in (OutcomeStatus.CANCELLED, OutcomeStatus.OPPONENT_REPLACED)
         else "I confirm this bout has actually occurred and I have verified the official result from the cited source."
     )
     verified_val = st.checkbox(verify_label, key="settle_verified")
+    if verified_val:
+        st.session_state["settlement_verified_digest"] = current_verification_digest
+    else:
+        st.session_state["settlement_verified_digest"] = None
 
+    verified_for_current_inputs = bool(
+        verified_val and st.session_state.get("settlement_verified_digest") == current_verification_digest
+    )
     current_draft = SettlementDraft(
         event_id=selected_event_id,
         matchup_id=selected_matchup_id,
@@ -915,22 +1048,20 @@ def render_outcome_settlement_tab(ledger_cfg: LocalLedgerConfig) -> None:
         source_ref=source_ref_val,
         correction_reason=correction_reason_val if correction_mode else None,
         notes=notes_val or None,
-        verified_occurred=bool(verified_val),
+        verified_occurred=verified_for_current_inputs,
     )
 
     # Validate any existing pending preview against CURRENT config, form inputs, and ledger heads
     # BEFORE allowing confirmation.
     pending: SettlementPreview | None = st.session_state.get("settlement_pending_preview")
     if pending is not None:
-        is_valid, stale_reasons = service.validate_pending_preview(
+        pending = _revalidate_pending_preview(
+            service,
             pending,
             current_config_key=ledger_cfg.config_key,
             current_draft=current_draft,
             check_ledger_state=True,
         )
-        if not is_valid:
-            _invalidate_pending_preview(" ".join(stale_reasons))
-            pending = None
 
     preview_btn_label = "Preview outcome correction" if correction_mode else "Preview outcome settlement"
     preview_clicked = st.button(
