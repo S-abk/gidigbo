@@ -1,4 +1,4 @@
-# Prospective Forecast Evaluation & Dashboard (M5B.1 & M5B.2)
+# Prospective Forecast Evaluation & Dashboard (M5B.1 through M5B.3a)
 
 This document specifies Gidigbo's standalone, read-only prospective forecast evaluation engine
 implemented in [`src/prospective_evaluation.py`](../src/prospective_evaluation.py) (verified in
@@ -19,7 +19,7 @@ loading, or network access.
 > read-only snapshot isolation, deterministic selection, cohort segregation, exclusion accounting,
 > mathematical scoring rules, and audit metadata. M5B.2 exposes that approved evaluation engine
 > through the opt-in local **Forecast Performance** Streamlit dashboard tab. Statistical
-> significance testing, confidence intervals / bootstrap comparisons, combined winner+method
+> significance testing, bootstrap comparisons, combined winner+method
 > metrics, round/goes-the-distance analytics, betting or financial return calculations, and
 > model promotion remain intentionally out of scope.
 
@@ -401,7 +401,7 @@ inheriting from `LedgerError` (never raw `ValueError` or `TypeError` from unvali
   `recorded_at_utc < first_outcome_recorded_at_utc`) relies on timestamps recorded by the
   local ledger host clock (see [`docs/forecast-ledger.md`](forecast-ledger.md#9-local-clock-and-tampering-limitations)).
 - **Deferred analytics:** Combined winner-and-method scoring, round-of-finish accuracy,
-  goes-the-distance metrics, confidence intervals / bootstrap comparisons, significance tests,
+  goes-the-distance metrics, bootstrap comparisons, significance tests,
   and model promotion remain intentionally out of scope.
 - **WAL mode on read-only parent directories:** Standard `mode=ro` supports concurrent WAL
   readers and read-only (`0444`) database files when WAL shared-memory (`-shm`) is accessible;
@@ -533,3 +533,91 @@ controls, layout, and session-state coordination).
   closed with a sanitized, actionable operator message—never displaying a stale prior report
   as current, never printing raw tracebacks, and never creating, initializing, migrating,
   repairing, or modifying any database file.
+
+## 13. Read-only winner uncertainty (M5B.3a)
+
+[`src.prospective_uncertainty`](../src/prospective_uncertainty.py) consumes an immutable
+`ProspectiveEvaluationReport`. It performs no database, model, predictor or UI work.
+The report already resolves eligible pre-event revisions, corrections, orientation,
+filters and exclusions. Historical replay and historical test performance remain separate.
+For example, given a report from a synthetic ledger evaluated with
+`EvaluationConfig(include_combined_summary=True)`:
+
+```python
+from src.forecast_ledger import MatchupCohort
+from src.prospective_uncertainty import UncertaintyConfig, evaluate_uncertainty
+
+primary = evaluate_uncertainty(synthetic_report)
+secondary = evaluate_uncertainty(synthetic_report, cohort=MatchupCohort.KNOWN_ZERO_HISTORY)
+pooled = evaluate_uncertainty(synthetic_report, combined=True,
+                              config=UncertaintyConfig(confidence=0.90, seed=7))
+print(primary.brier_score.estimate, primary.brier_score.bootstrap.reason)
+```
+
+Each call uses the chosen summary's own `evaluated_matchup_ids`. Requesting pooling
+without a combined summary, mixing scope arguments or supplying inconsistent IDs,
+classifications, contributions or winner totals fails with `ValueError`.
+The frozen `UncertaintyReport` retains evaluation policy and filters in
+`evaluation_config`, statistical `config`, cohorts, evaluated IDs, evaluated model
+and dataset provenance, and authoritative winner metrics. Report warnings flag
+mixed releases and explicit pooling. Each `MetricUncertainty` carries its point
+estimate, contributing matchup and event counts, coverage warnings and a
+`BootstrapInterval`. Interval reasons and warnings use the string enum `Evidence`.
+
+**Zero evaluated forecasts produce unavailable performance and uncertainty estimates**
+(`None`), even with pending forecasts. When all observations are exact directional
+ties, only accuracy is unavailable. Ties retain both loss contributions. A missing
+interval leaves a valid estimate intact, including zero and negative skill.
+
+### Matchup-level Wilson interval
+
+For `k` authoritative correct directions among `n` non-ties, let `p=k/n` and
+`z` be the standard normal quantile at `(1+confidence)/2`. The two endpoints are
+
+```text
+(k + z²/2 ± z sqrt(k(1-p) + z²/4)) / (n + z²)
+```
+
+`accuracy_wilson` stays within [0, 1] and is unavailable at n=0. This score
+interval assumes independent matchups with a common success probability.
+It carries an independence warning and provides no event-cluster adjustment.
+
+### Whole-event percentile intervals
+
+Defaults are 95% confidence, 2,000 repetitions, seed 42 and 20 contributing events.
+Confidence must be strictly between 0 and 1 with a distinguishable normal tail.
+Repetitions and minimum events are integers of at least two. Each metric starts
+a private Python random generator from the integer seed. Sorting matchup and event
+IDs makes repeats invariant to input order on the same runtime.
+
+For each metric, group by stable event ID and retain the sum of contributions and
+number of observations. Accuracy uses correctness indicators for non-ties only.
+Binary Brier and natural log loss use all evaluated contributions exactly as scored.
+With E contributing events, each replicate draws E events uniformly with replacement.
+Add the totals and counts once per draw, including every repeated draw, then divide
+the summed total by the summed count. This preserves matchup weighting even when
+card sizes differ. The sequential calculation stores grouped observations, one
+event sample and one metric's replicate values at a time.
+
+For tail probability q=(1-confidence)/2, interpolate linearly between neighboring
+sorted values at zero-based positions (R-1)q and (R-1)(1-q) for R replicates.
+Brier skill is 1 minus mean Brier divided by the evaluator's neutral baseline 0.25.
+Transform the upper endpoint first and the lower second. Negative skill is retained.
+
+### Reporting policy and interpretation
+
+- A single contributing event has its own reason. Below the configurable minimum,
+  resampling is skipped and valid and invalid counts are both zero. The default
+  20-event threshold is a conservative reporting policy with no coverage guarantee.
+  Independent descriptive warnings mark 1–9 events as very limited and 10–29 as limited.
+- Requested, valid and invalid counts accompany each bootstrap. Nonfinite inputs
+  fail validation. All attempted replicates must be finite. Any invalid replicate
+  suppresses the interval. Coincident percentile endpoints, including relative
+  rounding noise up to 1e-15, also suppress it. A constant sample cannot establish
+  certainty. Small samples or few repetitions can give unstable or discrete limits.
+- Nominal confidence describes long-run interval coverage under the sampling
+  assumptions. Resampling preserves within-event dependence and treats events as
+  independent, representative clusters. Recurring fighters can link events.
+  Temporal drift, changing model releases and pooled cohorts can alter the target
+  population. These intervals describe uncertainty in the selected prospective
+  sample and provide no test of differences or prediction for a future card.
