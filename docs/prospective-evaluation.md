@@ -1,4 +1,4 @@
-# Prospective Forecast Evaluation & Dashboard (M5B.1 through M5B.3a)
+# Prospective Forecast Evaluation & Dashboard (M5B.1 through M5B.3b.1)
 
 This document specifies Gidigbo's standalone, read-only prospective forecast evaluation engine
 implemented in [`src/prospective_evaluation.py`](../src/prospective_evaluation.py) (verified in
@@ -621,3 +621,83 @@ Transform the upper endpoint first and the lower second. Negative skill is retai
   Temporal drift, changing model releases and pooled cohorts can alter the target
   population. These intervals describe uncertainty in the selected prospective
   sample and provide no test of differences or prediction for a future card.
+
+## 14. Paired prospective selection (M5B.3b.1)
+
+`src.prospective_comparison` identifies matchups suitable for a future winner
+comparison. **Paired selection alone establishes no statistical superiority.**
+It produces no aggregate scores, intervals, method comparison or dashboard output.
+
+For example, given an initialized temporary synthetic ledger containing two
+releases with these example digests, select the default known-history cohort.
+
+```python
+from src.prospective_comparison import ComparisonConfig, select_paired_forecasts
+
+config = ComparisonConfig(reference_fingerprint="a" * 64, candidate_fingerprint="b" * 64)
+report = select_paired_forecasts(synthetic_ledger_path, config)
+print(report.coverage.reference_only, report.coverage.count("pending"))
+for pair in report.competitive_pairs:
+    for fighter, probabilities in zip(pair.fighter_ids, pair.probabilities):
+        print(fighter, probabilities, pair.outcome.winner_fighter_id)
+```
+
+Use distinct complete lowercase SHA-256 fingerprints (64 hexadecimal digits).
+Versions are descriptive and may coincide. A missing release leaves its side
+empty and yields zero pairs. The reader requires an existing schema-v2 ledger.
+One read-only SQLite transaction covers schema and foreign-key checks, both
+ordered selections and all outcome revisions, even during concurrent WAL writes.
+
+M5B.1 ranks globally per matchup before applying reporting filters. Here each
+query restricts the fingerprint **before** ranking per matchup. For A/B/A,
+`FIRST_ELIGIBLE` (default) picks revisions 1 and 2 for A and B.
+`LATEST_ELIGIBLE` picks 3 and 2. Both use revision number then forecast ID.
+There is no substitution after validation, compatibility checks or filtering.
+
+The shared SQL requires stored prospective eligibility, excludes replays and
+compares UTC microseconds strictly before both the stored cutoff and the earliest
+outcome recording. Equality fails. Any malformed prospective candidate timestamp
+in either requested partition or any malformed outcome timestamp blocks pairing.
+The latest outcome revision controls settlement. The audit retains its ID,
+revision, source, correction reason, first recording time and revision count.
+Invalid latest outcomes never restore an earlier winner.
+
+### Reading coverage
+
+Every ledger matchup appears once in `report.matchups`, including other releases
+and filtered events. Each side records revision and qualifying counts, selected
+ID and revision, parsed forecast when valid, reasons and overlapping exclusion
+diagnostics. The immutable forecast retains original orientation, probabilities,
+timing, model and dataset provenance. `pair.probabilities` indexes both stored
+probabilities directly by canonical fighter ID, in reference then candidate order.
+
+* Presence counts any revision of that release. The independent SQL qualification
+  partition reconciles as `total_matchups = reference_only + candidate_only + neither + both`
+  before validation and filters. Excluded revisions count requested revisions
+  failing SQL eligibility. Replay, stored exclusion, cutoff and post-outcome
+  diagnostics can overlap. Do not add these to the matchup counts.
+* `sum(dict(coverage.dispositions).values()) == total_matchups`. The first
+  applicable disposition wins, in the order below.
+* `compatible_pairs = pending + win + draw + no_contest + cancelled + opponent_replaced`.
+  Only `win` enters `competitive_pairs`, with one authoritative winner belonging
+  to the stable fighter pair. Replacements remain separate matchups.
+
+1. Apply `event_ids` (None means all, an empty sequence means none).
+2. Reject inconsistent canonical order or derived matchup identity, then invalid
+   outcomes, then invalid forecasts including participant, event and orientation
+   inconsistencies. Inspect the side reasons for details.
+3. Classify neither, reference only or candidate only when a selection is missing.
+4. Reject differences in canonical weight class, scheduled rounds, title status
+   or cutoff instant. Then reject different cohorts, then pairs outside the
+   requested cohort (default `KNOWN_WITH_HISTORY`). Select `KNOWN_ZERO_HISTORY`
+   or `UNKNOWN_EXTERNAL` separately.
+5. Reject absolute recording gaps strictly greater than `max_gap_seconds` if
+   supplied. Otherwise retain the pair and classify pending or by outcome.
+
+The default allows different recording times. Inspect `gap_seconds` and
+`provenance_differences` (dataset commit, historical horizon and predictor
+as-of date). Releases may have had different information available. Differences
+cannot be attributed to architecture alone. Missing releases and uneven event
+coverage can make the overlap unrepresentative. Retrospectively choosing releases,
+policies, cohorts, events or gap limits after observing results can bias subsequent
+comparisons. Specify them in advance and report coverage alongside any later analysis.

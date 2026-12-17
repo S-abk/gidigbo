@@ -1568,8 +1568,12 @@ def _validate_foreign_keys_readonly(conn: sqlite3.Connection, db_path: Path) -> 
     )
 
 
-def _build_snapshot_matchup_sql(policy: ForecastSelectionPolicy) -> str:
+def _build_snapshot_matchup_sql(
+    policy: ForecastSelectionPolicy, *, restrict_fingerprint: bool = False,
+) -> str:
     """Return the single-pass CTE SQL query selecting at most one qualifying forecast per matchup."""
+    # Comparison binds one fingerprint before ranking. Benchmark filters stay post-selection.
+    restriction = "WHERE f.model_artifact_fingerprint = ?" if restrict_fingerprint else ""
     if policy is ForecastSelectionPolicy.FIRST_ELIGIBLE:
         rev_dir = "ASC"
     elif policy is ForecastSelectionPolicy.LATEST_ELIGIBLE:
@@ -1673,6 +1677,7 @@ def _build_snapshot_matchup_sql(policy: ForecastSelectionPolicy) -> str:
             COALESCE(oa.invalid_outcome_ts_count, 0) AS invalid_outcome_ts_count
         FROM forecasts f
         LEFT JOIN outcome_agg oa ON oa.matchup_id = f.matchup_id
+        {restriction}
     ),
     forecast_classified AS (
         SELECT
@@ -1767,6 +1772,7 @@ def _build_snapshot_matchup_sql(policy: ForecastSelectionPolicy) -> str:
         COALESCE(fa.invalid_candidate_ts_count, 0) AS invalid_candidate_ts_count,
 
         sf.forecast_id AS sf_forecast_id,
+        sf.event_id AS sf_event_id,
         sf.revision_number AS sf_revision_number,
         sf.recorded_at_utc AS sf_recorded_at_utc,
         sf.eligibility_cutoff_utc AS sf_eligibility_cutoff_utc,
