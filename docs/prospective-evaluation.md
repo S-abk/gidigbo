@@ -1,0 +1,340 @@
+# Prospective Forecast Evaluation Engine (M5B.1)
+
+This document specifies Gidigbo's standalone, read-only prospective forecast evaluation engine
+implemented in [`src/prospective_evaluation.py`](../src/prospective_evaluation.py) and
+verified in [`tests/test_prospective_evaluation.py`](../tests/test_prospective_evaluation.py).
+
+The evaluation engine scores immutable pre-event forecasts recorded in Gidigbo's schema v2
+SQLite forecast ledger (see [`docs/forecast-ledger.md`](forecast-ledger.md)) against
+authoritative settled outcomes without initializing, migrating, or writing to any database
+file, and without depending on Streamlit, `Predictor` initialization, model loading, dataset
+loading, or network access.
+
+> **Scope note (M5B.1):** M5B.1 establishes UI-independent evaluation correctness, read-only
+> snapshot isolation, deterministic selection, cohort segregation, exclusion accounting,
+> mathematical scoring rules, and audit metadata. The Streamlit dashboard (M5B.2), statistical
+> significance testing, confidence intervals / bootstrap comparisons, combined winner+method
+> metrics, round/goes-the-distance analytics, betting or financial return calculations, and
+> model promotion remain intentionally out of scope.
+
+---
+
+## 1. Evaluation Population and Primary Benchmark Definition
+
+- **Unit of analysis:** One unique recorded `matchup_id` (an order-independent pair of stable
+  fighter identities on a specific `event_id`). Each matchup contributes **at most one**
+  observation per evaluation policy, regardless of how many forecast revisions or outcome
+  corrections exist in the ledger.
+- **Immutable stored predictions only:** Evaluation always uses the selected forecast's
+  original full-precision IEEE-754 probabilities, cohort, model fingerprint/version, dataset
+  provenance, and bout context. Historical probabilities are never recomputed with the
+  currently installed model.
+- **Primary benchmark cohort:** `MatchupCohort.KNOWN_WITH_HISTORY` (`known_with_history`) is
+  the default primary benchmark cohort (matchups where both fighters resolved to known
+  UFCStats profiles with at least one prior UFC fight). Non-primary cohorts are never
+  silently pooled into primary metrics.
+
+---
+
+## 2. Forecast Selection Policies (`FIRST_ELIGIBLE` vs. `LATEST_ELIGIBLE`)
+
+The engine supports exactly two explicit policies via `ForecastSelectionPolicy`:
+
+1. **`FIRST_ELIGIBLE` (default):** Selects the earliest qualifying forecast revision for each
+   `matchup_id` using deterministic revision order (`revision_number ASC, forecast_id ASC`).
+   This is the primary anti-cherry-picking benchmark: once a valid pre-event forecast is
+   committed, later pre-cutoff revisions cannot overwrite the initial pre-event commitment.
+2. **`LATEST_ELIGIBLE`:** Selects the latest qualifying forecast revision for each `matchup_id`
+   using deterministic revision order (`revision_number DESC, forecast_id DESC`). Useful for
+   measuring the final pre-cutoff forecast available before the event (for example, after an
+   upstream fighter-identity or bout-context correction prior to cutoff).
+
+### Deterministic Selection Guarantees
+- Selection depends exclusively on stored eligibility, temporal cutoffs, first-outcome
+  timestamps, and revision order—**never** on prediction accuracy, winner identity, or
+  realized outcome.
+- Identical timestamps across revisions break deterministically on `revision_number` (and
+  `forecast_id`).
+- Results are deterministic under arbitrary database insertion or scan orders; matchups are
+  ordered canonically by `(scheduled_date ASC, event_id ASC, matchup_id ASC)`.
+- **No fallback to ineligible forecasts:** If a matchup has zero qualifying revisions, it is
+  classified as `excluded_no_qualifying_forecast` and never falls back to a late, replay, or
+  post-outcome revision.
+- **Post-selection reporting filters:** Optional reporting filters (`event_ids`,
+  `model_artifact_fingerprints`, `model_versions`, `data_source_commits`) are applied strictly
+  **after** per-matchup forecast selection. The engine never switches a matchup to a different
+  revision to satisfy a reporting or cohort filter.
+
+---
+
+## 3. Eligibility and Temporal Safeguards
+
+A forecast revision qualifies for selection **only** when **all** of the following hold:
+
+1. Stored `eligibility_status == 'prospective_eligible'`.
+2. `is_historical_replay == 0` (historical replays—explicit or implied by
+   `latest_historical_fight_date >= scheduled_date`—are never included).
+3. Authoritative timestamps `recorded_at_utc` and `eligibility_cutoff_utc` parse cleanly as
+   timezone-aware UTC timestamps and satisfy strict pre-cutoff timing:
+   `recorded_at_utc < eligibility_cutoff_utc` (compared at exact integer UTC microsecond
+   resolution, independent of ISO-8601 timezone offset formatting).
+4. If the matchup has any recorded outcomes, all outcome `recorded_at_utc` timestamps parse
+   cleanly and the forecast satisfies strict pre-outcome timing against the **earliest**
+   recorded outcome timestamp for that matchup (including when earlier outcomes were
+   subsequently corrected): `recorded_at_utc < first_outcome_recorded_at_utc`.
+5. Defense-in-depth validation on the selected row confirms non-replay dates
+   (`latest_historical_fight_date < scheduled_date`, `predictor_as_of_date <= scheduled_date`),
+   valid participant membership matching `matchups`, finite probabilities in `[0, 1]`, and
+   complementary consistency `|(prob_a + prob_b) - 1.0| <= 1e-9` (`PROBABILITY_TOLERANCE`).
+
+---
+
+## 4. Revision, Outcome Correction, Orientation, and Replacement Handling
+
+- **Forecast revisions:** Multiple revisions for one `matchup_id` are never counted as
+  multiple independent fights.
+- **Outcome corrections:** Only the **latest** outcome revision (`MAX(revision_number)`)
+  determines the matchup's realized result, while the **earliest** outcome timestamp across
+  all revisions bounds forecast temporal qualification. Corrections preserve all original
+  forecasts untouched and never create duplicate evaluated results.
+- **Orientation invariance:** Stable winner identity is resolved via the existing
+  `OutcomeRecord.winner_side_for(selected_forecast)` contract. Reversed corner orientations
+  (`original_orientation = 'reversed'`) map cleanly to `'A'` or `'B'` relative to the
+  selected forecast's stored `fighter_a_id` / `fighter_b_id` and produce identical Brier,
+  log loss, favorite confidence, and calibration assignments as canonical orientation.
+- **Opponent replacements:** Each replacement bout is a distinct `matchup_id`. An original
+  bout settled as `opponent_replaced` is excluded (`excluded_opponent_replaced`), and the
+  replacement bout is evaluated independently using only its own qualifying forecast and
+  outcome. Forecasts and outcomes are never transferred across `matchup_id` values.
+
+---
+
+## 5. Cohort Segregation
+
+The engine reuses `MatchupCohort` from [`src/forecast_ledger.py`](../src/forecast_ledger.py):
+
+| Cohort | Meaning | Role |
+|---|---|---|
+| `known_with_history` | Both fighters known in UFCStats with `prior_fights >= 1`. | Default primary benchmark (`primary_benchmark`). |
+| `known_zero_history` | Known UFCStats fighter(s) with `0` prior UFC fights (no `unknown_external`). | Reported separately in `cohort_summary(MatchupCohort.KNOWN_ZERO_HISTORY)`. |
+| `unknown_external` | One or both fighters absent from UFCStats (`new_*`, neutral debutant profile). | Reported separately in `cohort_summary(MatchupCohort.UNKNOWN_EXTERNAL)`. |
+
+- Each matchup keeps the immutable `matchup_cohort` stored on its **selected** forecast.
+- Non-primary cohorts are excluded from `primary_benchmark` (accounted under
+  `excluded_cohort` with per-cohort breakdown) while receiving full, independent metrics,
+  calibration bands, method metrics, provenance summaries, and sample sizes in
+  `cohort_summaries`.
+- Combined all-cohort metrics are omitted by default (`combined_summary = None`) and computed
+  **only** when explicitly requested via `EvaluationConfig(include_combined_summary=True)`.
+  When enabled, `combined_summary` is explicitly flagged (`is_combined_all_cohorts=True`) with
+  a clear warning and never replaces `primary_benchmark`.
+
+---
+
+## 6. Coverage and Exclusion Accounting Invariants
+
+`CoverageAndExclusionAccounting` separates **mutually exclusive final classification counts**
+(`classification_counts`) from **overlapping ledger-wide diagnostic counts**
+(`diagnostic_counts`).
+
+### Mutually Exclusive Primary Classification Precedence
+Every unique matchup in `matchups` is assigned exactly one `EvaluationClassification`:
+
+1. `excluded_invalid_record`: Orphaned matchup without forecasts, corrupted/naive forecast
+   or outcome timestamps, invalid selected-forecast probabilities/participants/cohorts, or
+   invalid winner metadata on a primary-cohort outcome.
+2. `excluded_no_qualifying_forecast`: Zero forecast revisions passed eligibility, cutoff, and
+   pre-first-outcome rules.
+3. `excluded_reporting_filter`: Selected forecast did not satisfy an explicit post-selection
+   reporting filter.
+4. `excluded_cohort`: Selected forecast belongs to a cohort other than `primary_cohort`.
+5. `pending_outcome`: No outcome has been recorded yet for this matchup.
+6. Outcome status classification:
+   - `win` (with valid participant `winner_fighter_id`): `evaluated`
+   - `draw`: `excluded_draw`
+   - `no_contest`: `excluded_no_contest`
+   - `cancelled`: `excluded_cancelled`
+   - `opponent_replaced`: `excluded_opponent_replaced`
+
+### Documented Count Reconciliation Invariants
+
+1. **Primary classification reconciliation:**
+   ```text
+   evaluated_winner_observations
+   + pending_outcomes
+   + excluded_no_qualifying_forecast
+   + excluded_cohort
+   + excluded_reporting_filter
+   + excluded_draw
+   + excluded_no_contest
+   + excluded_cancelled
+   + excluded_opponent_replaced
+   + excluded_invalid_record
+   == total_unique_matchups
+   ```
+2. **Method-vs-winner reconciliation:**
+   ```text
+   method_eligible_observations + method_excluded_from_evaluated_winners
+   == evaluated_winner_observations
+   ```
+3. **Ledger-wide diagnostic reconciliations:**
+   - `matchups_with_qualifying_forecast + matchups_without_qualifying_forecast == total_unique_matchups`
+   - `all_completed_competitive_outcomes == all_win_outcomes + all_draw_outcomes + all_no_contest_outcomes`
+   - `all_pending_outcomes + all_completed_competitive_outcomes + all_cancelled_outcomes + all_opponent_replaced_outcomes + all_invalid_outcome_statuses == total_unique_matchups`
+   - `qualifying_known_with_history + qualifying_known_zero_history + qualifying_unknown_external + qualifying_invalid_cohort == matchups_with_qualifying_forecast`
+4. **Per-cohort reconciliation:** For every cohort `c`,
+   `evaluated + pending + draw + no_contest + cancelled + opponent_replaced + invalid == cohort_matchups`.
+5. **Directional and method accuracy denominators:**
+   - `correct_directional_count + incorrect_directional_count == accuracy_denominator`
+   - `accuracy_denominator + directional_tie_count == observation_count`
+   - `correct_method_count + incorrect_method_count == method_accuracy_denominator`
+   - `method_accuracy_denominator + method_tie_count == method_observation_count`
+
+Problematic or inconsistent records are never silently dropped or replaced with fabricated
+probabilities.
+
+---
+
+## 7. Mathematical Metric Definitions
+
+All calculations use full IEEE-754 double precision (`float` + `math.fsum`) without rounding
+before aggregation. When an applicable denominator is zero, the corresponding metric is
+returned explicitly as `None` (never misleading `0.0`).
+
+### Binary Winner Probability Metrics (`WinnerMetrics`)
+For each evaluated matchup $i \in \{1, \dots, N\}$, let $p_i = \text{prob\_a}$ and
+$y_i = 1$ if Fighter A won (`winner_side == 'A'`), else $y_i = 0$ (`winner_side == 'B'`):
+
+1. **Binary Brier score** (single contribution per matchup; **not** doubled two-class):
+   $$\text{Brier} = \frac{1}{N} \sum_{i=1}^{N} (p_i - y_i)^2$$
+   Never clipped; exact 0 and 1 probabilities are scored directly.
+
+2. **Binary logarithmic loss** (natural logarithm):
+   $$\text{LogLoss} = -\frac{1}{N} \sum_{i=1}^{N} \left[ y_i \ln(p_i) + (1 - y_i) \ln(1 - p_i) \right] = -\frac{1}{N} \sum_{i=1}^{N} \ln\!\left(\max(p_{i,\text{true}}, \epsilon)\right)$$
+   where $p_{i,\text{true}} = p_i$ if $y_i = 1$ else $1 - p_i$, and $\epsilon = \text{LOG\_LOSS\_CLIP\_EPS} = 10^{-15}$.
+
+3. **Probability clipping policy:**
+   - Applied **only** inside log loss (never to Brier score, calibration, or stored values).
+   - Clamps $p_{\text{true}}$ from below at $\epsilon = 10^{-15}$ so exact certainty errors
+     ($p_{\text{true}} = 0$) evaluate finitely to $-\ln(10^{-15}) \approx 34.5388$ while exact
+     certainty hits ($p_{\text{true}} = 1$) evaluate to $-\ln(1.0) = 0.0$ with bit-for-bit
+     fighter reversal symmetry.
+
+4. **Directional winner accuracy and exact 50/50 ties:**
+   - When `prob_a > prob_b`, predicted winner is Fighter A (favorite confidence `prob_a`).
+   - When `prob_b > prob_a`, predicted winner is Fighter B (favorite confidence `prob_b`).
+   - When `prob_a == prob_b` (exact 50/50 tie), no favorite exists: the observation is
+     **excluded** from `directional_accuracy`, `accuracy_denominator`,
+     `mean_predicted_favorite_confidence`, and favorite calibration, reported in
+     `directional_tie_count`, and **retained** in Brier score, Brier skill score, and log loss.
+   - $\text{DirectionalAccuracy} = \frac{\text{correct\_directional\_count}}{\text{accuracy\_denominator}}$ (`None` when `accuracy_denominator == 0`).
+
+5. **Mean predicted favorite confidence:**
+   Mean of $\max(\text{prob\_a}, \text{prob\_b})$ across directional (non-tie) observations
+   (denominator = `accuracy_denominator`, matching favorite calibration bins; `None` when 0).
+
+6. **Neutral reference baselines (`NeutralWinnerBaselines`):**
+   - Neutral Brier baseline: $0.25$
+   - Neutral log loss baseline: $\ln(2) \approx 0.6931471805599453$
+   - Random directional accuracy expectation: $0.5$
+
+7. **Brier skill score (BSS):**
+   $$\text{BSS} = 1 - \frac{\text{Brier}}{0.25}$$
+   Negative values are explicitly allowed and indicate worse-than-neutral probabilistic error.
+
+---
+
+## 8. Favorite-Confidence Calibration Conventions (`FavoriteCalibrationSummary`)
+
+Calibration evaluates **favorite confidence** ($\max(\text{prob\_a}, \text{prob\_b})$ for
+non-tie predictions), which is explicitly distinct from Fighter-A orientation calibration.
+
+- **Explicit fixed boundaries** (no floating-point division drift):
+  `[0.50, 0.55)`, `[0.55, 0.60)`, `[0.60, 0.65)`, `[0.65, 0.70)`, `[0.70, 0.75)`,
+  `[0.75, 0.80)`, `[0.80, 0.85)`, `[0.85, 0.90)`, `[0.90, 0.95)`, `[0.95, 1.00]`.
+  Exact `1.0` is included in the final bin `[0.95, 1.00]`.
+- Exact 50/50 directional ties are excluded and counted in `excluded_directional_tie_count`.
+- Empty bins are always explicitly represented (`observation_count = 0`, rate/mean/gap `None`).
+- **Calibration gap sign convention** (`CALIBRATION_GAP_CONVENTION`):
+  $$\text{calibration\_gap}_b = \text{observed\_favorite\_win\_rate}_b - \text{mean\_favorite\_probability}_b$$
+  - Positive (`> 0`): underconfident (favorites won more often than predicted).
+  - Negative (`< 0`): overconfident (favorites won less often than predicted).
+- **Sample-weighted ECE:**
+  $$\text{ECE} = \sum_{b:\, n_b > 0} \frac{n_b}{N_{\text{dir}}} \left| \text{calibration\_gap}_b \right|$$
+  Returned as `None` when $N_{\text{dir}} = 0$.
+
+---
+
+## 9. Method-of-Victory Evaluation (`MethodMetrics`)
+
+- Evaluates **only** stored `method_overall` probabilities (`KO/TKO`, `SUB`, `DEC`, matching
+  `src.method_model.METHODS`)—never conflated with joint fighter-method (`joint_a`/`joint_b`)
+  or conditional winner-specific (`given_a_wins`/`given_b_wins`) probabilities.
+- **Eligibility:** Competitive `win` outcomes whose actual `outcome_method` is in
+  `{KO/TKO, SUB, DEC}` and whose selected forecast contains a valid `method_overall`
+  distribution.
+- **Explicit exclusions:** Missing method forecasts, invalid method distributions, missing
+  actual methods, `DQ`, `OTHER`, draws, no contests, cancellations, and opponent replacements.
+  Unavailable method data **never** excludes an otherwise valid winner observation.
+- **Method tie handling:** If two or three classes share the exact maximum predicted method
+  probability, the observation is counted in `method_tie_count`, excluded from
+  `top_method_accuracy` and its denominator, and retained in multiclass log loss and
+  multiclass Brier score.
+- **Multiclass logarithmic loss:**
+  $$\text{LogLoss}_{\text{method}} = -\frac{1}{M} \sum_{i=1}^{M} \ln\!\left(\max(p_{i, c_i}, \epsilon)\right)$$
+  with $\epsilon = 10^{-15}$.
+- **Multiclass Brier score** (`MULTICLASS_BRIER_CONVENTION = "mean_sum_of_squared_class_errors"`):
+  $$\text{Brier}_{\text{method}} = \frac{1}{M} \sum_{i=1}^{M} \sum_{k \in \{\text{KO/TKO}, \text{SUB}, \text{DEC}\}} \left(p_{i,k} - \mathbb{I}[c_i = k]\right)^2$$
+  Range is $[0, 2]$; uniform 3-class reference baseline is $2/3 \approx 0.6667$ (with uniform
+  log loss $\ln(3) \approx 1.0986$ and uniform accuracy $1/3$).
+
+---
+
+## 10. Auditability, Mixed-Model Limitations, and Small-Sample Interpretation
+
+- **Full audit trace:** Every `ProspectiveEvaluationReport` records `policy`,
+  `generated_at_utc`, `cohort_scope`, `schema_version`, included/evaluated event and matchup
+  IDs, selected forecast IDs and revision numbers, latest outcome IDs and revision numbers,
+  per-matchup evaluations, exclusion reasons, metric denominators, and model/dataset
+  provenance breakdowns.
+- **Deterministic comparison:** Reports are deeply immutable; `report.content_equals(other)`
+  and `report.without_timestamp()` compare unchanged ledger evaluations deterministically
+  while excluding `generated_at_utc`.
+- **Mixed-model warning:** Whenever more than one `model_artifact_fingerprint` or
+  `model_version` contributes to a report or cohort summary, `ProvenanceAuditSummary` sets
+  `has_mixed_models = True` and attaches an explicit `mixed_model_warning`. Mixed-model
+  prospective aggregates reflect the deployed system over time rather than any single model
+  release; use post-selection `model_artifact_fingerprints` filters to inspect one release
+  strictly.
+- **Small-sample interpretation:** Early prospective ledgers contain few or zero settled
+  outcomes (for example, 13 pending forecasts and 0 outcomes produce unavailable `None`
+  metrics). Even with dozens of settled fights, binary accuracy, Brier skill score, and
+  individual 5%-wide calibration bins exhibit substantial sampling variance; sparse bins and
+  small samples must not be interpreted as reliable proof of model superiority or degradation.
+
+---
+
+## 11. Read-Only Operational Guarantees and Known Limitations
+
+### Read-Only and Concurrency Guarantees
+- Opens existing SQLite files strictly via `file:<path>?mode=ro` with `PRAGMA query_only = ON`.
+- Never creates missing directories or database files, never initializes empty files, never
+  migrates v1 databases, and never repairs or mutates corrupt/unsupported databases.
+- Executes schema validation, aggregate counts, and per-matchup selection inside a **single**
+  consistent `BEGIN ... ROLLBACK` read snapshot transaction, preventing mixed-state reports
+  under concurrent forecast or outcome writes.
+- Uses constant O(1) SQL statements per report (no N+1 per-matchup queries) and skips
+  loading full `model_artifact_manifest_json`, `round_probs_json`, joint/conditional columns,
+  and superseded revisions.
+
+### Known Limitations
+- **Local clock trust boundary:** Temporal qualification (`recorded_at_utc < cutoff` and
+  `recorded_at_utc < first_outcome_recorded_at_utc`) relies on timestamps recorded by the
+  local ledger host clock (see [`docs/forecast-ledger.md`](forecast-ledger.md#9-local-clock-and-tampering-limitations)).
+- **Deferred analytics:** Combined winner-and-method scoring, round-of-finish accuracy,
+  goes-the-distance metrics, confidence intervals / bootstrap comparisons, significance tests,
+  and Streamlit visualization are intentionally deferred beyond M5B.1.
+- **WAL mode on read-only parent directories:** Standard `mode=ro` supports concurrent WAL
+  readers and read-only (`0444`) database files when WAL shared-memory (`-shm`) is accessible;
+  an uncheckpointed WAL database in a strictly read-only directory without an existing `-shm`
+  cannot be opened without mutating locking semantics and fails cleanly as unreadable.
