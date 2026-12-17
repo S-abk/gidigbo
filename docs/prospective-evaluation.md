@@ -728,3 +728,106 @@ trim it and collapse whitespace runs to one space. Treat the whole words
 A failed check uses `incompatible_context` with reason `weight_context` for a
 shared canonical category or `canonical_weight_class` for different categories.
 The same check applies before pending and settled pairs enter the report.
+
+## M5B.3b.2 — Paired statistical comparison
+
+Pass the immutable selection snapshot to `evaluate_paired_comparison`. For
+example, given an isolated synthetic ledger with fingerprints A and B and
+three WIN pairs assigning their actual winners probabilities (0.80, 0.60),
+(0.40, 0.70) and (0.50, 0.90), use the following code.
+
+```python
+from math import isclose
+from src.prospective_comparison import ComparisonConfig, select_paired_forecasts
+from src.prospective_comparison_metrics import evaluate_paired_comparison
+from src.prospective_uncertainty import UncertaintyConfig
+
+selection = select_paired_forecasts(
+    synthetic_ledger, ComparisonConfig("a" * 64, "b" * 64)
+)
+result = evaluate_paired_comparison(selection, config=UncertaintyConfig())
+assert result.directional_accuracy.observations == 2
+assert result.directional_accuracy.improvement == 0.5
+assert result.brier_score.observations == 3
+assert isclose(result.brier_score.improvement, 0.13)
+assert isclose(result.brier_skill_score.improvement, 0.52)
+```
+
+The evaluator works entirely in memory. It checks audit identities, references,
+dispositions and coverage before scoring `selection.competitive_pairs` once
+each in event and matchup ID order. It trusts the supplied snapshot for
+selection history and authenticity. It never opens the ledger, selects another
+revision or runs inference. Keep the selection for excluded and pending rows.
+The frozen `PairedComparisonReport` retains `comparison_config`, `coverage`,
+uncertainty `config`, warnings, agreement, observations and four metrics.
+Each `PairedObservation` links the event, matchup and authoritative outcome
+ID and revision to both selected forecast IDs and revisions, predictions,
+ties, correctness, winner probabilities, scores and signed differences.
+
+### Populations and signs
+
+Read each `PairedMetric` through `reference`, `candidate`, `improvement`,
+`observations`, `events`, `bootstrap`, `interpretation` and `warnings`.
+No competitive paired outcomes means comparative performance is unavailable.
+A zero denominator gives `None` for all three estimates. Genuine zero estimates
+and negative skill or improvement remain numeric.
+
+Both models use the same winner ID. Look up its stored probability p directly
+on each forecast, including reversed corners. Predict the fighter with the
+higher stored probability. Exactly equal probabilities constitute a tie.
+Only pairs with two directional predictions contribute to accuracy. Every
+competitive pair, including ties, contributes to the other three metrics.
+Positive improvement always favors the candidate.
+
+| Metric | Estimate for each model | Improvement |
+| --- | --- | --- |
+| Directional accuracy | fraction correct on shared directional pairs | candidate − reference |
+| Binary Brier | mean of (1 − p)² | reference − candidate |
+| Natural log loss | mean of −ln(max(p, 1e−15)) | reference − candidate |
+| Brier skill | 1 − Brier / 0.25 | candidate − reference = Brier improvement / 0.25 |
+
+Multiply an accuracy difference by 100 for percentage points. Swapping models
+preserves membership, exchanges estimates and one-sided counts, preserves
+both-correct and both-incorrect counts, negates improvements and maps each
+available interval [L, U] to [−U, −L] up to floating-point precision.
+
+The seven mutually exclusive counts in `agreement` reconcile as follows.
+
+```text
+competitive pairs = both_directional + reference_only_tied + candidate_only_tied + both_tied
+both_directional = both_correct + both_incorrect + reference_only_correct + candidate_only_correct
+directional_disagreement = reference_only_correct + candidate_only_correct
+disagreement_rate = directional_disagreement / both_directional
+accuracy improvement = (candidate_only_correct − reference_only_correct) / both_directional
+```
+
+Without shared directional pairs, disagreement rate and accuracy are unavailable.
+
+### Paired event intervals and evidence
+
+The default two-sided 95% percentile bootstrap uses 2,000 repetitions, seed 42
+and a minimum of 20 contributing events per metric. Each event contributes its
+sum of paired improvements and matchup count. From E contributing events, draw
+E whole events with replacement using a local seeded generator. Divide the sum
+of drawn totals by the sum of drawn counts, including every repeat. This keeps
+predictions paired and gives each matchup equal weight within the resample.
+Events with no contributions are absent. Divide **both** Brier improvement
+endpoints by 0.25 in their original order for skill improvement.
+
+Inspect `bootstrap.requested`, `valid`, `invalid` and `reason`. Empty populations,
+a single event or fewer than the configured minimum skip resampling. Invalid
+replicates or degenerate percentile endpoints also withhold the interval.
+These cases give `unavailable`. With an interval, `interval_favors_candidate`
+means L > 0, `interval_favors_reference` means U < 0, and `includes_zero`
+includes either endpoint equal to zero. These descriptions provide no
+significance test, profitability assessment or promotion decision.
+
+Metric warnings flag very limited (1–9) and limited (10–29) event coverage.
+Shared warning codes flag incomplete competitive overlap, ties, non-primary
+cohorts, gap restrictions and differences in dataset provenance, predictor
+as-of dates or recording times. Clustering allows within-event dependence.
+Recurring fighters and changing conditions can still link events, and the
+overlap may poorly represent future matchups. This comparison evaluates
+observed model releases under recorded conditions. Different datasets,
+information availability, prediction times and retrospective model or sample
+selection decisions can confound causal interpretation.
