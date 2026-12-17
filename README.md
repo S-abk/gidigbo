@@ -502,7 +502,9 @@ GIDIGBO_ENABLE_LOCAL_LEDGER=1 streamlit run app.py
   inspect the non-authoritative preview (context, cohorts, cutoffs, expected eligibility, and
   model/dataset provenance), and explicitly confirm to commit atomically.
 - See [`docs/forecast-ledger.md`](docs/forecast-ledger.md) for full schema, provenance,
-  concurrency, backup, and local-only trust boundary details.
+  concurrency, backup, and local-only trust boundary details, and
+  [`docs/prospective-evaluation.md`](docs/prospective-evaluation.md) for the read-only
+  prospective evaluation engine (M5B.1).
 
 ## Explanations
 

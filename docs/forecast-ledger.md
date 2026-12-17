@@ -20,8 +20,9 @@ historical backtests or silent overwrites.
 > concurrency) plus a read-only local **Forecast History** view. M5A.2b adds the opt-in
 > local **Outcome Settlement** workflow, temporal safeguards, optimistic concurrency for
 > outcome writes, append-only corrections, and paginated outcome audit history on schema v2.
-> Prospective performance analytics (accuracy, log loss, Brier score dashboards) and hosted
-> persistence remain intentionally deferred to M5B and future deployment milestones.
+> Read-only UI-independent prospective forecast evaluation (M5B.1) is documented in
+> [`docs/prospective-evaluation.md`](prospective-evaluation.md); the Streamlit performance
+> dashboard (M5B.2) and hosted persistence remain deferred to subsequent milestones.
 
 ---
 
