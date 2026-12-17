@@ -687,7 +687,7 @@ probabilities directly by canonical fighter ID, in reference then candidate orde
    outcomes, then invalid forecasts including participant, event and orientation
    inconsistencies. Inspect the side reasons for details.
 3. Classify neither, reference only or candidate only when a selection is missing.
-4. Reject differences in canonical weight class, scheduled rounds, title status
+4. Reject incompatible weight contexts (below), scheduled rounds, title status
    or cutoff instant. Then reject different cohorts, then pairs outside the
    requested cohort (default `KNOWN_WITH_HISTORY`). Select `KNOWN_ZERO_HISTORY`
    or `UNKNOWN_EXTERNAL` separately.
@@ -701,3 +701,30 @@ cannot be attributed to architecture alone. Missing releases and uneven event
 coverage can make the overlap unrepresentative. Retrospectively choosing releases,
 policies, cohorts, events or gap limits after observing results can bias subsequent
 comparisons. Specify them in advance and report coverage alongside any later analysis.
+
+### Weight-context equivalence
+
+Both forecast references retain their recorded `weight_class` and
+`canonical_weight_class`. For comparison only, case-fold the recorded label,
+trim it and collapse whitespace runs to one space. Treat the whole words
+`catchweight`, `catch-weight` and `catch weight` alike, and likewise for
+`openweight`, `open-weight` and `open weight`.
+
+* When both canonical categories belong to **Catch Weight**, **Open Weight**
+  or **Other**, require the entire normalized labels to match. This allows
+  `Catchweight (160 lb)` recorded as Other to match `Catch Weight (160 lb)`.
+  Catchweight and openweight remain distinct. Unknown descriptions must match.
+* Otherwise require the same canonical division. Accept identical normalized
+  labels. Also accept two plain division labels with optional conventional
+  words in this order, `[UFC] [interim] <division> [title|championship] [bout]`.
+  The separate recorded title flag must still match. Any additional wording
+  requires full normalized equality.
+* Keep numbers, units and other punctuation. A stated limit cannot match an
+  omitted or different limit, even within a standard division. No conversion,
+  rounding, fuzzy matching or inference is applied. Thus `160 lb` and `160 lbs`
+  can be excluded even if the parties meant the same thing. Matching unspecified
+  labels establish only agreement in the recorded descriptions.
+
+A failed check uses `incompatible_context` with reason `weight_context` for a
+shared canonical category or `canonical_weight_class` for different categories.
+The same check applies before pending and settled pairs enter the report.

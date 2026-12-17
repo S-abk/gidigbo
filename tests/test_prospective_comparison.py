@@ -348,3 +348,61 @@ def test_reassigned_matchup(tmp_path):
     report = read(path)
     assert not report.pairs
     assert any(m.reasons == ("matchup_identity",) for m in report.matchups)
+
+
+@pytest.mark.parametrize("reference,candidate,compatible", [
+    ("Catch Weight (160 lb)", "Catch Weight (180 lb)", False),
+    ("Catchweight (160 lb)", "Catchweight (180 lb)", False),
+    ("Catchweight", "Openweight", False),
+    ("Lightweight", "Lightweight", True),
+    ("Catch Weight", "Open Weight", False),
+    ("Catch Weight (160 lb)", "Catch Weight (160 lb)", True),
+    ("Catch Weight (160 lb)", " catch   WEIGHT (160   LB) ", True),
+    ("Catch Weight (160 lb)", "Catchweight (160 lb)", True),
+    ("Open Weight", "Openweight", True),
+    ("Catch Weight (160 lb)", "Catch Weight", False),
+    ("Catchweight (160 kg)", "Catchweight (160 lb)", False),
+    ("Special rules", "Exhibition", False),
+    ("Special rules", "SPECIAL  rules", True),
+    ("Lightweight", "Welterweight", False),
+    ("Lightweight Bout", "Lightweight", True),
+    ("Lightweight (155 lb)", "Lightweight (160 lb)", False),
+    ("Lightweight (155 lb)", "Lightweight", False),
+    ("Lightweight / Openweight", "Lightweight", False),
+])
+def test_weight_context(tmp_path, reference, candidate, compatible):
+    ledger, clock, path = _new_ledger(tmp_path)
+    first = put(ledger, A, wc=reference)
+    second = put(ledger, B, wc=candidate)
+    clock.advance(days=6)
+    win(ledger, first, "f_001")
+    report = read(path)
+    assert len(report.competitive_pairs) == int(compatible)
+    row, = report.matchups
+    for stored, side in ((first, row.reference), (second, row.candidate)):
+        assert side.forecast.weight_class == stored.weight_class
+        assert side.forecast.canonical_weight_class == stored.canonical_weight_class
+    assert report.coverage.count("incompatible_context") == int(not compatible)
+    if not compatible and first.canonical_weight_class == second.canonical_weight_class:
+        assert row.reasons == ("weight_context",)
+
+
+def test_reversed_weight_coverage(tmp_path):
+    ledger, clock, path = _new_ledger(tmp_path)
+    records = []
+    for i, limit in enumerate((160, 180, 180)):
+        records.append(put(ledger, A, fa_id=f"a{i}", wc="Catch Weight (160 lb)"))
+        put(ledger, B, fa_id="f_002", fb_id=f"a{i}", wc=f"Catch Weight ({limit} lb)")
+    clock.advance(days=6)
+    for i in (0, 1):
+        win(ledger, records[i], f"a{i}")
+    report = read(path)
+    coverage = report.coverage
+    assert coverage.total_matchups == coverage.both == sum(dict(coverage.dispositions).values()) == 3
+    assert coverage.count("incompatible_context") == 2
+    assert coverage.count("pending") == 0
+    assert coverage.compatible_pairs == coverage.count("win") == 1
+    assert report.pairs == report.competitive_pairs
+    pair, = report.competitive_pairs
+    assert pair.matchup_id == records[0].matchup_id
+    assert pair.candidate.fighter_a_id == "f_002"

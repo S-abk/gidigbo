@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 import math
 from pathlib import Path
+import re
 import sqlite3
 
 from . import prospective_evaluation as ev
@@ -155,6 +156,29 @@ def _selection(row: sqlite3.Row) -> SelectionAudit:
                           row["cutoff_excluded_count"], row["post_outcome_excluded_count"])
 
 
+def _compatible_weight_context(x: ev.SelectedForecastRef, y: ev.SelectedForecastRef) -> bool:
+    """Compare recorded terms without guessing limits or converting units."""
+    def label(ref: ev.SelectedForecastRef) -> str:
+        raw = " ".join(ref.weight_class.casefold().split())
+        return re.sub(r"\b(catch|open)[ -]?weight\b", r"\1 weight", raw)
+
+    left, right = label(x), label(y)
+    classes = {x.canonical_weight_class, y.canonical_weight_class}
+    if classes <= {"Catch Weight", "Open Weight", "Other"}:
+        # Joined spellings can be stored as Other even for a named catch/open bout.
+        return left == right
+    if len(classes) != 1:
+        return False
+    if left == right:
+        return True
+
+    # Permit conventional division labels only. Additional terms (including
+    # any contracted limit) require full normalized equality above.
+    division = re.escape(x.canonical_weight_class.casefold())
+    named = re.compile(rf"(?:ufc )?(?:interim )?{division}(?: title| championship)?(?: bout)?")
+    return bool(named.fullmatch(left) and named.fullmatch(right))
+
+
 def _audit(left: sqlite3.Row, right: sqlite3.Row, config: ComparisonConfig,
            events: frozenset[str] | None) -> MatchupAudit:
     mid, event = left["matchup_id"], left["event_id"]
@@ -199,8 +223,11 @@ def _audit(left: sqlite3.Row, right: sqlite3.Row, config: ComparisonConfig,
             return result(Disposition.REFERENCE_ONLY)
         return result(Disposition.CANDIDATE_ONLY if y else Disposition.NEITHER)
 
-    differences = [key for key in ("canonical_weight_class", "scheduled_rounds", "is_title")
-                   if getattr(x, key) != getattr(y, key)]
+    differences = []
+    if not _compatible_weight_context(x, y):
+        differences.append("canonical_weight_class" if x.canonical_weight_class != y.canonical_weight_class
+                           else "weight_context")
+    differences.extend(key for key in ("scheduled_rounds", "is_title") if getattr(x, key) != getattr(y, key))
     if ev._iso_to_utc_microseconds(x.eligibility_cutoff_utc) != ev._iso_to_utc_microseconds(
             y.eligibility_cutoff_utc):
         differences.append("eligibility_cutoff_utc")
