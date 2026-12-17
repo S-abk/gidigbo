@@ -44,6 +44,9 @@ if LOCAL_LEDGER_ENABLED:
             )
         st.session_state.pop("ledger_last_result", None)
         st.session_state.pop("ledger_history_state", None)
+        from src.outcome_settlement_ui import clear_settlement_session_state
+
+        clear_settlement_session_state(st.session_state, config_changed=True)
     st.session_state["ledger_config_key"] = LOCAL_LEDGER_CONFIG.config_key
 else:
     for _lk in (
@@ -53,9 +56,36 @@ else:
         "ledger_notice",
         "ledger_ui_state",
         "ledger_history_state",
+        "ledger_settlement_state",
+        "settlement_pending_preview",
+        "settlement_last_result",
+        "settlement_notice",
+        "settlement_correction_matchup_id",
+        "settlement_form_context",
+        "settlement_prev_status",
+        "settlement_inputs_digest",
+        "settlement_verified_digest",
+        "settlement_reset_form_on_next_run",
+        "settle_event",
+        "settle_filter",
+        "settle_matchup_page_size",
+        "settle_matchup_page",
+        "settle_matchup",
+        "settle_hist_matchup_id",
+        "settle_hist_page_size",
+        "settle_hist_page",
+        "settle_status",
+        "settle_winner",
+        "settle_method",
+        "settle_end_round",
+        "settle_replacement_matchup",
+        "settle_source_ref",
+        "settle_notes",
+        "settle_correction_reason",
+        "settle_verified",
     ):
         st.session_state.pop(_lk, None)
-    if st.session_state.get("main_tabs") == "Forecast History":
+    if st.session_state.get("main_tabs") in ("Forecast History", "Outcome Settlement"):
         st.session_state.pop("main_tabs", None)
 
 st.set_page_config(page_title="Fight Predictor", page_icon="🥊", layout="wide")
@@ -400,12 +430,21 @@ if clicked:
             st.error(str(exc))
 
 if LOCAL_LEDGER_ENABLED:
-    tab_predict, tab_card, tab_history, tab_compare, tab_perf, tab_insights = st.tabs(
-        ["Predict", "Upcoming Card", "Forecast History", "Fighter Comparison", "Model Performance", "Model Insights"],
+    tab_predict, tab_card, tab_history, tab_settlement, tab_compare, tab_perf, tab_insights = st.tabs(
+        [
+            "Predict",
+            "Upcoming Card",
+            "Forecast History",
+            "Outcome Settlement",
+            "Fighter Comparison",
+            "Model Performance",
+            "Model Insights",
+        ],
         key="main_tabs", on_change="rerun",
     )
 else:
     tab_history = None
+    tab_settlement = None
     tab_predict, tab_card, tab_compare, tab_perf, tab_insights = st.tabs(
         ["Predict", "Upcoming Card", "Fighter Comparison", "Model Performance", "Model Insights"],
         key="main_tabs", on_change="rerun",
@@ -1818,6 +1857,14 @@ with tab_card:
 if LOCAL_LEDGER_ENABLED and tab_history is not None and LOCAL_LEDGER_CONFIG is not None:
     with tab_history:
         _render_local_ledger_history_tab(LOCAL_LEDGER_CONFIG)
+
+
+if LOCAL_LEDGER_ENABLED and tab_settlement is not None and LOCAL_LEDGER_CONFIG is not None:
+    with tab_settlement:
+        if tab_settlement.open:
+            from src.outcome_settlement_ui import render_outcome_settlement_tab
+
+            render_outcome_settlement_tab(LOCAL_LEDGER_CONFIG)
 
 
 # --------------------------------------------------------------------------- tab 2: comparison

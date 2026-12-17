@@ -52,6 +52,9 @@ __all__ = [
     "ALLOWED_SCHEDULED_ROUNDS",
     "ALLOWED_RESOLUTION_STATUSES",
     "ALLOWED_OUTCOME_METHODS",
+    "COMPETITIVE_OUTCOME_STATUSES",
+    "NON_COMPETITIVE_OUTCOME_STATUSES",
+    "ALLOWED_METHODS_BY_OUTCOME_STATUS",
     "PREDICTION_ARTIFACTS",
     "EXCLUSION_REASON_LABELS",
     "LedgerError",
@@ -62,6 +65,7 @@ __all__ = [
     "OutcomeValidationError",
     "MatchupNotFoundError",
     "StaleRevisionConflictError",
+    "StaleOutcomeConflictError",
     "ModelProvenanceError",
     "ModelProvenanceMismatchError",
     "LedgerState",
@@ -71,6 +75,8 @@ __all__ = [
     "CutoffSource",
     "FighterOrientation",
     "OutcomeStatus",
+    "SettlementTemporalPolicy",
+    "TemporalGuardResult",
     "ArtifactDigest",
     "ModelProvenance",
     "EventRef",
@@ -86,6 +92,13 @@ __all__ = [
     "ForecastBatchWriteResult",
     "ForecastHistoryEntry",
     "ForecastHistoryPage",
+    "EventSettlementSummary",
+    "SettlementMatchupSummary",
+    "SettlementMatchupPage",
+    "ReplacementMatchupCandidate",
+    "MatchupSettlementDetail",
+    "OutcomeHistoryEntry",
+    "OutcomeHistoryPage",
     "LedgerStatus",
     "OutcomeRecord",
     "OutcomeWriteResult",
@@ -94,6 +107,7 @@ __all__ = [
     "derive_matchup_id",
     "compute_eligibility_cutoff",
     "inspect_forecast_submission",
+    "evaluate_outcome_temporal_guard",
     "format_exclusion_reasons",
     "compute_artifact_fingerprint",
     "collect_model_provenance",
@@ -201,6 +215,47 @@ class StaleRevisionConflictError(LedgerError):
         self.actual_revision_number = actual_revision_number
 
 
+class StaleOutcomeConflictError(LedgerError):
+    """Raised when a matchup's or linked replacement matchup's outcome/forecast head changed between preview and commit."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        matchup_id: str,
+        conflict_kind: str,
+        expected_head_outcome_id: str | None = None,
+        actual_head_outcome_id: str | None = None,
+        actual_outcome_revision: int | None = None,
+        expected_head_forecast_id: str | None = None,
+        actual_head_forecast_id: str | None = None,
+        actual_forecast_revision: int | None = None,
+        replacement_matchup_id: str | None = None,
+        expected_replacement_head_outcome_id: str | None = None,
+        actual_replacement_head_outcome_id: str | None = None,
+        actual_replacement_outcome_revision: int | None = None,
+        expected_replacement_head_forecast_id: str | None = None,
+        actual_replacement_head_forecast_id: str | None = None,
+        actual_replacement_forecast_revision: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.matchup_id = matchup_id
+        self.conflict_kind = conflict_kind
+        self.expected_head_outcome_id = expected_head_outcome_id
+        self.actual_head_outcome_id = actual_head_outcome_id
+        self.actual_outcome_revision = actual_outcome_revision
+        self.expected_head_forecast_id = expected_head_forecast_id
+        self.actual_head_forecast_id = actual_head_forecast_id
+        self.actual_forecast_revision = actual_forecast_revision
+        self.replacement_matchup_id = replacement_matchup_id
+        self.expected_replacement_head_outcome_id = expected_replacement_head_outcome_id
+        self.actual_replacement_head_outcome_id = actual_replacement_head_outcome_id
+        self.actual_replacement_outcome_revision = actual_replacement_outcome_revision
+        self.expected_replacement_head_forecast_id = expected_replacement_head_forecast_id
+        self.actual_replacement_head_forecast_id = actual_replacement_head_forecast_id
+        self.actual_replacement_forecast_revision = actual_replacement_forecast_revision
+
+
 # ------------------------------------------------------------------ enums
 class LedgerState(str, Enum):
     UNINITIALIZED = "uninitialized"
@@ -244,6 +299,31 @@ class OutcomeStatus(str, Enum):
     NO_CONTEST = "no_contest"
     CANCELLED = "cancelled"
     OPPONENT_REPLACED = "opponent_replaced"
+
+
+class SettlementTemporalPolicy(str, Enum):
+    EXPLICIT_EVENT_START_UTC = "explicit_event_start_utc"
+    DATE_ONLY_UTC_ELAPSED = "date_only_utc_elapsed"
+    CONSERVATIVE_FALLBACK_AMBIGUOUS_TIME = "conservative_fallback_ambiguous_time"
+    PRE_EVENT_NON_COMPETITIVE = "pre_event_non_competitive"
+
+
+COMPETITIVE_OUTCOME_STATUSES: frozenset[OutcomeStatus] = frozenset({
+    OutcomeStatus.WIN,
+    OutcomeStatus.DRAW,
+    OutcomeStatus.NO_CONTEST,
+})
+NON_COMPETITIVE_OUTCOME_STATUSES: frozenset[OutcomeStatus] = frozenset({
+    OutcomeStatus.CANCELLED,
+    OutcomeStatus.OPPONENT_REPLACED,
+})
+ALLOWED_METHODS_BY_OUTCOME_STATUS: Mapping[OutcomeStatus, frozenset[str]] = {
+    OutcomeStatus.WIN: ALLOWED_OUTCOME_METHODS,
+    OutcomeStatus.DRAW: frozenset({"DEC", "OTHER"}),
+    OutcomeStatus.NO_CONTEST: frozenset({"OTHER"}),
+    OutcomeStatus.CANCELLED: frozenset(),
+    OutcomeStatus.OPPONENT_REPLACED: frozenset(),
+}
 
 
 # ------------------------------------------------------------------ input & output records
@@ -821,6 +901,116 @@ class OutcomeWriteResult:
     record: OutcomeRecord
     created: bool
     deduplicated: bool
+
+
+@dataclass(frozen=True)
+class TemporalGuardResult:
+    """Result of evaluating whether an outcome status may be settled at a given UTC timestamp."""
+
+    allowed: bool
+    policy: SettlementTemporalPolicy
+    evaluated_at_utc: str
+    earliest_allowed_utc: str | None
+    reason: str
+
+
+@dataclass(frozen=True)
+class EventSettlementSummary:
+    """Recorded event annotated with matchup settlement counts."""
+
+    event: EventRecord
+    total_matchups: int
+    pending_count: int
+    settled_count: int
+    completed_count: int
+    cancelled_count: int
+    replaced_count: int
+
+
+@dataclass(frozen=True)
+class SettlementMatchupSummary:
+    """One recorded matchup with its latest forecast, revision counts, and latest outcome."""
+
+    event: EventRecord
+    matchup: MatchupRecord
+    latest_forecast: ForecastRecord
+    forecast_revision_count: int
+    has_mixed_orientation: bool
+    latest_outcome: OutcomeRecord | None
+    outcome_revision_count: int
+
+
+@dataclass(frozen=True)
+class SettlementMatchupPage:
+    """Bounded, deterministically ordered page of matchups for an event."""
+
+    entries: tuple[SettlementMatchupSummary, ...]
+    total_count: int
+    total_event_matchups: int
+    pending_count: int
+    settled_count: int
+    completed_count: int
+    cancelled_count: int
+    replaced_count: int
+    limit: int
+    offset: int
+
+
+@dataclass(frozen=True)
+class ReplacementMatchupCandidate:
+    """Valid same-event replacement matchup sharing exactly one canonical fighter."""
+
+    matchup: MatchupRecord
+    fighter_a_id: str
+    fighter_a_name: str
+    fighter_b_id: str
+    fighter_b_name: str
+    shared_fighter_id: str
+    shared_fighter_name: str
+    new_opponent_id: str
+    new_opponent_name: str
+    latest_outcome_status: OutcomeStatus | None
+    latest_forecast_id: str | None = None
+    latest_forecast_revision: int | None = None
+    latest_outcome_id: str | None = None
+    latest_outcome_revision: int | None = None
+
+
+@dataclass(frozen=True)
+class MatchupSettlementDetail:
+    """Consistent read snapshot of one matchup for outcome settlement and audit inspection."""
+
+    event: EventRecord
+    matchup: MatchupRecord
+    latest_forecast: ForecastRecord
+    forecast_revision_count: int
+    has_mixed_orientation: bool
+    has_context_changes: bool
+    forecast_event_starts: tuple[str | None, ...]
+    latest_outcome: OutcomeRecord | None
+    outcome_revision_count: int
+    replacement_candidates: tuple[ReplacementMatchupCandidate, ...]
+    current_replacement_summary: str | None
+
+
+@dataclass(frozen=True)
+class OutcomeHistoryEntry:
+    """One outcome revision annotated with its current-head status and replacement summary."""
+
+    record: OutcomeRecord
+    is_current_revision: bool
+    latest_revision_number: int
+    replacement_summary: str | None = None
+
+
+@dataclass(frozen=True)
+class OutcomeHistoryPage:
+    """Bounded, deterministically ordered (newest-revision-first) page of outcome revisions."""
+
+    entries: tuple[OutcomeHistoryEntry, ...]
+    total_count: int
+    limit: int
+    offset: int
 
 
 # ------------------------------------------------------------------ helpers & validation
@@ -1732,6 +1922,310 @@ def _validate_outcome_payload(submission: OutcomeSubmission) -> _ValidatedOutcom
         correction_reason=correction_reason,
         notes=notes,
         dedup_fingerprint=dedup_fp,
+    )
+
+
+def _is_meaningful_text(text: str, *, min_alnum: int = 1, min_len: int = 1) -> bool:
+    return len(text) >= min_len and sum(1 for ch in text if ch.isalnum()) >= min_alnum
+
+
+def _outcome_substantive_tuple(
+    *,
+    outcome_status: OutcomeStatus,
+    winner_fighter_id: str | None,
+    outcome_method: str | None,
+    end_round: int | None,
+    replacement_matchup_id: str | None,
+    source_ref: str,
+    notes: str | None,
+) -> tuple[Any, ...]:
+    """Canonical substantive outcome fields excluding ``correction_reason``."""
+    return (
+        outcome_status.value,
+        winner_fighter_id,
+        outcome_method,
+        end_round,
+        replacement_matchup_id,
+        source_ref,
+        notes,
+    )
+
+
+def _validate_outcome_settlement_rules(
+    payload: _ValidatedOutcomePayload,
+    *,
+    scheduled_rounds: int | None,
+    existing_outcome: OutcomeRecord | None,
+    enforce_scheduled_rounds: bool = True,
+    enforce_correction_policy: bool = True,
+    reject_identical_existing: bool = False,
+) -> None:
+    """Enforce domain settlement rules for source, method/round limits, and corrections."""
+    if enforce_scheduled_rounds or enforce_correction_policy:
+        if not _is_meaningful_text(payload.source_ref, min_alnum=1, min_len=2):
+            raise OutcomeValidationError(
+                "source_ref must be a meaningful nonblank reference (at least 2 characters with alphanumeric content)"
+            )
+
+    if enforce_scheduled_rounds:
+        allowed_methods = ALLOWED_METHODS_BY_OUTCOME_STATUS[payload.outcome_status]
+        if payload.outcome_method is not None and payload.outcome_method not in allowed_methods:
+            allowed_desc = ", ".join(sorted(allowed_methods)) if allowed_methods else "none"
+            raise OutcomeValidationError(
+                f"outcome_method {payload.outcome_method!r} is not valid for outcome_status "
+                f"{payload.outcome_status.value!r} (allowed: {allowed_desc})"
+            )
+
+        if payload.end_round is not None:
+            max_round = scheduled_rounds if scheduled_rounds in ALLOWED_SCHEDULED_ROUNDS else 5
+            if payload.end_round > max_round:
+                raise OutcomeValidationError(
+                    f"end_round ({payload.end_round}) exceeds scheduled_rounds ({max_round}) for this matchup"
+                )
+            if payload.outcome_status in (OutcomeStatus.WIN, OutcomeStatus.DRAW) and payload.outcome_method is None:
+                raise OutcomeValidationError(
+                    f"outcome_method is required when end_round is specified for outcome_status "
+                    f"{payload.outcome_status.value!r}"
+                )
+            if payload.outcome_method == "DEC":
+                min_dec_round = (max_round // 2) + 1
+                if payload.end_round < min_dec_round:
+                    raise OutcomeValidationError(
+                        f"end_round ({payload.end_round}) is incompatible with outcome_method 'DEC' "
+                        f"for a {max_round}-round bout (expected at least round {min_dec_round} for a "
+                        f"technical decision or round {max_round} for full distance)"
+                    )
+
+    if enforce_correction_policy:
+        if existing_outcome is None:
+            if payload.correction_reason is not None:
+                raise OutcomeValidationError(
+                    "correction_reason must not be set when recording an initial outcome (revision 1)"
+                )
+        else:
+            proposed_tuple = _outcome_substantive_tuple(
+                outcome_status=payload.outcome_status,
+                winner_fighter_id=payload.winner_fighter_id,
+                outcome_method=payload.outcome_method,
+                end_round=payload.end_round,
+                replacement_matchup_id=payload.replacement_matchup_id,
+                source_ref=payload.source_ref,
+                notes=payload.notes,
+            )
+            existing_tuple = _outcome_substantive_tuple(
+                outcome_status=existing_outcome.outcome_status,
+                winner_fighter_id=existing_outcome.winner_fighter_id,
+                outcome_method=existing_outcome.outcome_method,
+                end_round=existing_outcome.end_round,
+                replacement_matchup_id=existing_outcome.replacement_matchup_id,
+                source_ref=existing_outcome.source_ref,
+                notes=existing_outcome.notes,
+            )
+            if proposed_tuple == existing_tuple:
+                if reject_identical_existing or payload.dedup_fingerprint != existing_outcome.dedup_fingerprint:
+                    raise OutcomeValidationError(
+                        "Correction does not change any substantive outcome field (status, winner, method, "
+                        "end round, replacement matchup, source, or notes); varying only correction_reason "
+                        "cannot create a no-op correction revision"
+                    )
+            if payload.correction_reason is None or not _is_meaningful_text(
+                payload.correction_reason, min_alnum=2, min_len=3
+            ):
+                raise OutcomeValidationError(
+                    "A meaningful nonblank correction_reason (at least 3 characters with alphanumeric content) "
+                    "is required when superseding an existing outcome"
+                )
+
+
+def _parse_trustworthy_event_start(raw: Any, scheduled_date: date) -> tuple[datetime | None, bool]:
+    """Return ``(utc_datetime, True)`` if ``raw`` is a valid aware timestamp within ±1 day of ``scheduled_date``."""
+    try:
+        dt = _validate_aware_utc_datetime(raw, "event_start_utc", exc_cls=OutcomeValidationError)
+    except OutcomeValidationError:
+        return None, False
+    if abs((dt.date() - scheduled_date).days) > 1:
+        return None, False
+    return dt, True
+
+
+def evaluate_outcome_temporal_guard(
+    *,
+    outcome_status: OutcomeStatus | str,
+    scheduled_date_raw: date | str | None,
+    event_start_utc_raw: datetime | str | None,
+    forecast_event_starts_raw: Sequence[datetime | str | None] = (),
+    now_utc: datetime,
+) -> TemporalGuardResult:
+    """Evaluate temporal safeguards for settling an outcome at authoritative UTC time ``now_utc``.
+
+    Policy:
+    - Sourced ``cancelled`` and ``opponent_replaced`` outcomes are allowed prior to or after the event.
+    - Competitive outcomes (``win``, ``draw``, ``no_contest``) require:
+      1. When an unambiguous, trustworthy timezone-aware ``event_start_utc`` (consistent within ±1 day
+         of ``scheduled_date``) exists and is not contradicted by forecast revisions, reject competitive
+         settlement strictly before ``event_start_utc`` (``now_utc < event_start_utc``).
+      2. For date-only events (no explicit start timestamp), apply the conservative UTC policy blocking
+         competitive settlement until ``scheduled_date`` has completely elapsed in UTC, i.e.,
+         ``(scheduled_date + 1 day) 00:00:00+00:00`` (``now_utc < next_day_00_utc``).
+      3. When temporal metadata is missing, malformed, timezone-naive, out-of-range, or contradictory
+         across event/forecast rows, apply the strictest conservative fallback: reject if
+         ``scheduled_date`` cannot be verified, otherwise require ``now_utc`` to reach the latest of
+         the conservative date-elapsed boundary and any valid explicit start timestamps.
+    - Forecast eligibility cutoffs (``scheduled_date - 1 day 00:00:00 UTC``) are never treated as
+      event completion timestamps.
+    """
+    status = (
+        outcome_status
+        if isinstance(outcome_status, OutcomeStatus)
+        else OutcomeStatus(str(outcome_status).strip().lower())
+    )
+    eval_dt = _validate_aware_utc_datetime(now_utc, "now_utc", exc_cls=OutcomeValidationError)
+    eval_iso = eval_dt.isoformat()
+
+    try:
+        sched_date = _validate_iso_date(scheduled_date_raw, "scheduled_date", exc_cls=OutcomeValidationError)
+    except OutcomeValidationError:
+        if status in NON_COMPETITIVE_OUTCOME_STATUSES:
+            return TemporalGuardResult(
+                allowed=True,
+                policy=SettlementTemporalPolicy.PRE_EVENT_NON_COMPETITIVE,
+                evaluated_at_utc=eval_iso,
+                earliest_allowed_utc=None,
+                reason=(
+                    f"Sourced {status.value!r} outcomes are allowed without requiring event completion "
+                    "(event scheduled_date metadata is missing or invalid)."
+                ),
+            )
+        return TemporalGuardResult(
+            allowed=False,
+            policy=SettlementTemporalPolicy.CONSERVATIVE_FALLBACK_AMBIGUOUS_TIME,
+            evaluated_at_utc=eval_iso,
+            earliest_allowed_utc=None,
+            reason=(
+                "Event scheduled_date is missing or invalid; competitive outcomes cannot be settled "
+                "without verifiable event timing."
+            ),
+        )
+
+    if status in NON_COMPETITIVE_OUTCOME_STATUSES:
+        return TemporalGuardResult(
+            allowed=True,
+            policy=SettlementTemporalPolicy.PRE_EVENT_NON_COMPETITIVE,
+            evaluated_at_utc=eval_iso,
+            earliest_allowed_utc=None,
+            reason=(
+                f"Sourced {status.value!r} outcomes are permitted before or after the scheduled event "
+                f"({sched_date.isoformat()})."
+            ),
+        )
+
+    next_day = sched_date + timedelta(days=1)
+    date_elapsed_utc = datetime(next_day.year, next_day.month, next_day.day, 0, 0, 0, tzinfo=timezone.utc)
+
+    raw_fc_starts = tuple(forecast_event_starts_raw)
+    non_null_fc_starts = [item for item in raw_fc_starts if item is not None]
+    has_null_fc_start = any(item is None for item in raw_fc_starts)
+
+    # Case 1: Clean date-only event (no explicit start on event or any forecast).
+    if event_start_utc_raw is None and not non_null_fc_starts:
+        earliest_iso = date_elapsed_utc.isoformat()
+        if eval_dt < date_elapsed_utc:
+            return TemporalGuardResult(
+                allowed=False,
+                policy=SettlementTemporalPolicy.DATE_ONLY_UTC_ELAPSED,
+                evaluated_at_utc=eval_iso,
+                earliest_allowed_utc=earliest_iso,
+                reason=(
+                    f"Competitive result ({status.value}) cannot be settled before {earliest_iso}: "
+                    f"for date-only event {sched_date.isoformat()}, settlement is blocked until the "
+                    f"scheduled date has elapsed in UTC (current UTC: {eval_iso})."
+                ),
+            )
+        return TemporalGuardResult(
+            allowed=True,
+            policy=SettlementTemporalPolicy.DATE_ONLY_UTC_ELAPSED,
+            evaluated_at_utc=eval_iso,
+            earliest_allowed_utc=earliest_iso,
+            reason=(
+                f"Date-only event {sched_date.isoformat()} has elapsed in UTC "
+                f"(earliest competitive settlement: {earliest_iso})."
+            ),
+        )
+
+    # Parse event and forecast start timestamps to detect untrustworthy or ambiguous timing.
+    ev_dt: datetime | None = None
+    ev_ok = False
+    if event_start_utc_raw is not None:
+        ev_dt, ev_ok = _parse_trustworthy_event_start(event_start_utc_raw, sched_date)
+
+    valid_fc_dts: list[datetime] = []
+    any_invalid_fc = False
+    for raw_fc in non_null_fc_starts:
+        fc_dt, fc_ok = _parse_trustworthy_event_start(raw_fc, sched_date)
+        if fc_ok and fc_dt is not None:
+            valid_fc_dts.append(fc_dt)
+        else:
+            any_invalid_fc = True
+
+    # Case 2: Unambiguous, trustworthy explicit event_start_utc (not contradicted by forecasts).
+    if (
+        event_start_utc_raw is not None
+        and ev_ok
+        and ev_dt is not None
+        and not any_invalid_fc
+        and not has_null_fc_start
+        and all(fc_dt == ev_dt for fc_dt in valid_fc_dts)
+    ):
+        earliest_iso = ev_dt.isoformat()
+        if eval_dt < ev_dt:
+            return TemporalGuardResult(
+                allowed=False,
+                policy=SettlementTemporalPolicy.EXPLICIT_EVENT_START_UTC,
+                evaluated_at_utc=eval_iso,
+                earliest_allowed_utc=earliest_iso,
+                reason=(
+                    f"Competitive result ({status.value}) cannot be settled before the explicit event "
+                    f"start time {earliest_iso} (current UTC: {eval_iso})."
+                ),
+            )
+        return TemporalGuardResult(
+            allowed=True,
+            policy=SettlementTemporalPolicy.EXPLICIT_EVENT_START_UTC,
+            evaluated_at_utc=eval_iso,
+            earliest_allowed_utc=earliest_iso,
+            reason=(
+                f"Current UTC ({eval_iso}) is at or after the explicit event start time ({earliest_iso})."
+            ),
+        )
+
+    # Case 3: Ambiguous, conflicting, or untrustworthy start timestamp -> strictest conservative fallback.
+    candidates: list[datetime] = [date_elapsed_utc]
+    if ev_ok and ev_dt is not None:
+        candidates.append(ev_dt)
+    candidates.extend(valid_fc_dts)
+    conservative_earliest = max(candidates)
+    earliest_iso = conservative_earliest.isoformat()
+    if eval_dt < conservative_earliest:
+        return TemporalGuardResult(
+            allowed=False,
+            policy=SettlementTemporalPolicy.CONSERVATIVE_FALLBACK_AMBIGUOUS_TIME,
+            evaluated_at_utc=eval_iso,
+            earliest_allowed_utc=earliest_iso,
+            reason=(
+                f"Event start timestamp metadata is ambiguous or untrustworthy for {sched_date.isoformat()}; "
+                f"conservative fallback blocks competitive settlement ({status.value}) until {earliest_iso} "
+                f"(current UTC: {eval_iso})."
+            ),
+        )
+    return TemporalGuardResult(
+        allowed=True,
+        policy=SettlementTemporalPolicy.CONSERVATIVE_FALLBACK_AMBIGUOUS_TIME,
+        evaluated_at_utc=eval_iso,
+        earliest_allowed_utc=earliest_iso,
+        reason=(
+            f"Conservative fallback for ambiguous event start timing satisfied "
+            f"(earliest competitive settlement: {earliest_iso})."
+        ),
     )
 
 
@@ -3462,15 +3956,63 @@ class ForecastLedger:
             conn.close()
 
     # ------------------------------------------------------------------ outcomes
-    def record_outcome(self, submission: OutcomeSubmission) -> OutcomeWriteResult:
+    def record_outcome(
+        self,
+        submission: OutcomeSubmission,
+        *,
+        expected_head_outcome_id: Any = _UNSET,
+        expected_head_forecast_id: Any = _UNSET,
+        expected_replacement_head_outcome_id: Any = _UNSET,
+        expected_replacement_head_forecast_id: Any = _UNSET,
+        enforce_temporal_safeguards: bool = False,
+        enforce_correction_policy: bool = False,
+        enforce_scheduled_rounds: bool = False,
+    ) -> OutcomeWriteResult:
         """Validate and append an outcome (or outcome correction) for an existing matchup.
 
-        Non-temporal validation runs outside the write lock. For new outcome rows,
-        the authoritative ``recorded_at_utc`` is generated inside the acquired
-        ``BEGIN IMMEDIATE`` write transaction. Identical retries preserve the
-        original record and timestamp.
+        Non-temporal validation runs outside the write lock. Inside the acquired
+        ``BEGIN IMMEDIATE`` write transaction, this method revalidates optimistic concurrency
+        expectations for both the target matchup and (when linked) its replacement matchup
+        (distinguishing an explicitly expected absent outcome ``None`` from an unspecified
+        expectation), enforces optional scheduled-round/correction/temporal safeguards against
+        the authoritative in-transaction UTC clock, and preserves existing idempotency guarantees.
         """
         payload = _validate_outcome_payload(submission)
+        if expected_head_outcome_id is not _UNSET and expected_head_outcome_id is not None:
+            expected_head_outcome_id = _validate_fighter_id(
+                expected_head_outcome_id, "expected_head_outcome_id", exc_cls=OutcomeValidationError
+            )
+        if expected_head_forecast_id is not _UNSET and expected_head_forecast_id is not None:
+            expected_head_forecast_id = _validate_fighter_id(
+                expected_head_forecast_id, "expected_head_forecast_id", exc_cls=OutcomeValidationError
+            )
+        if (
+            expected_replacement_head_outcome_id is not _UNSET
+            or expected_replacement_head_forecast_id is not _UNSET
+        ):
+            if payload.replacement_matchup_id is None:
+                raise OutcomeValidationError(
+                    "expected_replacement_head_outcome_id and expected_replacement_head_forecast_id "
+                    "may only be specified when replacement_matchup_id is set."
+                )
+        if (
+            expected_replacement_head_outcome_id is not _UNSET
+            and expected_replacement_head_outcome_id is not None
+        ):
+            expected_replacement_head_outcome_id = _validate_fighter_id(
+                expected_replacement_head_outcome_id,
+                "expected_replacement_head_outcome_id",
+                exc_cls=OutcomeValidationError,
+            )
+        if (
+            expected_replacement_head_forecast_id is not _UNSET
+            and expected_replacement_head_forecast_id is not None
+        ):
+            expected_replacement_head_forecast_id = _validate_fighter_id(
+                expected_replacement_head_forecast_id,
+                "expected_replacement_head_forecast_id",
+                exc_cls=OutcomeValidationError,
+            )
 
         conn = self._connect_existing()
         try:
@@ -3478,7 +4020,18 @@ class ForecastLedger:
                 self._inspect_schema_version(conn, allow_empty=False)
 
                 matchup_row = conn.execute(
-                    "SELECT matchup_id, event_id, canonical_fighter_1_id, canonical_fighter_2_id FROM matchups WHERE matchup_id = ?",
+                    """
+                    SELECT
+                        m.matchup_id,
+                        m.event_id,
+                        m.canonical_fighter_1_id,
+                        m.canonical_fighter_2_id,
+                        e.scheduled_date,
+                        e.event_start_utc
+                    FROM matchups m
+                    JOIN events e ON e.event_id = m.event_id
+                    WHERE m.matchup_id = ?
+                    """,
                     (payload.matchup_id,),
                 ).fetchone()
                 if matchup_row is None:
@@ -3520,6 +4073,32 @@ class ForecastLedger:
                             f"fighter identity with matchup {payload.matchup_id!r} (shared={sorted(shared)})"
                         )
 
+                latest_fc_row = conn.execute(
+                    """
+                    SELECT forecast_id, revision_number, scheduled_rounds
+                    FROM forecasts
+                    WHERE matchup_id = ?
+                    ORDER BY revision_number DESC
+                    LIMIT 1
+                    """,
+                    (payload.matchup_id,),
+                ).fetchone()
+
+                if expected_head_forecast_id is not _UNSET:
+                    actual_fc_id = None if latest_fc_row is None else str(latest_fc_row["forecast_id"])
+                    actual_fc_rev = None if latest_fc_row is None else int(latest_fc_row["revision_number"])
+                    if actual_fc_id != expected_head_forecast_id:
+                        raise StaleOutcomeConflictError(
+                            f"Forecast context for matchup {payload.matchup_id!r} changed between preview "
+                            f"and confirmation (expected head forecast_id={expected_head_forecast_id!r}, "
+                            f"found {actual_fc_id!r}, rev={actual_fc_rev!r}). Refresh the preview before recording.",
+                            matchup_id=payload.matchup_id,
+                            conflict_kind="forecast_head",
+                            expected_head_forecast_id=expected_head_forecast_id,
+                            actual_head_forecast_id=actual_fc_id,
+                            actual_forecast_revision=actual_fc_rev,
+                        )
+
                 latest_row = conn.execute(
                     """
                     SELECT * FROM outcomes
@@ -3529,19 +4108,124 @@ class ForecastLedger:
                     """,
                     (payload.matchup_id,),
                 ).fetchone()
+                existing_outcome = None if latest_row is None else self._row_to_outcome(latest_row)
 
-                if latest_row is not None and latest_row["dedup_fingerprint"] == payload.dedup_fingerprint:
+                if expected_head_outcome_id is not _UNSET:
+                    actual_oc_id = None if existing_outcome is None else existing_outcome.outcome_id
+                    actual_oc_rev = None if existing_outcome is None else existing_outcome.revision_number
+                    if actual_oc_id != expected_head_outcome_id:
+                        raise StaleOutcomeConflictError(
+                            f"Outcome state for matchup {payload.matchup_id!r} changed between preview "
+                            f"and confirmation (expected head outcome_id={expected_head_outcome_id!r}, "
+                            f"found {actual_oc_id!r}, rev={actual_oc_rev!r}). Refresh the preview before recording.",
+                            matchup_id=payload.matchup_id,
+                            conflict_kind="outcome_head",
+                            expected_head_outcome_id=expected_head_outcome_id,
+                            actual_head_outcome_id=actual_oc_id,
+                            actual_outcome_revision=actual_oc_rev,
+                        )
+
+                if payload.replacement_matchup_id is not None:
+                    if expected_replacement_head_forecast_id is not _UNSET:
+                        repl_fc_row = conn.execute(
+                            """
+                            SELECT forecast_id, revision_number
+                            FROM forecasts
+                            WHERE matchup_id = ?
+                            ORDER BY revision_number DESC
+                            LIMIT 1
+                            """,
+                            (payload.replacement_matchup_id,),
+                        ).fetchone()
+                        actual_repl_fc_id = None if repl_fc_row is None else str(repl_fc_row["forecast_id"])
+                        actual_repl_fc_rev = None if repl_fc_row is None else int(repl_fc_row["revision_number"])
+                        if actual_repl_fc_id != expected_replacement_head_forecast_id:
+                            raise StaleOutcomeConflictError(
+                                f"Forecast context for linked replacement matchup {payload.replacement_matchup_id!r} "
+                                f"changed between preview and confirmation "
+                                f"(expected head forecast_id={expected_replacement_head_forecast_id!r}, "
+                                f"found {actual_repl_fc_id!r}, rev={actual_repl_fc_rev!r}). "
+                                "Refresh the preview before recording.",
+                                matchup_id=payload.matchup_id,
+                                conflict_kind="replacement_forecast_head",
+                                replacement_matchup_id=payload.replacement_matchup_id,
+                                expected_replacement_head_forecast_id=expected_replacement_head_forecast_id,
+                                actual_replacement_head_forecast_id=actual_repl_fc_id,
+                                actual_replacement_forecast_revision=actual_repl_fc_rev,
+                            )
+
+                    if expected_replacement_head_outcome_id is not _UNSET:
+                        repl_oc_row = conn.execute(
+                            """
+                            SELECT outcome_id, revision_number, outcome_status
+                            FROM outcomes
+                            WHERE matchup_id = ?
+                            ORDER BY revision_number DESC
+                            LIMIT 1
+                            """,
+                            (payload.replacement_matchup_id,),
+                        ).fetchone()
+                        actual_repl_oc_id = None if repl_oc_row is None else str(repl_oc_row["outcome_id"])
+                        actual_repl_oc_rev = None if repl_oc_row is None else int(repl_oc_row["revision_number"])
+                        if actual_repl_oc_id != expected_replacement_head_outcome_id:
+                            raise StaleOutcomeConflictError(
+                                f"Outcome state for linked replacement matchup {payload.replacement_matchup_id!r} "
+                                f"changed between preview and confirmation "
+                                f"(expected head outcome_id={expected_replacement_head_outcome_id!r}, "
+                                f"found {actual_repl_oc_id!r}, rev={actual_repl_oc_rev!r}). "
+                                "Refresh the preview before recording.",
+                                matchup_id=payload.matchup_id,
+                                conflict_kind="replacement_outcome_head",
+                                replacement_matchup_id=payload.replacement_matchup_id,
+                                expected_replacement_head_outcome_id=expected_replacement_head_outcome_id,
+                                actual_replacement_head_outcome_id=actual_repl_oc_id,
+                                actual_replacement_outcome_revision=actual_repl_oc_rev,
+                            )
+
+                scheduled_rounds = None if latest_fc_row is None else int(latest_fc_row["scheduled_rounds"])
+                if enforce_scheduled_rounds or enforce_correction_policy:
+                    _validate_outcome_settlement_rules(
+                        payload,
+                        scheduled_rounds=scheduled_rounds,
+                        existing_outcome=existing_outcome,
+                        enforce_scheduled_rounds=enforce_scheduled_rounds,
+                        enforce_correction_policy=enforce_correction_policy,
+                        reject_identical_existing=(
+                            enforce_correction_policy and expected_head_outcome_id is not _UNSET
+                        ),
+                    )
+
+                if existing_outcome is not None and existing_outcome.dedup_fingerprint == payload.dedup_fingerprint:
                     return OutcomeWriteResult(
-                        record=self._row_to_outcome(latest_row),
+                        record=existing_outcome,
                         created=False,
                         deduplicated=True,
                     )
 
                 # Generate authoritative recording timestamp inside the acquired write lock.
-                now_iso = self._now_utc().isoformat()
+                now_utc = self._now_utc()
+                if enforce_temporal_safeguards:
+                    fc_starts = tuple(
+                        r["event_start_utc"]
+                        for r in conn.execute(
+                            "SELECT DISTINCT event_start_utc FROM forecasts WHERE matchup_id = ?",
+                            (payload.matchup_id,),
+                        ).fetchall()
+                    )
+                    guard = evaluate_outcome_temporal_guard(
+                        outcome_status=payload.outcome_status,
+                        scheduled_date_raw=matchup_row["scheduled_date"],
+                        event_start_utc_raw=matchup_row["event_start_utc"],
+                        forecast_event_starts_raw=fc_starts,
+                        now_utc=now_utc,
+                    )
+                    if not guard.allowed:
+                        raise OutcomeValidationError(guard.reason)
+
+                now_iso = now_utc.isoformat()
                 outcome_id = f"oc_{uuid.uuid4().hex}"
-                revision_number = 1 if latest_row is None else int(latest_row["revision_number"]) + 1
-                supersedes_id = None if latest_row is None else str(latest_row["outcome_id"])
+                revision_number = 1 if existing_outcome is None else existing_outcome.revision_number + 1
+                supersedes_id = None if existing_outcome is None else existing_outcome.outcome_id
 
                 conn.execute(
                     """
@@ -3579,6 +4263,562 @@ class ForecastLedger:
                     record=self._row_to_outcome(inserted),
                     created=True,
                     deduplicated=False,
+                )
+        finally:
+            conn.close()
+
+    def list_events_with_settlement_counts(
+        self,
+        *,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[EventSettlementSummary]:
+        """List recorded events with pending/settled matchup counts in deterministic newest-date-first order."""
+        if _is_bool_like(limit) or not isinstance(limit, numbers.Integral) or int(limit) < 1 or int(limit) > 500:
+            raise LedgerError(f"limit must be an integer between 1 and 500, got {limit!r}")
+        if _is_bool_like(offset) or not isinstance(offset, numbers.Integral) or int(offset) < 0:
+            raise LedgerError(f"offset must be a non-negative integer, got {offset!r}")
+        lim, off = int(limit), int(offset)
+
+        conn = self._connect_existing()
+        try:
+            with self._transaction(conn, immediate=False):
+                self._inspect_schema_version(conn, allow_empty=False)
+                rows = conn.execute(
+                    """
+                    WITH latest_outcomes AS (
+                        SELECT o.matchup_id, o.outcome_status
+                        FROM outcomes o
+                        JOIN (
+                            SELECT matchup_id, MAX(revision_number) AS max_rev
+                            FROM outcomes
+                            GROUP BY matchup_id
+                        ) oh ON o.matchup_id = oh.matchup_id AND o.revision_number = oh.max_rev
+                    )
+                    SELECT
+                        e.event_id,
+                        e.event_name,
+                        e.scheduled_date,
+                        e.event_start_utc,
+                        e.event_source_ref,
+                        e.created_at_utc,
+                        COUNT(m.matchup_id) AS total_matchups,
+                        SUM(CASE WHEN lo.outcome_status IS NULL THEN 1 ELSE 0 END) AS pending_count,
+                        SUM(CASE WHEN lo.outcome_status IS NOT NULL THEN 1 ELSE 0 END) AS settled_count,
+                        SUM(CASE WHEN lo.outcome_status IN ('win', 'draw', 'no_contest') THEN 1 ELSE 0 END) AS completed_count,
+                        SUM(CASE WHEN lo.outcome_status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled_count,
+                        SUM(CASE WHEN lo.outcome_status = 'opponent_replaced' THEN 1 ELSE 0 END) AS replaced_count
+                    FROM events e
+                    JOIN matchups m ON m.event_id = e.event_id
+                    LEFT JOIN latest_outcomes lo ON lo.matchup_id = m.matchup_id
+                    GROUP BY e.event_id
+                    ORDER BY e.scheduled_date DESC, e.event_id ASC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (lim, off),
+                ).fetchall()
+                return [
+                    EventSettlementSummary(
+                        event=EventRecord(
+                            event_id=r["event_id"],
+                            event_name=r["event_name"],
+                            scheduled_date=r["scheduled_date"],
+                            event_start_utc=r["event_start_utc"],
+                            event_source_ref=r["event_source_ref"],
+                            created_at_utc=r["created_at_utc"],
+                        ),
+                        total_matchups=int(r["total_matchups"]),
+                        pending_count=int(r["pending_count"]),
+                        settled_count=int(r["settled_count"]),
+                        completed_count=int(r["completed_count"]),
+                        cancelled_count=int(r["cancelled_count"]),
+                        replaced_count=int(r["replaced_count"]),
+                    )
+                    for r in rows
+                ]
+        finally:
+            conn.close()
+
+    def query_settlement_matchups(
+        self,
+        event_id: str,
+        *,
+        status_filter: str = "all",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> SettlementMatchupPage:
+        """Query a bounded, deterministically ordered page of recorded matchups for one event."""
+        clean_ev = _validate_fighter_id(event_id, "event_id", exc_cls=LedgerError)
+        if status_filter not in ("all", "pending", "settled"):
+            raise LedgerError(f"status_filter must be 'all', 'pending', or 'settled', got {status_filter!r}")
+        if _is_bool_like(limit) or not isinstance(limit, numbers.Integral) or int(limit) < 1 or int(limit) > 500:
+            raise LedgerError(f"limit must be an integer between 1 and 500, got {limit!r}")
+        if _is_bool_like(offset) or not isinstance(offset, numbers.Integral) or int(offset) < 0:
+            raise LedgerError(f"offset must be a non-negative integer, got {offset!r}")
+        lim, off = int(limit), int(offset)
+
+        conn = self._connect_existing()
+        try:
+            with self._transaction(conn, immediate=False):
+                self._inspect_schema_version(conn, allow_empty=False)
+                ev_row = conn.execute(
+                    "SELECT * FROM events WHERE event_id = ?",
+                    (clean_ev,),
+                ).fetchone()
+                if ev_row is None:
+                    return SettlementMatchupPage(
+                        entries=(),
+                        total_count=0,
+                        total_event_matchups=0,
+                        pending_count=0,
+                        settled_count=0,
+                        completed_count=0,
+                        cancelled_count=0,
+                        replaced_count=0,
+                        limit=lim,
+                        offset=off,
+                    )
+                event = EventRecord(
+                    event_id=ev_row["event_id"],
+                    event_name=ev_row["event_name"],
+                    scheduled_date=ev_row["scheduled_date"],
+                    event_start_utc=ev_row["event_start_utc"],
+                    event_source_ref=ev_row["event_source_ref"],
+                    created_at_utc=ev_row["created_at_utc"],
+                )
+
+                counts_row = conn.execute(
+                    """
+                    WITH event_matchups AS (
+                        SELECT matchup_id FROM matchups WHERE event_id = ?
+                    ),
+                    latest_outcomes AS (
+                        SELECT o.matchup_id, o.outcome_status
+                        FROM outcomes o
+                        JOIN (
+                            SELECT matchup_id, MAX(revision_number) AS max_rev
+                            FROM outcomes
+                            WHERE matchup_id IN (SELECT matchup_id FROM event_matchups)
+                            GROUP BY matchup_id
+                        ) oh ON o.matchup_id = oh.matchup_id AND o.revision_number = oh.max_rev
+                    )
+                    SELECT
+                        COUNT(em.matchup_id) AS total_matchups,
+                        COALESCE(SUM(CASE WHEN lo.outcome_status IS NULL THEN 1 ELSE 0 END), 0) AS pending_count,
+                        COALESCE(SUM(CASE WHEN lo.outcome_status IS NOT NULL THEN 1 ELSE 0 END), 0) AS settled_count,
+                        COALESCE(SUM(CASE WHEN lo.outcome_status IN ('win', 'draw', 'no_contest') THEN 1 ELSE 0 END), 0) AS completed_count,
+                        COALESCE(SUM(CASE WHEN lo.outcome_status = 'cancelled' THEN 1 ELSE 0 END), 0) AS cancelled_count,
+                        COALESCE(SUM(CASE WHEN lo.outcome_status = 'opponent_replaced' THEN 1 ELSE 0 END), 0) AS replaced_count
+                    FROM event_matchups em
+                    LEFT JOIN latest_outcomes lo ON lo.matchup_id = em.matchup_id
+                    """,
+                    (clean_ev,),
+                ).fetchone()
+                assert counts_row is not None
+                total_ev = int(counts_row["total_matchups"])
+                pending_cnt = int(counts_row["pending_count"])
+                settled_cnt = int(counts_row["settled_count"])
+                completed_cnt = int(counts_row["completed_count"])
+                cancelled_cnt = int(counts_row["cancelled_count"])
+                replaced_cnt = int(counts_row["replaced_count"])
+
+                filter_clause = ""
+                if status_filter == "pending":
+                    filter_clause = "AND os.outcome_rev_count IS NULL"
+                    total_matching = pending_cnt
+                elif status_filter == "settled":
+                    filter_clause = "AND os.outcome_rev_count IS NOT NULL"
+                    total_matching = settled_cnt
+                else:
+                    total_matching = total_ev
+
+                fc_rows = conn.execute(
+                    f"""
+                    WITH fc_stats AS (
+                        SELECT
+                            matchup_id,
+                            MAX(revision_number) AS max_rev,
+                            COUNT(*) AS forecast_rev_count,
+                            COUNT(DISTINCT original_orientation) AS orient_count
+                        FROM forecasts
+                        WHERE event_id = ?
+                        GROUP BY matchup_id
+                    ),
+                    oc_stats AS (
+                        SELECT
+                            o.matchup_id,
+                            COUNT(*) AS outcome_rev_count
+                        FROM outcomes o
+                        JOIN matchups m2 ON m2.matchup_id = o.matchup_id
+                        WHERE m2.event_id = ?
+                        GROUP BY o.matchup_id
+                    )
+                    SELECT
+                        f.*,
+                        m.canonical_fighter_1_id AS m_c1,
+                        m.canonical_fighter_2_id AS m_c2,
+                        m.created_at_utc AS m_created_at_utc,
+                        fs.forecast_rev_count,
+                        fs.orient_count,
+                        COALESCE(os.outcome_rev_count, 0) AS outcome_rev_count
+                    FROM matchups m
+                    JOIN fc_stats fs ON fs.matchup_id = m.matchup_id
+                    JOIN forecasts f ON f.matchup_id = fs.matchup_id AND f.revision_number = fs.max_rev
+                    LEFT JOIN oc_stats os ON os.matchup_id = m.matchup_id
+                    WHERE m.event_id = ?
+                    {filter_clause}
+                    ORDER BY m.created_at_utc ASC, m.matchup_id ASC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (clean_ev, clean_ev, clean_ev, lim, off),
+                ).fetchall()
+
+                page_mu_ids = [str(r["matchup_id"]) for r in fc_rows]
+                latest_outcomes_by_mu: dict[str, OutcomeRecord] = {}
+                if page_mu_ids:
+                    placeholders = ", ".join("?" for _ in page_mu_ids)
+                    oc_rows = conn.execute(
+                        f"""
+                        WITH oh AS (
+                            SELECT matchup_id, MAX(revision_number) AS max_rev
+                            FROM outcomes
+                            WHERE matchup_id IN ({placeholders})
+                            GROUP BY matchup_id
+                        )
+                        SELECT o.*
+                        FROM outcomes o
+                        JOIN oh ON o.matchup_id = oh.matchup_id AND o.revision_number = oh.max_rev
+                        """,
+                        tuple(page_mu_ids),
+                    ).fetchall()
+                    for orow in oc_rows:
+                        latest_outcomes_by_mu[str(orow["matchup_id"])] = self._row_to_outcome(orow)
+
+                entries = tuple(
+                    SettlementMatchupSummary(
+                        event=event,
+                        matchup=MatchupRecord(
+                            matchup_id=str(r["matchup_id"]),
+                            event_id=str(r["event_id"]),
+                            canonical_fighter_1_id=str(r["m_c1"]),
+                            canonical_fighter_2_id=str(r["m_c2"]),
+                            created_at_utc=str(r["m_created_at_utc"]),
+                        ),
+                        latest_forecast=self._row_to_forecast(r),
+                        forecast_revision_count=int(r["forecast_rev_count"]),
+                        has_mixed_orientation=(int(r["orient_count"]) > 1),
+                        latest_outcome=latest_outcomes_by_mu.get(str(r["matchup_id"])),
+                        outcome_revision_count=int(r["outcome_rev_count"]),
+                    )
+                    for r in fc_rows
+                )
+                return SettlementMatchupPage(
+                    entries=entries,
+                    total_count=total_matching,
+                    total_event_matchups=total_ev,
+                    pending_count=pending_cnt,
+                    settled_count=settled_cnt,
+                    completed_count=completed_cnt,
+                    cancelled_count=cancelled_cnt,
+                    replaced_count=replaced_cnt,
+                    limit=lim,
+                    offset=off,
+                )
+        finally:
+            conn.close()
+
+    def _describe_matchup_ids_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        matchup_ids: Sequence[str],
+    ) -> dict[str, str]:
+        """Resolve a bounded set of ``matchup_id`` values to human-readable labels within an open transaction."""
+        unique_ids = list(dict.fromkeys(str(m) for m in matchup_ids if m))
+        if not unique_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in unique_ids)
+        rows = conn.execute(
+            f"""
+            WITH fh AS (
+                SELECT matchup_id, MAX(revision_number) AS max_rev
+                FROM forecasts
+                WHERE matchup_id IN ({placeholders})
+                GROUP BY matchup_id
+            )
+            SELECT f.matchup_id, f.fighter_a_name, f.fighter_b_name
+            FROM forecasts f
+            JOIN fh ON f.matchup_id = fh.matchup_id AND f.revision_number = fh.max_rev
+            """,
+            tuple(unique_ids),
+        ).fetchall()
+        out = {
+            str(r["matchup_id"]): f"{r['fighter_a_name']} vs. {r['fighter_b_name']} ({r['matchup_id']})"
+            for r in rows
+        }
+        for mid in unique_ids:
+            out.setdefault(mid, mid)
+        return out
+
+    def get_matchup_settlement_detail(self, matchup_id: str) -> MatchupSettlementDetail | None:
+        """Fetch a consistent read snapshot of one matchup, its current outcome, and replacement candidates."""
+        clean_mu = _validate_fighter_id(matchup_id, "matchup_id", exc_cls=LedgerError)
+        conn = self._connect_existing()
+        try:
+            with self._transaction(conn, immediate=False):
+                self._inspect_schema_version(conn, allow_empty=False)
+                m_row = conn.execute(
+                    "SELECT * FROM matchups WHERE matchup_id = ?",
+                    (clean_mu,),
+                ).fetchone()
+                if m_row is None:
+                    return None
+                e_row = conn.execute(
+                    "SELECT * FROM events WHERE event_id = ?",
+                    (m_row["event_id"],),
+                ).fetchone()
+                if e_row is None:
+                    return None
+
+                fc_row = conn.execute(
+                    "SELECT * FROM forecasts WHERE matchup_id = ? ORDER BY revision_number DESC LIMIT 1",
+                    (clean_mu,),
+                ).fetchone()
+                if fc_row is None:
+                    return None
+
+                fc_agg = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS fc_count,
+                        COUNT(DISTINCT original_orientation) AS orient_count,
+                        COUNT(DISTINCT weight_class || '|' || scheduled_rounds || '|' || is_title) AS ctx_count
+                    FROM forecasts
+                    WHERE matchup_id = ?
+                    """,
+                    (clean_mu,),
+                ).fetchone()
+                assert fc_agg is not None
+
+                fc_starts = tuple(
+                    r["event_start_utc"]
+                    for r in conn.execute(
+                        "SELECT DISTINCT event_start_utc FROM forecasts WHERE matchup_id = ?",
+                        (clean_mu,),
+                    ).fetchall()
+                )
+
+                oc_count_row = conn.execute(
+                    "SELECT COUNT(*) AS oc_count FROM outcomes WHERE matchup_id = ?",
+                    (clean_mu,),
+                ).fetchone()
+                assert oc_count_row is not None
+                oc_count = int(oc_count_row["oc_count"])
+
+                oc_row = conn.execute(
+                    "SELECT * FROM outcomes WHERE matchup_id = ? ORDER BY revision_number DESC LIMIT 1",
+                    (clean_mu,),
+                ).fetchone()
+                latest_outcome = None if oc_row is None else self._row_to_outcome(oc_row)
+
+                c1 = str(m_row["canonical_fighter_1_id"])
+                c2 = str(m_row["canonical_fighter_2_id"])
+                event_id = str(m_row["event_id"])
+
+                repl_rows = conn.execute(
+                    """
+                    WITH ev_fc_heads AS (
+                        SELECT matchup_id, MAX(revision_number) AS max_rev
+                        FROM forecasts
+                        WHERE event_id = ?
+                        GROUP BY matchup_id
+                    ),
+                    ev_oc_heads AS (
+                        SELECT
+                            o.matchup_id,
+                            o.outcome_id,
+                            o.revision_number AS outcome_revision,
+                            o.outcome_status
+                        FROM outcomes o
+                        JOIN (
+                            SELECT o2.matchup_id, MAX(o2.revision_number) AS max_rev
+                            FROM outcomes o2
+                            JOIN matchups m2 ON m2.matchup_id = o2.matchup_id
+                            WHERE m2.event_id = ?
+                            GROUP BY o2.matchup_id
+                        ) oh ON o.matchup_id = oh.matchup_id AND o.revision_number = oh.max_rev
+                    )
+                    SELECT
+                        m.matchup_id,
+                        m.event_id,
+                        m.canonical_fighter_1_id,
+                        m.canonical_fighter_2_id,
+                        m.created_at_utc,
+                        f.forecast_id AS latest_forecast_id,
+                        f.revision_number AS latest_forecast_revision,
+                        f.fighter_a_id,
+                        f.fighter_a_name,
+                        f.fighter_b_id,
+                        f.fighter_b_name,
+                        lo.outcome_id AS latest_outcome_id,
+                        lo.outcome_revision AS latest_outcome_revision,
+                        lo.outcome_status AS latest_outcome_status
+                    FROM matchups m
+                    JOIN ev_fc_heads fh ON fh.matchup_id = m.matchup_id
+                    JOIN forecasts f ON f.matchup_id = fh.matchup_id AND f.revision_number = fh.max_rev
+                    LEFT JOIN ev_oc_heads lo ON lo.matchup_id = m.matchup_id
+                    WHERE m.event_id = ?
+                      AND m.matchup_id <> ?
+                      AND (
+                          (m.canonical_fighter_1_id IN (?, ?))
+                          +
+                          (m.canonical_fighter_2_id IN (?, ?))
+                      ) = 1
+                    ORDER BY m.created_at_utc ASC, m.matchup_id ASC
+                    LIMIT 200
+                    """,
+                    (event_id, event_id, event_id, clean_mu, c1, c2, c1, c2),
+                ).fetchall()
+
+                orig_ids = {c1, c2}
+                candidates: list[ReplacementMatchupCandidate] = []
+                for rr in repl_rows:
+                    fa_id, fa_name = str(rr["fighter_a_id"]), str(rr["fighter_a_name"])
+                    fb_id, fb_name = str(rr["fighter_b_id"]), str(rr["fighter_b_name"])
+                    if fa_id in orig_ids:
+                        shared_id, shared_name = fa_id, fa_name
+                        new_id, new_name = fb_id, fb_name
+                    else:
+                        shared_id, shared_name = fb_id, fb_name
+                        new_id, new_name = fa_id, fa_name
+                    candidates.append(
+                        ReplacementMatchupCandidate(
+                            matchup=MatchupRecord(
+                                matchup_id=str(rr["matchup_id"]),
+                                event_id=str(rr["event_id"]),
+                                canonical_fighter_1_id=str(rr["canonical_fighter_1_id"]),
+                                canonical_fighter_2_id=str(rr["canonical_fighter_2_id"]),
+                                created_at_utc=str(rr["created_at_utc"]),
+                            ),
+                            fighter_a_id=fa_id,
+                            fighter_a_name=fa_name,
+                            fighter_b_id=fb_id,
+                            fighter_b_name=fb_name,
+                            shared_fighter_id=shared_id,
+                            shared_fighter_name=shared_name,
+                            new_opponent_id=new_id,
+                            new_opponent_name=new_name,
+                            latest_outcome_status=(
+                                None
+                                if rr["latest_outcome_status"] is None
+                                else OutcomeStatus(str(rr["latest_outcome_status"]))
+                            ),
+                            latest_forecast_id=str(rr["latest_forecast_id"]),
+                            latest_forecast_revision=int(rr["latest_forecast_revision"]),
+                            latest_outcome_id=(
+                                None
+                                if rr["latest_outcome_id"] is None
+                                else str(rr["latest_outcome_id"])
+                            ),
+                            latest_outcome_revision=(
+                                None
+                                if rr["latest_outcome_revision"] is None
+                                else int(rr["latest_outcome_revision"])
+                            ),
+                        )
+                    )
+
+                current_repl_summary: str | None = None
+                if latest_outcome is not None and latest_outcome.replacement_matchup_id is not None:
+                    desc_map = self._describe_matchup_ids_in_tx(conn, [latest_outcome.replacement_matchup_id])
+                    current_repl_summary = desc_map.get(latest_outcome.replacement_matchup_id)
+
+                return MatchupSettlementDetail(
+                    event=EventRecord(
+                        event_id=e_row["event_id"],
+                        event_name=e_row["event_name"],
+                        scheduled_date=e_row["scheduled_date"],
+                        event_start_utc=e_row["event_start_utc"],
+                        event_source_ref=e_row["event_source_ref"],
+                        created_at_utc=e_row["created_at_utc"],
+                    ),
+                    matchup=MatchupRecord(
+                        matchup_id=m_row["matchup_id"],
+                        event_id=m_row["event_id"],
+                        canonical_fighter_1_id=c1,
+                        canonical_fighter_2_id=c2,
+                        created_at_utc=m_row["created_at_utc"],
+                    ),
+                    latest_forecast=self._row_to_forecast(fc_row),
+                    forecast_revision_count=int(fc_agg["fc_count"]),
+                    has_mixed_orientation=(int(fc_agg["orient_count"]) > 1),
+                    has_context_changes=(int(fc_agg["ctx_count"]) > 1),
+                    forecast_event_starts=fc_starts,
+                    latest_outcome=latest_outcome,
+                    outcome_revision_count=oc_count,
+                    replacement_candidates=tuple(candidates),
+                    current_replacement_summary=current_repl_summary,
+                )
+        finally:
+            conn.close()
+
+    def query_outcome_history(
+        self,
+        matchup_id: str,
+        *,
+        limit: int = 25,
+        offset: int = 0,
+    ) -> OutcomeHistoryPage:
+        """Query bounded, newest-revision-first outcome and correction history for one matchup."""
+        clean_mu = _validate_fighter_id(matchup_id, "matchup_id", exc_cls=LedgerError)
+        if _is_bool_like(limit) or not isinstance(limit, numbers.Integral) or int(limit) < 1 or int(limit) > 500:
+            raise LedgerError(f"limit must be an integer between 1 and 500, got {limit!r}")
+        if _is_bool_like(offset) or not isinstance(offset, numbers.Integral) or int(offset) < 0:
+            raise LedgerError(f"offset must be a non-negative integer, got {offset!r}")
+        lim, off = int(limit), int(offset)
+
+        conn = self._connect_existing()
+        try:
+            with self._transaction(conn, immediate=False):
+                self._inspect_schema_version(conn, allow_empty=False)
+                agg = conn.execute(
+                    "SELECT COUNT(*) AS cnt, COALESCE(MAX(revision_number), 0) AS max_rev FROM outcomes WHERE matchup_id = ?",
+                    (clean_mu,),
+                ).fetchone()
+                assert agg is not None
+                total_count = int(agg["cnt"])
+                max_rev = int(agg["max_rev"])
+
+                rows = conn.execute(
+                    """
+                    SELECT * FROM outcomes
+                    WHERE matchup_id = ?
+                    ORDER BY revision_number DESC, outcome_id ASC
+                    LIMIT ? OFFSET ?
+                    """,
+                    (clean_mu, lim, off),
+                ).fetchall()
+                records = [self._row_to_outcome(r) for r in rows]
+                repl_ids = [rec.replacement_matchup_id for rec in records if rec.replacement_matchup_id is not None]
+                repl_map = self._describe_matchup_ids_in_tx(conn, repl_ids) if repl_ids else {}
+
+                entries = tuple(
+                    OutcomeHistoryEntry(
+                        record=rec,
+                        is_current_revision=(rec.revision_number == max_rev and max_rev > 0),
+                        latest_revision_number=max_rev,
+                        replacement_summary=(
+                            None
+                            if rec.replacement_matchup_id is None
+                            else repl_map.get(rec.replacement_matchup_id, rec.replacement_matchup_id)
+                        ),
+                    )
+                    for rec in records
+                )
+                return OutcomeHistoryPage(
+                    entries=entries,
+                    total_count=total_count,
+                    limit=lim,
+                    offset=off,
                 )
         finally:
             conn.close()
