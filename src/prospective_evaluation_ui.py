@@ -13,6 +13,8 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
+from src.prospective_uncertainty import evaluate_uncertainty
+from src.prospective_uncertainty_view import build_uncertainty_view
 from src.forecast_ledger import LedgerError, MatchupCohort
 from src.local_ledger import LocalLedgerConfig, current_utc_clock
 from src.prospective_evaluation import (
@@ -448,6 +450,35 @@ def _render_overview_section(
         "scope": scope,
         "empty_banner": empty_banner,
     }
+
+
+def _render_uncertainty_section(report: ProspectiveEvaluationReport, cohort_mode: str) -> None:
+    st.divider()
+    st.markdown("##### Statistical uncertainty")
+    combined = cohort_mode == COHORT_MODE_COMBINED
+    try:
+        result = evaluate_uncertainty(
+            report, cohort=None if combined else MatchupCohort(cohort_mode), combined=combined,
+        )
+    except ValueError:
+        st.warning("Uncertainty is unavailable for this snapshot. Refresh evaluation to retry.")
+        return
+
+    view = build_uncertainty_view(result)
+    st.dataframe(pd.DataFrame(view.rows), hide_index=True, width="stretch")
+    if view.notes:
+        st.caption(" ".join(view.notes))
+    st.caption(view.wilson)
+    with st.expander("How to read these intervals", expanded=False):
+        st.write(view.method)
+        st.dataframe(pd.DataFrame(view.replicates), hide_index=True, width="stretch")
+        st.write(
+            "Higher accuracy means more correct picks. Exact 50/50 forecasts count only toward "
+            "probability scores. Lower Brier and natural log loss are better. Higher Brier skill "
+            "is better, with zero matching a constant 50/50 forecast. Wilson treats each "
+            "directional pick independently and can be available even for one event. "
+            "Missing intervals or no bootstrap spread do not establish poor performance or certainty."
+        )
 
 
 def _render_calibration_section(active_summary: ActiveEvaluationSummary) -> bool:
@@ -1119,6 +1150,7 @@ def render_forecast_performance_tab(ledger_cfg: LocalLedgerConfig) -> None:
 
     # 6. Render dashboard sections strictly from the single consistent report snapshot.
     overview_ctx = _render_overview_section(report, active_summary, cohort_mode)
+    _render_uncertainty_section(report, cohort_mode)
     has_cal_fig = _render_calibration_section(active_summary)
     event_breakdown_count = _render_breakdowns_section(report, active_summary, cohort_mode)
     audit_ctx = _render_audit_section(report, active_summary, cohort_mode)
