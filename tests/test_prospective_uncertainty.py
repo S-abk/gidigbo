@@ -9,7 +9,9 @@ from time import perf_counter
 import pytest
 
 from test_prospective_evaluation import _make_sub, _new_ledger, _prov
-from src.forecast_ledger import EventRef, MatchupCohort, OutcomeStatus, OutcomeSubmission
+from src.forecast_ledger import (
+    EventRef, MatchupCohort, OutcomeStatus, OutcomeSubmission, derive_event_id, derive_matchup_id,
+)
 from src.prospective_evaluation import (
     CohortEvaluationSummary, EvaluationClassification, EvaluationConfig, ForecastSelectionPolicy,
     _summarize_matchup_group, evaluate_prospective_ledger,
@@ -202,6 +204,9 @@ def test_revisions_corrections_filters_and_scopes(tmp_path):
     cfg = EvaluationConfig(policy=ForecastSelectionPolicy.LATEST_ELIGIBLE,
                            model_artifact_fingerprints=("a"*64,))
     latest = evaluate_prospective_ledger(path, cfg)
+    reversed_row, = [r for r in latest.matchups if r.matchup_id == first.matchup_id]
+    assert reversed_row.selected_forecast.fighter_b_id == "f_001"
+    assert (reversed_row.winner_side, reversed_row.winner_label_a) == ("B", 0)
     assert evaluate_uncertainty(latest).brier_score.estimate == pytest.approx(.81)
     assert evaluate_uncertainty(latest).evaluation_config == cfg
     assert not evaluate_uncertainty(latest, cohort=MatchupCohort.KNOWN_ZERO_HISTORY).evaluated_matchup_ids
@@ -232,13 +237,18 @@ def test_default_workload(tmp_path):
     templates = {row.is_directional_correct: row for row in base.matchups}
     rows = []
     for i in range(100):
+        name = f"Benchmark {i}"
+        event = derive_event_id("2026-12-20", name)
         for j in range(10):
             row = templates[j >= i % 10]
-            key = f"fight-{i}-{j}"
+            a, b = f"a_{i}_{j}", f"b_{i}_{j}"
+            key = derive_matchup_id(event, a, b)
             rows.append(replace(
-                row, event_id=f"event-{i}", matchup_id=key,
-                selected_forecast=replace(row.selected_forecast, matchup_id=key, forecast_id=key),
-                latest_outcome=replace(row.latest_outcome, outcome_id=key),
+                row, event_id=event, event_name=name, matchup_id=key,
+                canonical_fighter_1_id=a, canonical_fighter_2_id=b,
+                selected_forecast=replace(row.selected_forecast, matchup_id=key,
+                                          fighter_a_id=a, fighter_b_id=b, forecast_id=f"fc_{key}"),
+                latest_outcome=replace(row.latest_outcome, winner_fighter_id=a, outcome_id=f"oc_{key}"),
             ))
     summary = CohortEvaluationSummary(
         base.primary_cohort, base.primary_benchmark.label, *_summarize_matchup_group(rows),
@@ -252,3 +262,77 @@ def test_default_workload(tmp_path):
     assert result.directional_accuracy.observations == 1000
     assert result.directional_accuracy.bootstrap.valid == 2000
     assert not result.log_loss.warnings
+
+
+def test_reassigned_event_identity(tmp_path):
+    report = _report(tmp_path, [[.3], [.7]] * 10)
+    accuracy = evaluate_uncertainty(report).directional_accuracy
+    assert accuracy.events == 20 and accuracy.bootstrap.lower is not None
+    first, second, *rest = report.matchups
+    moved = replace(first, event_id=second.event_id)
+    with pytest.raises(ValueError, match="matchup identity"):
+        evaluate_uncertainty(replace(report, matchups=(moved, second, *rest)))
+
+
+@pytest.mark.parametrize("status,winner", [
+    (OutcomeStatus.CANCELLED, None),
+    (OutcomeStatus.OPPONENT_REPLACED, None),
+    (OutcomeStatus.DRAW, None),
+    (OutcomeStatus.NO_CONTEST, None),
+    (OutcomeStatus.WIN, None),
+    (OutcomeStatus.WIN, "outsider"),
+])
+def test_contradictory_evaluated_outcome(tmp_path, status, winner):
+    report = _report(tmp_path, [[.7]])
+    row, = report.matchups
+    outcome = replace(row.latest_outcome, outcome_status=status, winner_fighter_id=winner)
+    with pytest.raises(ValueError, match="winner|WIN"):
+        evaluate_uncertainty(replace(report, matchups=(replace(row, latest_outcome=outcome),)))
+
+
+def test_evaluated_fighters_direction_and_revision_references(tmp_path):
+    report = _report(tmp_path, [[.7, .5]])
+    row, = [r for r in report.matchups if not r.is_directional_tie]
+    tie, = [r for r in report.matchups if r.is_directional_tie]
+    ref = row.selected_forecast
+    for patch in (
+        dict(canonical_fighter_1_id=ref.fighter_b_id, canonical_fighter_2_id=ref.fighter_a_id),
+        dict(selected_forecast=replace(ref, fighter_b_id="outsider")),
+        dict(selected_forecast=replace(ref, fighter_b_id=ref.fighter_a_id)),
+        dict(selected_forecast=replace(ref, revision_number=2)),
+        dict(latest_outcome=replace(row.latest_outcome, revision_number=2)),
+        dict(latest_outcome=None),
+        dict(winner_side="B"),
+        dict(winner_label_a=0),
+        dict(winner_label_a=True),
+        dict(predicted_winner_side="B"),
+        dict(predicted_winner_side=None),
+        dict(predicted_winner_side="invalid"),
+        dict(is_directional_correct=False),
+    ):
+        with pytest.raises(ValueError):
+            evaluate_uncertainty(replace(report, matchups=(replace(row, **patch), tie)))
+    with pytest.raises(ValueError, match="tie"):
+        evaluate_uncertainty(replace(report, matchups=(row, replace(tie, predicted_winner_side="A"))))
+
+
+def test_included_event_population_with_pending_and_cancelled_cards(tmp_path):
+    ledger, clock, path = _new_ledger(tmp_path)
+    win, pending, cancelled = [
+        ledger.record_forecast(_make_sub(event=EventRef(name, "2026-12-20"))).record
+        for name in ("Settled", "Pending", "Cancelled")
+    ]
+    clock.advance(days=6)
+    _win(ledger, win, "f_001")
+    ledger.record_outcome(OutcomeSubmission(cancelled.matchup_id, OutcomeStatus.CANCELLED, "test:c"))
+    report = evaluate_prospective_ledger(path)
+    summary = report.primary_benchmark
+    assert len(summary.included_event_ids) == 3
+    assert evaluate_uncertainty(report).directional_accuracy.events == 1
+    for ids in ((win.event_id,), summary.included_event_ids + ("extra",),
+                summary.included_event_ids + (pending.event_id,)):
+        with pytest.raises(ValueError, match="included event"):
+            evaluate_uncertainty(replace(report, primary_benchmark=replace(summary, included_event_ids=ids)))
+    with pytest.raises(ValueError, match="included matchup"):
+        evaluate_uncertainty(replace(report, primary_benchmark=replace(
+            summary, included_matchup_ids=(win.matchup_id, cancelled.matchup_id))))

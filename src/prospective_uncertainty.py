@@ -7,7 +7,9 @@ import math
 from random import Random
 from statistics import NormalDist
 
-from .forecast_ledger import MatchupCohort
+from .forecast_ledger import (
+    FighterOrientation, ForecastValidationError, MatchupCohort, OutcomeStatus, derive_matchup_id,
+)
 from .prospective_evaluation import (
     COHORT_DISPLAY_ORDER,
     LOG_LOSS_CLIP_EPS,
@@ -189,35 +191,84 @@ def _skill(brier: MetricUncertainty, metrics: WinnerMetrics) -> MetricUncertaint
     return replace(brier, estimate=estimate, bootstrap=interval)
 
 
+def _validate_evaluated_row(row: MatchupEvaluation) -> None:
+    """Cross-check recorded identities and directions without rescoring probabilities."""
+    ref = row.selected_forecast
+    if ref is None or ref.matchup_id != row.matchup_id:
+        raise ValueError("inconsistent selected forecast matchup identity")
+    a, b = ref.fighter_a_id, ref.fighter_b_id
+    try:
+        expected_id = derive_matchup_id(row.event_id, a, b)
+    except ForecastValidationError as exc:
+        raise ValueError("invalid event or fighter in matchup identity") from exc
+    if row.matchup_id != expected_id:
+        raise ValueError("matchup identity disagrees with event and forecast fighters")
+    canonical = (row.canonical_fighter_1_id, row.canonical_fighter_2_id)
+    orientation = FighterOrientation.CANONICAL if a < b else FighterOrientation.REVERSED
+    if canonical != (min(a, b), max(a, b)) or ref.original_orientation is not orientation:
+        raise ValueError("inconsistent canonical fighter pair or forecast orientation")
+
+    outcome = row.latest_outcome
+    if outcome is None or outcome.outcome_status is not OutcomeStatus.WIN:
+        raise ValueError("evaluated matchup requires a latest WIN outcome")
+    if outcome.winner_fighter_id not in (a, b):
+        raise ValueError("evaluated winner must belong to the selected forecast pair")
+    side = "A" if outcome.winner_fighter_id == a else "B"
+    if (row.winner_side != side or type(row.winner_label_a) is not int
+            or row.winner_label_a != int(side == "A")):
+        raise ValueError("winner side or binary label contradicts the recorded winner")
+
+    predicted = row.predicted_winner_side
+    if predicted not in (None, "A", "B"):
+        raise ValueError("invalid predicted winner side")
+    if row.is_directional_tie is not (predicted is None):
+        raise ValueError("directional tie contradicts the recorded prediction")
+    correct = None if predicted is None else predicted == side
+    if row.is_directional_correct is not correct:
+        raise ValueError("directional correctness contradicts prediction and winner")
+
+
 def _observations(report: ProspectiveEvaluationReport,
                   summary: CohortEvaluationSummary | CombinedCohortSummary,
                   cohorts: tuple[MatchupCohort, ...]) -> list[MatchupEvaluation]:
     rows = {}
     seen = set()
+    included = set()
+    events = set()
     for row in report.matchups:
         if not isinstance(row.matchup_id, str) or not row.matchup_id.strip() or row.matchup_id in seen:
             raise ValueError("missing or duplicate matchup ID")
         seen.add(row.matchup_id)
+        ref = row.selected_forecast
+        # Included populations also contain pending and excluded post-filter rows.
+        if ref is not None and ref.matchup_cohort in cohorts and row.cohort_classification is not None:
+            if not isinstance(row.event_id, str) or not row.event_id.strip():
+                raise ValueError("invalid included event ID")
+            included.add(row.matchup_id)
+            events.add(row.event_id)
         if row.cohort_classification is not Classification.EVALUATED:
             if row.classification is Classification.EVALUATED:
                 raise ValueError("inconsistent evaluated classification")
             continue
-        ref = row.selected_forecast
-        if ref is None or ref.matchup_id != row.matchup_id or ref.matchup_cohort not in COHORT_DISPLAY_ORDER:
+        if ref is None or ref.matchup_cohort not in COHORT_DISPLAY_ORDER:
             raise ValueError("invalid evaluated forecast reference")
         expected = (Classification.EVALUATED if ref.matchup_cohort is report.primary_cohort
                     else Classification.EXCLUDED_COHORT)
         if row.classification is not expected:
             raise ValueError("inconsistent primary classification")
         if ref.matchup_cohort in cohorts:
+            _validate_evaluated_row(row)
             rows[row.matchup_id] = row
 
     ids = summary.evaluated_matchup_ids
     if (len(ids) != len(rows) or set(ids) != rows.keys()
             or len(ids) != summary.counts.evaluated_winner_observations):
         raise ValueError("evaluated IDs disagree with cohort classifications or counts")
-    if not set(ids).issubset(summary.included_matchup_ids):
-        raise ValueError("evaluated matchup outside included population")
+    if (len(summary.included_matchup_ids) != len(included)
+            or set(summary.included_matchup_ids) != included):
+        raise ValueError("included matchup IDs disagree with cohort population")
+    if len(summary.included_event_ids) != len(events) or set(summary.included_event_ids) != events:
+        raise ValueError("included event IDs disagree with included matchups")
     return [rows[key] for key in sorted(ids)]
 
 
@@ -246,7 +297,6 @@ def evaluate_uncertainty(report: ProspectiveEvaluationReport, *,
 
     rows = _observations(report, summary, cohorts)
     metrics = summary.winner_metrics
-    included_events = set(summary.included_event_ids)
     forecasts = set(summary.selected_forecast_refs)
     outcomes = set(summary.latest_outcome_refs)
     accuracy = defaultdict(list)
@@ -256,13 +306,11 @@ def evaluate_uncertainty(report: ProspectiveEvaluationReport, *,
     versions = set()
     for row in rows:
         event = row.event_id
-        if not isinstance(event, str) or not event.strip() or row.latest_outcome is None:
-            raise ValueError("missing evaluated event or outcome")
         ref, outcome = row.selected_forecast, row.latest_outcome
-        if (event not in included_events or ref is None
+        if (ref is None or outcome is None
                 or (row.matchup_id, ref.forecast_id, ref.revision_number) not in forecasts
                 or (row.matchup_id, outcome.outcome_id, outcome.revision_number) not in outcomes):
-            raise ValueError("inconsistent event, forecast or outcome reference")
+            raise ValueError("inconsistent forecast or outcome reference")
         fingerprints.add(ref.model_artifact_fingerprint)
         versions.add(ref.model_version)
         brier, loss = row.brier_contribution, row.log_loss_contribution
@@ -271,11 +319,8 @@ def evaluate_uncertainty(report: ProspectiveEvaluationReport, *,
             raise ValueError("invalid winner contribution")
         briers[event].append(brier)
         losses[event].append(loss)
-        correct = row.is_directional_correct
-        if row.is_directional_tie is False and type(correct) is bool:
-            accuracy[event].append(int(correct))
-        elif row.is_directional_tie is not True or correct is not None:
-            raise ValueError("inconsistent directional flags")
+        if row.is_directional_correct is not None:
+            accuracy[event].append(int(row.is_directional_correct))
 
     provenance = summary.evaluated_provenance
     if fingerprints != set(provenance.model_fingerprints) or versions != set(provenance.model_versions):
