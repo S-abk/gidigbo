@@ -482,10 +482,11 @@ in its data, and its website now blocks scripted access with a JavaScript browse
   results, such as every event being in the past, still return empty.
 - **Accuracy.** Cards change late, and Wikipedia can lag or be edited, so check official sources.
 
-### Local forecast recording & history (opt-in)
+### Local forecast recording, settlement & prospective performance (opt-in)
 
-To record pre-event upcoming-card forecasts into a local append-only SQLite ledger and browse a
-read-only **Forecast History** tab, start Streamlit locally with the explicit opt-in flag:
+To record pre-event upcoming-card forecasts into a local append-only SQLite ledger and enable the
+local **Forecast History**, **Outcome Settlement**, and read-only **Forecast Performance** tabs,
+start Streamlit locally with the explicit opt-in flag:
 
 ```bash
 GIDIGBO_ENABLE_LOCAL_LEDGER=1 streamlit run app.py
@@ -501,10 +502,14 @@ GIDIGBO_ENABLE_LOCAL_LEDGER=1 streamlit run app.py
 - **Two-step preview & atomic recording:** Select individual matchups or all recordable bouts,
   inspect the non-authoritative preview (context, cohorts, cutoffs, expected eligibility, and
   model/dataset provenance), and explicitly confirm to commit atomically.
+- **Read-only prospective performance dashboard:** Open **Forecast Performance** to inspect
+  operational coverage, prospective winner/method metrics, favorite-confidence calibration,
+  cohort and event breakdowns, per-matchup audit records, and model/dataset provenance—kept
+  distinct from the historical held-out backtest in **Model Performance**.
 - See [`docs/forecast-ledger.md`](docs/forecast-ledger.md) for full schema, provenance,
-  concurrency, backup, and local-only trust boundary details, and
+  concurrency, backup, outcome settlement, and local-only trust boundary details, and
   [`docs/prospective-evaluation.md`](docs/prospective-evaluation.md) for the read-only
-  prospective evaluation engine (M5B.1).
+  prospective evaluation engine (M5B.1) and **Forecast Performance** dashboard (M5B.2).
 
 ## Explanations
 

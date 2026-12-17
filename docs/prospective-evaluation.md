@@ -1,8 +1,13 @@
-# Prospective Forecast Evaluation Engine (M5B.1)
+# Prospective Forecast Evaluation & Dashboard (M5B.1 & M5B.2)
 
 This document specifies Gidigbo's standalone, read-only prospective forecast evaluation engine
-implemented in [`src/prospective_evaluation.py`](../src/prospective_evaluation.py) and
-verified in [`tests/test_prospective_evaluation.py`](../tests/test_prospective_evaluation.py).
+implemented in [`src/prospective_evaluation.py`](../src/prospective_evaluation.py) (verified in
+[`tests/test_prospective_evaluation.py`](../tests/test_prospective_evaluation.py)) and its
+read-only local Streamlit **Forecast Performance** dashboard implemented in
+[`src/prospective_evaluation_view.py`](../src/prospective_evaluation_view.py) and
+[`src/prospective_evaluation_ui.py`](../src/prospective_evaluation_ui.py) (verified in
+[`tests/test_prospective_evaluation_view.py`](../tests/test_prospective_evaluation_view.py) and
+[`tests/test_prospective_evaluation_ui.py`](../tests/test_prospective_evaluation_ui.py)).
 
 The evaluation engine scores immutable pre-event forecasts recorded in Gidigbo's schema v2
 SQLite forecast ledger (see [`docs/forecast-ledger.md`](forecast-ledger.md)) against
@@ -10,9 +15,10 @@ authoritative settled outcomes without initializing, migrating, or writing to an
 file, and without depending on Streamlit, `Predictor` initialization, model loading, dataset
 loading, or network access.
 
-> **Scope note (M5B.1):** M5B.1 establishes UI-independent evaluation correctness, read-only
-> snapshot isolation, deterministic selection, cohort segregation, exclusion accounting,
-> mathematical scoring rules, and audit metadata. The Streamlit dashboard (M5B.2), statistical
+> **Scope note (M5B.1 + M5B.2):** M5B.1 establishes UI-independent evaluation correctness,
+> read-only snapshot isolation, deterministic selection, cohort segregation, exclusion accounting,
+> mathematical scoring rules, and audit metadata. M5B.2 exposes that approved evaluation engine
+> through the opt-in local **Forecast Performance** Streamlit dashboard tab. Statistical
 > significance testing, confidence intervals / bootstrap comparisons, combined winner+method
 > metrics, round/goes-the-distance analytics, betting or financial return calculations, and
 > model promotion remain intentionally out of scope.
@@ -396,8 +402,134 @@ inheriting from `LedgerError` (never raw `ValueError` or `TypeError` from unvali
   local ledger host clock (see [`docs/forecast-ledger.md`](forecast-ledger.md#9-local-clock-and-tampering-limitations)).
 - **Deferred analytics:** Combined winner-and-method scoring, round-of-finish accuracy,
   goes-the-distance metrics, confidence intervals / bootstrap comparisons, significance tests,
-  and Streamlit visualization are intentionally deferred beyond M5B.1.
+  and model promotion remain intentionally out of scope.
 - **WAL mode on read-only parent directories:** Standard `mode=ro` supports concurrent WAL
   readers and read-only (`0444`) database files when WAL shared-memory (`-shm`) is accessible;
   an uncheckpointed WAL database in a strictly read-only directory without an existing `-shm`
   cannot be opened without mutating locking semantics and fails cleanly as unreadable.
+
+---
+
+## 12. Local Prospective Forecast Performance Dashboard (M5B.2)
+
+The **Forecast Performance** dashboard exposes M5B.1's read-only evaluation engine directly in
+Streamlit via [`src/prospective_evaluation_view.py`](../src/prospective_evaluation_view.py)
+(pure presentation helpers, report-derived breakdowns, and responsive Plotly chart builders)
+and [`src/prospective_evaluation_ui.py`](../src/prospective_evaluation_ui.py) (Streamlit
+controls, layout, and session-state coordination).
+
+### Dashboard Activation and Navigation
+- **Opt-in local activation only:** The **Forecast Performance** tab appears alongside
+  **Forecast History** and **Outcome Settlement** only when `GIDIGBO_ENABLE_LOCAL_LEDGER` is
+  explicitly enabled (`1`, `true`, `yes`, or `on`). Leaving the flag unset preserves the exact
+  standard five-tab application (`Predict`, `Upcoming Card`, `Fighter Comparison`,
+  `Model Performance`, `Model Insights`) with zero SQLite access.
+- **Distinct from historical `Model Performance`:** **Model Performance** reports historical
+  held-out backtest metrics stored in `models/evaluation.json`. **Forecast Performance**
+  exclusively evaluates immutable pre-event prospective forecasts recorded in the local SQLite
+  ledger against manually settled real-world outcomes.
+- **Lazy evaluation:** Consistent with **Outcome Settlement**, the tab renders lazily inside
+  `if tab_forecast_perf.open:`. Navigating other tabs never queries or evaluates the ledger,
+  and dashboard code never triggers `Predictor` inference, model loading, training, dataset
+  rebuilding, or outbound network requests.
+- **Configuration changes and disabled mode:** Switching `GIDIGBO_LOCAL_LEDGER_PATH` or
+  disabling `GIDIGBO_ENABLE_LOCAL_LEDGER` automatically clears all dashboard session-state keys
+  and resets stale filter or matchup selections.
+
+### Evaluation Policies, Cohort Defaults, and Post-Selection Filters
+- **Forecast selection policy:**
+  - **First eligible (default):** Primary anti-cherry-picking benchmark selecting each
+    matchup's earliest qualifying pre-cutoff, pre-outcome forecast revision.
+  - **Latest eligible:** Selects each matchup's final qualifying pre-cutoff, pre-outcome
+    forecast revision (useful after legitimate pre-event bout-context or identity updates).
+- **Evaluation cohort defaults:**
+  - **Known with history (`known_with_history`)** is selected by default as the primary
+    benchmark.
+  - **Known zero history (`known_zero_history`)** and **Unknown external (`unknown_external`)**
+    remain segregated and can be selected individually or compared side by side in the
+    fighter-history cohort breakdown.
+  - **Combined all cohorts** is never pooled silently; selecting it explicitly displays a
+    prominent warning and keeps the segregated cohort table distinct from the pooled total.
+- **Post-selection filters (Recorded event, Model version, Model fingerprint):**
+  - Filter options are extracted from the same single-snapshot `ProspectiveEvaluationReport`
+    (`report.matchups` and `report.ledger_selected_provenance`) so dropdowns and metrics never
+    mix snapshots.
+  - Filters apply strictly **after** per-matchup revision selection; the dashboard never switches
+    a matchup to another revision to satisfy a filter.
+  - Invalid or stale filter selections (for example after changing policy or ledger path) reset
+    cleanly to `All` and re-evaluate once from a single consistent snapshot.
+
+### Coverage vs. Evaluated Populations and Unavailable Metrics
+- **Two distinct overview areas:**
+  1. **Ledger-wide operational coverage** reports unfiltered totals from
+     `report.coverage.diagnostic_counts` (unique recorded matchups, forecast revisions,
+     pending outcomes, completed competitive outcomes, and cancelled/replaced matchups).
+  2. **Active evaluation scope** reports qualifying matchups, evaluated competitive win
+     observations, directional accuracy (with explicit `correct/denominator`), Brier score,
+     log loss, Brier skill score, mean favorite confidence, exact 50/50 tie counts, and
+     structured non-error exclusion accounting for the selected policy, cohort, and filters.
+- **Metric interpretation and neutral reference baselines:**
+  - Random directional expectation: **50%**; binary Brier baseline: **0.25**; binary log-loss
+    baseline: **ln(2) ≈ 0.6931**; Brier skill score baseline: **0.000**.
+  - **Lower Brier score and log loss are better**; higher Brier skill score is better
+    (negative values indicate worse probabilistic error than always predicting 50/50).
+  - Method-of-victory metrics evaluate fight-level `method_overall` probabilities (`KO/TKO`,
+    `SUB`, `DEC`) only—distinct from fighter-specific conditional or six-way joint
+    probabilities—against uniform 3-class baselines (accuracy **33.3%**, multiclass Brier
+    **0.6667** on `[0, 2]`, multiclass log loss **ln(3) ≈ 1.0986**). Multiclass Brier must not
+    be compared directly against the binary `0.25` winner Brier baseline.
+  - Metrics describe observed calibration and probabilistic error only; they do not imply
+    betting profitability, financial returns, or statistically established predictive
+    superiority.
+- **Unavailable (`—`) vs. genuine numerical zero (`0.0000` / `0.0%`):**
+  - Whenever an evaluation denominator is zero (empty initialized ledger, awaiting settled
+    outcomes such as 13 pending forecasts with 0 outcomes, filters/cohorts yielding 0
+    matchups, non-win outcomes only, or directional metrics when all wins are exact 50/50
+    ties), unavailable metrics display explicitly as **`—`** alongside an explanatory banner
+    and preserved operational coverage counts—never as `0` or `0.0`.
+  - Genuine numerical zero values (such as `0.0000` Brier/log loss on a perfect prediction or
+    `0.0% (0/N)` accuracy when zero picks won) render numerically as zero, distinct from `—`.
+
+### Confidence Bands, Calibration, and Small-Sample Limitations
+- The **Calibration** section renders a responsive Plotly reliability diagram and compact
+  10-band confidence table directly from `FavoriteCalibrationSummary`.
+- Each populated band is plotted at its **actual mean predicted favorite probability** (never
+  bin midpoints). Empty bands are omitted from the scatter plot and are never bridged by
+  connecting lines so uninterrupted coverage is never implied across empty confidence ranges.
+- Calibration gap follows the engine sign convention
+  `observed_favorite_win_rate - mean_favorite_probability` (positive = underconfident,
+  negative = overconfident), alongside sample-weighted Expected Calibration Error (ECE) and
+  explicit 50/50 tie exclusion counts.
+- When zero directional observations exist, an explanatory empty state replaces the chart.
+- Descriptive warnings highlight limited sample sizes (`< 30` directional observations) and
+  sparse bins (`< 5` observations in a populated band). Confidence intervals and statistical
+  significance claims are intentionally omitted in this milestone.
+
+### Breakdowns, Forecast Audit, and Mixed-Model Provenance
+- **Breakdowns:** Displays segregated fighter-history cohorts, a paginated event-level table
+  computed via `compute_winner_metrics` over the active snapshot (no per-event queries; pending
+  events remain visible), and method-of-victory performance with per-class (`KO/TKO`, `SUB`,
+  `DEC`) and actual-vs-predicted summaries plus explicit method exclusion counts.
+- **Forecast Audit:** Provides a paginated table with presentation-only search and status
+  filtering (explicitly scoped to the audit table without changing aggregate metrics) and
+  stable `matchup_id`-keyed detail inspection. Reversed fighter corner orientations, outcome
+  corrections, metric contributions, and excluded matchups without selected forecasts are
+  displayed faithfully from report contracts without fabricating missing values or recomputing
+  predictions. Long hashes, IDs, and raw metadata remain neatly tucked in expandable details.
+- **Mixed-model provenance:** The expandable **Provenance & methodology** section separates
+  **selected** forecast provenance from **evaluated** forecast provenance, uses shortened
+  identifiers in primary tables with full SHA-256 hashes and commits available on demand, and
+  prominently warns whenever multiple model fingerprints or versions contribute to evaluated
+  observations (so mixed-model aggregates are never presented as a single model release).
+
+### Refresh Behavior, SQLite WAL Freshness, and Read-Only Guarantees
+- Every active dashboard rerun—including clicking **Refresh evaluation** or returning from
+  **Outcome Settlement**—executes a fresh single-snapshot read via
+  `evaluate_prospective_ledger()`. Evaluation reports are intentionally not cached across
+  reruns, guaranteeing immediate visibility of newly recorded forecasts, outcomes, corrections,
+  and uncheckpointed SQLite WAL frames without relying on file modification timestamps.
+- A failed refresh (missing/uninitialized ledger, schema v1 needing migration, unsupported
+  schema `> v2`, corrupt file, foreign-key violation, database lock, or storage error) fails
+  closed with a sanitized, actionable operator message—never displaying a stale prior report
+  as current, never printing raw tracebacks, and never creating, initializing, migrating,
+  repairing, or modifying any database file.
