@@ -37,6 +37,7 @@ import urllib.parse
 
 from src.forecast_ledger import (
     ALLOWED_OUTCOME_METHODS,
+    ALLOWED_SCHEDULED_ROUNDS,
     CutoffSource,
     EligibilityStatus,
     FighterOrientation,
@@ -154,6 +155,7 @@ COHORT_LABELS: Mapping[MatchupCohort, str] = {
 }
 
 _EPOCH_UTC: datetime = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_FK_VIOLATION_SAMPLE_LIMIT: int = 5
 
 
 # ------------------------------------------------------------------ exceptions
@@ -162,7 +164,7 @@ class EvaluationError(LedgerError):
 
 
 class CorruptLedgerError(EvaluationError):
-    """Raised when the configured ledger file is malformed or unreadable as SQLite."""
+    """Raised when the ledger file is unreadable, structurally corrupt, violates relational integrity, or fails snapshot reconciliation."""
 
 
 class EvaluationValidationError(EvaluationError):
@@ -210,6 +212,25 @@ def _is_bool_like(value: Any) -> bool:
         return True
     cls = type(value)
     return cls.__module__ == "numpy" and cls.__name__ in ("bool", "bool_")
+
+
+def _is_exact_int(value: Any) -> bool:
+    """Return True only for exact integral scalars (never bool, float, str, bytes, or None)."""
+    if _is_bool_like(value):
+        return False
+    return isinstance(value, numbers.Integral)
+
+
+def _validate_log_loss_eps(eps: Any) -> float:
+    if _is_bool_like(eps) or isinstance(eps, (str, bytes)) or eps is None:
+        raise EvaluationValidationError(f"eps must be finite in (0, 0.5), got {eps!r}")
+    try:
+        eps_f = float(eps)
+    except (TypeError, ValueError) as exc:
+        raise EvaluationValidationError(f"eps must be finite in (0, 0.5), got {eps!r}") from exc
+    if not math.isfinite(eps_f) or eps_f <= 0.0 or eps_f >= 0.5:
+        raise EvaluationValidationError(f"eps must be finite in (0, 0.5), got {eps!r}")
+    return eps_f
 
 
 def _default_utc_clock() -> datetime:
@@ -444,6 +465,22 @@ class SelectedForecastRef:
         if self.method_overall is None:
             return None
         return dict(self.method_overall)
+
+    def probability_for_side(self, side: str) -> float:
+        """Return the recorded win probability for resolved side ``'A'`` or ``'B'``."""
+        if side == "A":
+            return self.prob_a
+        if side == "B":
+            return self.prob_b
+        raise EvaluationValidationError(f"Winner side must be 'A' or 'B', got {side!r}")
+
+    def probability_for(self, fighter_id: str) -> float:
+        """Return the recorded win probability for ``fighter_id``, independent of A/B orientation."""
+        if fighter_id == self.fighter_a_id:
+            return self.prob_a
+        if fighter_id == self.fighter_b_id:
+            return self.prob_b
+        raise KeyError(f"Fighter {fighter_id!r} is not in selected forecast {self.forecast_id!r}")
 
 
 @dataclass(frozen=True)
@@ -894,10 +931,37 @@ def binary_log_loss_contribution(
     """
     p = _coerce_finite_probability(prob_a, "prob_a")
     y = _validate_binary_label(y_a)
-    if not math.isfinite(eps) or eps <= 0.0 or eps >= 0.5:
-        raise EvaluationValidationError(f"eps must be finite in (0, 0.5), got {eps!r}")
+    eps_f = _validate_log_loss_eps(eps)
     p_true = p if y == 1 else (1.0 - p)
-    p_eff = eps if p_true < eps else p_true
+    p_eff = eps_f if p_true < eps_f else p_true
+    loss = -math.log(p_eff)
+    return 0.0 if loss == 0.0 else loss
+
+
+def _paired_binary_brier_contribution(winner_prob: float) -> float:
+    """Winner-oriented binary Brier contribution ``(1.0 - p_winner) ** 2`` (never clipped).
+
+    Mathematically identical to ``(prob_a - y_a) ** 2`` whenever ``prob_a + prob_b = 1``,
+    while remaining bit-for-bit invariant under fighter reversal even when stored
+    probabilities include tolerated residuals (``<= PROBABILITY_TOLERANCE``) or lie near 0/1.
+    """
+    diff = 1.0 - winner_prob
+    return diff * diff
+
+
+def _paired_binary_log_loss_contribution(
+    winner_prob: float,
+    *,
+    eps: float = LOG_LOSS_CLIP_EPS,
+) -> float:
+    """Winner-oriented binary natural log loss ``-ln(max(p_winner, eps))``.
+
+    Evaluates directly on the recorded probability assigned to the actual winner rather
+    than reconstructing ``1.0 - prob_a``, eliminating floating-point cancellation near 1.0
+    and tolerated-residual asymmetry under fighter reversal.
+    """
+    eps_f = _validate_log_loss_eps(eps)
+    p_eff = eps_f if winner_prob < eps_f else winner_prob
     loss = -math.log(p_eff)
     return 0.0 if loss == 0.0 else loss
 
@@ -930,10 +994,9 @@ def multiclass_log_loss_contribution(
         raise EvaluationValidationError(
             f"actual_method must be one of {SUPPORTED_METHOD_CLASSES}, got {actual_method!r}"
         )
-    if not math.isfinite(eps) or eps <= 0.0 or eps >= 0.5:
-        raise EvaluationValidationError(f"eps must be finite in (0, 0.5), got {eps!r}")
+    eps_f = _validate_log_loss_eps(eps)
     p_true = probs[actual_method]
-    p_eff = eps if p_true < eps else p_true
+    p_eff = eps_f if p_true < eps_f else p_true
     loss = -math.log(p_eff)
     return 0.0 if loss == 0.0 else loss
 
@@ -973,12 +1036,18 @@ def _evaluate_winner_observation(
 ) -> tuple[str | None, bool, bool | None, float | None, float, float]:
     """Validate and compute per-observation winner evaluation quantities.
 
+    Obtains the realized winner's probability directly from the recorded pair
+    (``prob_a`` when ``y_a == 1``, ``prob_b`` when ``y_a == 0``) rather than
+    reconstructing ``1.0 - prob_a``, guaranteeing exact numerical orientation
+    invariance under fighter reversal without altering or renormalizing stored forecasts.
+
     Returns ``(predicted_side, is_tie, is_correct, favorite_prob, brier, log_loss)``.
     """
     pa, pb = _validate_binary_probabilities(prob_a, prob_b)
     y = _validate_binary_label(y_a)
-    brier = binary_brier_contribution(pa, y)
-    ll = binary_log_loss_contribution(pa, y, eps=LOG_LOSS_CLIP_EPS)
+    winner_prob = pa if y == 1 else pb
+    brier = _paired_binary_brier_contribution(winner_prob)
+    ll = _paired_binary_log_loss_contribution(winner_prob, eps=LOG_LOSS_CLIP_EPS)
 
     if pa == pb:
         return None, True, None, None, brier, ll
@@ -1049,7 +1118,8 @@ def compute_winner_metrics(
         if is_tie:
             tie_count += 1
         else:
-            assert fav_prob is not None and is_correct is not None
+            if fav_prob is None or is_correct is None:
+                raise EvaluationError("Non-tie winner observation missing favorite probability or correctness flag")
             fav_probs.append(fav_prob)
             if is_correct:
                 correct_count += 1
@@ -1092,7 +1162,8 @@ def compute_favorite_calibration(
         if is_tie:
             tie_count += 1
             continue
-        assert fav_prob is not None and is_correct is not None
+        if fav_prob is None or is_correct is None:
+            raise EvaluationError("Non-tie calibration observation missing favorite probability or correctness flag")
         b_idx = assign_favorite_calibration_bin(fav_prob)
         bin_probs[b_idx].append(fav_prob)
         if is_correct:
@@ -1310,6 +1381,38 @@ def _readonly_snapshot_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3
             conn.execute("ROLLBACK")
 
 
+def _parse_strict_schema_version(raw: Any, field_name: str, db_path: Path) -> int:
+    """Validate an exact integer schema version without lossy coercion or truncation."""
+    if not _is_exact_int(raw):
+        raise SchemaVersionError(
+            f"Ledger database at {db_path} has malformed {field_name}: "
+            f"expected an integer schema version, got {type(raw).__name__} ({raw!r})"
+        )
+    return int(raw)
+
+
+def _parse_strict_snapshot_int(
+    raw: Any,
+    field_name: str,
+    db_path: Path,
+    *,
+    minimum: int = 0,
+) -> int:
+    """Validate an exact integer count produced by a snapshot query."""
+    if not _is_exact_int(raw):
+        raise CorruptLedgerError(
+            f"Forecast ledger at {db_path} returned malformed integer count for {field_name}: "
+            f"got {type(raw).__name__} ({raw!r})"
+        )
+    val = int(raw)
+    if val < minimum:
+        raise CorruptLedgerError(
+            f"Forecast ledger at {db_path} returned out-of-range count for {field_name}: "
+            f"{val} < {minimum}"
+        )
+    return val
+
+
 def _validate_schema_v2_readonly(conn: sqlite3.Connection, db_path: Path) -> int:
     """Validate that the open read-only snapshot is a healthy schema v2 ledger.
 
@@ -1317,7 +1420,7 @@ def _validate_schema_v2_readonly(conn: sqlite3.Connection, db_path: Path) -> int
     inside ``BEGIN`` also pins the WAL read snapshot before any data queries run.
     """
     try:
-        user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        user_version_row = conn.execute("PRAGMA user_version").fetchone()
         tables = {
             str(row["name"])
             for row in conn.execute(
@@ -1328,6 +1431,12 @@ def _validate_schema_v2_readonly(conn: sqlite3.Connection, db_path: Path) -> int
         raise CorruptLedgerError(
             f"Forecast ledger at {db_path} is not a valid SQLite database or is corrupted: {exc}"
         ) from exc
+
+    if user_version_row is None:
+        raise CorruptLedgerError(
+            f"Forecast ledger at {db_path} returned no result for PRAGMA user_version"
+        )
+    user_version = _parse_strict_schema_version(user_version_row[0], "PRAGMA user_version", db_path)
 
     if user_version > SCHEMA_VERSION:
         raise UnsupportedSchemaVersionError(
@@ -1355,6 +1464,15 @@ def _validate_schema_v2_readonly(conn: sqlite3.Connection, db_path: Path) -> int
             str(row["name"])
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall()
         }
+    except sqlite3.OperationalError as exc:
+        if "no such column" in str(exc).lower():
+            raise SchemaVersionError(
+                f"Ledger database at {db_path} has malformed schema_meta table "
+                f"(missing required schema_version column): {exc}"
+            ) from exc
+        raise CorruptLedgerError(
+            f"Forecast ledger metadata at {db_path} is corrupted or unreadable: {exc}"
+        ) from exc
     except sqlite3.DatabaseError as exc:
         raise CorruptLedgerError(
             f"Forecast ledger metadata at {db_path} is corrupted or unreadable: {exc}"
@@ -1364,7 +1482,11 @@ def _validate_schema_v2_readonly(conn: sqlite3.Connection, db_path: Path) -> int
         raise SchemaVersionError(
             f"Ledger database at {db_path} has invalid schema_meta row count ({len(meta_rows)})"
         )
-    meta_version = int(meta_rows[0]["schema_version"])
+    meta_version = _parse_strict_schema_version(
+        meta_rows[0]["schema_version"],
+        "schema_meta.schema_version",
+        db_path,
+    )
     if meta_version > SCHEMA_VERSION:
         raise UnsupportedSchemaVersionError(
             f"Ledger database at {db_path} has unsupported newer schema version "
@@ -1404,6 +1526,46 @@ def _validate_schema_v2_readonly(conn: sqlite3.Connection, db_path: Path) -> int
             f"{sorted(missing_triggers)}"
         )
     return meta_version
+
+
+def _validate_foreign_keys_readonly(conn: sqlite3.Connection, db_path: Path) -> None:
+    """Validate relational integrity inside the active read-only snapshot using bounded sampling.
+
+    Runs ``PRAGMA foreign_key_check`` and fetches at most ``_FK_VIOLATION_SAMPLE_LIMIT + 1``
+    rows so memory usage remains O(1) regardless of how many violations exist. Fails closed
+    with ``CorruptLedgerError`` if any foreign-key violation is detected.
+    """
+    cursor: sqlite3.Cursor | None = None
+    try:
+        cursor = conn.execute("PRAGMA foreign_key_check")
+        sample_rows = cursor.fetchmany(_FK_VIOLATION_SAMPLE_LIMIT + 1)
+    except sqlite3.DatabaseError as exc:
+        raise CorruptLedgerError(
+            f"Failed to verify foreign-key integrity for forecast ledger at {db_path}: {exc}"
+        ) from exc
+    finally:
+        if cursor is not None:
+            cursor.close()
+
+    if not sample_rows:
+        return
+
+    has_more = len(sample_rows) > _FK_VIOLATION_SAMPLE_LIMIT
+    shown = sample_rows[:_FK_VIOLATION_SAMPLE_LIMIT]
+    details = "; ".join(
+        f"table={row[0]!r} rowid={row[1]!r} parent={row[2]!r} fkid={row[3]!r}"
+        for row in shown
+    )
+    if has_more:
+        summary = (
+            f"more than {_FK_VIOLATION_SAMPLE_LIMIT} foreign-key violations detected "
+            f"(showing first {_FK_VIOLATION_SAMPLE_LIMIT}; additional violations truncated)"
+        )
+    else:
+        summary = f"{len(shown)} foreign-key violation(s) detected"
+    raise CorruptLedgerError(
+        f"Forecast ledger at {db_path} failed relational integrity check ({summary}): {details}"
+    )
 
 
 def _build_snapshot_matchup_sql(policy: ForecastSelectionPolicy) -> str:
@@ -1460,32 +1622,41 @@ def _build_snapshot_matchup_sql(policy: ForecastSelectionPolicy) -> str:
             ) AS rn
         FROM outcome_parsed op
     ),
+    latest_outcome_ranked AS (
+        SELECT
+            op.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY op.matchup_id
+                ORDER BY op.revision_number DESC, op.outcome_id DESC
+            ) AS rn
+        FROM outcome_parsed op
+    ),
     latest_outcomes AS (
         SELECT
-            op.outcome_id,
-            op.matchup_id,
-            op.recorded_at_utc,
-            op.outcome_status,
-            op.winner_fighter_id,
-            op.outcome_method,
-            op.end_round,
-            op.replacement_matchup_id,
-            op.source_ref,
-            op.correction_reason,
-            op.notes,
-            op.revision_number,
-            op.supersedes_outcome_id,
-            op.dedup_fingerprint,
+            lor.outcome_id,
+            oa.matchup_id,
+            lor.recorded_at_utc,
+            lor.outcome_status,
+            lor.winner_fighter_id,
+            lor.outcome_method,
+            lor.end_round,
+            lor.replacement_matchup_id,
+            lor.source_ref,
+            lor.correction_reason,
+            lor.notes,
+            lor.revision_number,
+            lor.supersedes_outcome_id,
+            lor.dedup_fingerprint,
             oa.outcome_revision_count,
             oa.min_outcome_us,
             oa.invalid_outcome_ts_count,
             fo.first_outcome_recorded_at_utc
-        FROM outcome_parsed op
-        JOIN outcome_agg oa
-          ON oa.matchup_id = op.matchup_id
-         AND oa.max_outcome_rev = op.revision_number
-        JOIN first_outcome_ts fo
-          ON fo.matchup_id = op.matchup_id
+        FROM outcome_agg oa
+        LEFT JOIN latest_outcome_ranked lor
+          ON lor.matchup_id = oa.matchup_id
+         AND lor.rn = 1
+        LEFT JOIN first_outcome_ts fo
+          ON fo.matchup_id = oa.matchup_id
          AND fo.rn = 1
     ),
     forecast_eval AS (
@@ -1564,8 +1735,19 @@ def _build_snapshot_matchup_sql(policy: ForecastSelectionPolicy) -> str:
             ) AS rn
         FROM forecast_classified
         WHERE is_qualifying = 1
+    ),
+    latest_forecast_key AS (
+        SELECT
+            matchup_id,
+            forecast_id,
+            ROW_NUMBER() OVER (
+                PARTITION BY matchup_id
+                ORDER BY revision_number DESC, forecast_id DESC
+            ) AS rn
+        FROM forecast_classified
     )
     SELECT
+        m.event_id AS matchup_event_id,
         e.event_id,
         e.event_name,
         e.scheduled_date,
@@ -1630,17 +1812,107 @@ def _build_snapshot_matchup_sql(policy: ForecastSelectionPolicy) -> str:
         lo.supersedes_outcome_id AS lo_supersedes_outcome_id,
         lo.dedup_fingerprint AS lo_dedup_fingerprint
     FROM matchups m
-    JOIN events e ON e.event_id = m.event_id
+    LEFT JOIN events e ON e.event_id = m.event_id
     LEFT JOIN forecast_agg fa ON fa.matchup_id = m.matchup_id
     LEFT JOIN selected_forecast_key sfk ON sfk.matchup_id = m.matchup_id AND sfk.rn = 1
     LEFT JOIN forecasts sf ON sf.forecast_id = sfk.forecast_id
-    LEFT JOIN forecasts lf
+    LEFT JOIN latest_forecast_key lfk
       ON sfk.forecast_id IS NULL
-     AND lf.matchup_id = m.matchup_id
-     AND lf.revision_number = fa.latest_forecast_rev
+     AND lfk.matchup_id = m.matchup_id
+     AND lfk.rn = 1
+    LEFT JOIN forecasts lf ON lf.forecast_id = lfk.forecast_id
     LEFT JOIN latest_outcomes lo ON lo.matchup_id = m.matchup_id
-    ORDER BY e.scheduled_date ASC, e.event_id ASC, m.matchup_id ASC
+    ORDER BY COALESCE(e.scheduled_date, '') ASC, COALESCE(e.event_id, m.event_id) ASC, m.matchup_id ASC
     """
+
+
+def _validate_snapshot_population(
+    totals: Mapping[str, int],
+    rows: Sequence[sqlite3.Row],
+    db_path: Path,
+) -> None:
+    """Enforce runtime snapshot population and relational completeness without relying on ``assert``."""
+    total_events = _parse_strict_snapshot_int(totals.get("total_events"), "total_events", db_path)
+    total_matchups = _parse_strict_snapshot_int(totals.get("total_matchups"), "total_matchups", db_path)
+    total_forecasts = _parse_strict_snapshot_int(totals.get("total_forecasts"), "total_forecasts", db_path)
+    total_outcomes = _parse_strict_snapshot_int(totals.get("total_outcomes"), "total_outcomes", db_path)
+
+    if len(rows) != total_matchups:
+        raise CorruptLedgerError(
+            f"Snapshot population reconciliation failed for {db_path}: "
+            f"database reports {total_matchups} matchup(s), but snapshot query returned {len(rows)} row(s)"
+        )
+
+    seen_matchups: set[str] = set()
+    seen_events: set[str] = set()
+    sum_forecast_revs = 0
+    sum_outcome_revs = 0
+
+    for idx, row in enumerate(rows):
+        raw_mid = row["matchup_id"]
+        if not isinstance(raw_mid, str) or not raw_mid.strip():
+            raise CorruptLedgerError(
+                f"Snapshot row {idx} in {db_path} has missing or non-string matchup_id ({raw_mid!r})"
+            )
+        if raw_mid in seen_matchups:
+            raise CorruptLedgerError(
+                f"Snapshot reconciliation failed for {db_path}: duplicate matchup_id {raw_mid!r} in snapshot rows"
+            )
+        seen_matchups.add(raw_mid)
+
+        raw_ev_id = row["event_id"]
+        raw_m_ev_id = row["matchup_event_id"]
+        if (
+            not isinstance(raw_ev_id, str)
+            or not raw_ev_id.strip()
+            or raw_ev_id != raw_m_ev_id
+            or row["event_name"] is None
+            or row["scheduled_date"] is None
+        ):
+            raise CorruptLedgerError(
+                f"Snapshot relational integrity failed for {db_path}: matchup {raw_mid!r} references "
+                f"missing or inconsistent parent event {raw_m_ev_id!r}"
+            )
+        seen_events.add(raw_ev_id)
+
+        fc_cnt = _parse_strict_snapshot_int(row["forecast_revision_count"], "forecast_revision_count", db_path)
+        qual_cnt = _parse_strict_snapshot_int(row["qualifying_forecast_count"], "qualifying_forecast_count", db_path)
+        oc_cnt = _parse_strict_snapshot_int(row["lo_outcome_revision_count"], "lo_outcome_revision_count", db_path)
+        if qual_cnt > fc_cnt:
+            raise CorruptLedgerError(
+                f"Snapshot reconciliation failed for {db_path}: matchup {raw_mid!r} has "
+                f"qualifying_forecast_count ({qual_cnt}) > forecast_revision_count ({fc_cnt})"
+            )
+        if qual_cnt > 0 and row["sf_forecast_id"] is None:
+            raise CorruptLedgerError(
+                f"Snapshot reconciliation failed for {db_path}: matchup {raw_mid!r} has "
+                f"{qual_cnt} qualifying forecast(s) but missing selected forecast row"
+            )
+        if oc_cnt > 0 and row["lo_outcome_id"] is None:
+            raise CorruptLedgerError(
+                f"Snapshot reconciliation failed for {db_path}: matchup {raw_mid!r} has "
+                f"{oc_cnt} outcome revision(s) but missing latest outcome row"
+            )
+        sum_forecast_revs += fc_cnt
+        sum_outcome_revs += oc_cnt
+
+    if len(seen_events) > total_events:
+        raise CorruptLedgerError(
+            f"Snapshot population reconciliation failed for {db_path}: "
+            f"snapshot references {len(seen_events)} distinct event(s) exceeding database event count ({total_events})"
+        )
+    if sum_forecast_revs != total_forecasts:
+        raise CorruptLedgerError(
+            f"Snapshot forecast reconciliation failed for {db_path}: "
+            f"database contains {total_forecasts} forecast revision(s), but snapshot matchups account for "
+            f"{sum_forecast_revs} (possible orphaned forecasts referencing missing matchups)"
+        )
+    if sum_outcome_revs != total_outcomes:
+        raise CorruptLedgerError(
+            f"Snapshot outcome reconciliation failed for {db_path}: "
+            f"database contains {total_outcomes} outcome revision(s), but snapshot matchups account for "
+            f"{sum_outcome_revs} (possible orphaned outcomes referencing missing matchups)"
+        )
 
 
 def _fetch_ledger_snapshot(
@@ -1648,9 +1920,10 @@ def _fetch_ledger_snapshot(
     db_path: Path,
     policy: ForecastSelectionPolicy,
 ) -> tuple[int, dict[str, int], list[sqlite3.Row]]:
-    """Read schema version, global counts, and per-matchup selection inside one snapshot transaction."""
+    """Read schema version, validate FK integrity, and fetch global counts & per-matchup snapshot atomically."""
     with _readonly_snapshot_transaction(conn):
         schema_version = _validate_schema_v2_readonly(conn, db_path)
+        _validate_foreign_keys_readonly(conn, db_path)
         try:
             totals_row = conn.execute(
                 """
@@ -1661,18 +1934,22 @@ def _fetch_ledger_snapshot(
                     (SELECT COUNT(*) FROM outcomes) AS total_outcomes
                 """
             ).fetchone()
-            assert totals_row is not None
+            if totals_row is None:
+                raise CorruptLedgerError(
+                    f"Forecast ledger at {db_path} returned no row for snapshot table count query"
+                )
             totals = {
-                "total_events": int(totals_row["total_events"]),
-                "total_matchups": int(totals_row["total_matchups"]),
-                "total_forecasts": int(totals_row["total_forecasts"]),
-                "total_outcomes": int(totals_row["total_outcomes"]),
+                "total_events": _parse_strict_snapshot_int(totals_row["total_events"], "total_events", db_path),
+                "total_matchups": _parse_strict_snapshot_int(totals_row["total_matchups"], "total_matchups", db_path),
+                "total_forecasts": _parse_strict_snapshot_int(totals_row["total_forecasts"], "total_forecasts", db_path),
+                "total_outcomes": _parse_strict_snapshot_int(totals_row["total_outcomes"], "total_outcomes", db_path),
             }
             matchup_rows = conn.execute(_build_snapshot_matchup_sql(policy)).fetchall()
         except sqlite3.DatabaseError as exc:
             raise CorruptLedgerError(
                 f"Failed to read consistent snapshot from forecast ledger at {db_path}: {exc}"
             ) from exc
+        _validate_snapshot_population(totals, matchup_rows, db_path)
         return schema_version, totals, matchup_rows
 
 
@@ -1687,6 +1964,35 @@ def _parse_outcome_from_row(row: sqlite3.Row) -> tuple[OutcomeRecord | None, Out
     except ValueError:
         return None, None, f"invalid_outcome_status:{raw_status!r}"
 
+    raw_rev = row["lo_revision_number"]
+    if not _is_exact_int(raw_rev) or int(raw_rev) < 1:
+        return None, None, f"invalid_outcome_revision_number:{raw_rev!r}"
+    rev_num = int(raw_rev)
+
+    raw_rev_count = row["lo_outcome_revision_count"]
+    if not _is_exact_int(raw_rev_count) or int(raw_rev_count) < 1:
+        return None, None, f"invalid_outcome_revision_count:{raw_rev_count!r}"
+    rev_count = int(raw_rev_count)
+
+    raw_end_round = row["lo_end_round"]
+    if raw_end_round is None:
+        end_round: int | None = None
+    elif _is_exact_int(raw_end_round) and 1 <= int(raw_end_round) <= 5:
+        end_round = int(raw_end_round)
+    else:
+        return None, None, f"invalid_outcome_end_round:{raw_end_round!r}"
+
+    for col in (
+        "lo_outcome_id",
+        "lo_recorded_at_utc",
+        "lo_first_outcome_recorded_at_utc",
+        "lo_source_ref",
+        "lo_dedup_fingerprint",
+    ):
+        val = row[col]
+        if not isinstance(val, str) or not val.strip():
+            return None, None, f"invalid_outcome_metadata:{col}"
+
     outcome_record = OutcomeRecord(
         outcome_id=str(row["lo_outcome_id"]),
         matchup_id=str(row["matchup_id"]),
@@ -1694,14 +2000,14 @@ def _parse_outcome_from_row(row: sqlite3.Row) -> tuple[OutcomeRecord | None, Out
         outcome_status=status,
         winner_fighter_id=None if row["lo_winner_fighter_id"] is None else str(row["lo_winner_fighter_id"]),
         outcome_method=None if row["lo_outcome_method"] is None else str(row["lo_outcome_method"]),
-        end_round=None if row["lo_end_round"] is None else int(row["lo_end_round"]),
+        end_round=end_round,
         replacement_matchup_id=(
             None if row["lo_replacement_matchup_id"] is None else str(row["lo_replacement_matchup_id"])
         ),
         source_ref=str(row["lo_source_ref"]),
         correction_reason=None if row["lo_correction_reason"] is None else str(row["lo_correction_reason"]),
         notes=None if row["lo_notes"] is None else str(row["lo_notes"]),
-        revision_number=int(row["lo_revision_number"]),
+        revision_number=rev_num,
         supersedes_outcome_id=(
             None if row["lo_supersedes_outcome_id"] is None else str(row["lo_supersedes_outcome_id"])
         ),
@@ -1712,7 +2018,7 @@ def _parse_outcome_from_row(row: sqlite3.Row) -> tuple[OutcomeRecord | None, Out
         revision_number=outcome_record.revision_number,
         recorded_at_utc=outcome_record.recorded_at_utc,
         first_outcome_recorded_at_utc=str(row["lo_first_outcome_recorded_at_utc"]),
-        outcome_revision_count=int(row["lo_outcome_revision_count"]),
+        outcome_revision_count=rev_count,
         outcome_status=status,
         winner_fighter_id=outcome_record.winner_fighter_id,
         outcome_method=outcome_record.outcome_method,
@@ -1812,13 +2118,49 @@ def _parse_selected_forecast_from_row(
         except EvaluationValidationError:
             has_invalid_method_probs = True
 
+    raw_fc_rev = row["sf_revision_number"]
+    if _is_exact_int(raw_fc_rev) and int(raw_fc_rev) >= 1:
+        fc_rev_num = int(raw_fc_rev)
+    else:
+        invalid_reasons.append(f"invalid_forecast_revision_number:{raw_fc_rev!r}")
+        fc_rev_num = 1
+
+    raw_sched_rounds = row["sf_scheduled_rounds"]
+    if _is_exact_int(raw_sched_rounds) and int(raw_sched_rounds) in ALLOWED_SCHEDULED_ROUNDS:
+        sched_rounds = int(raw_sched_rounds)
+    else:
+        invalid_reasons.append(f"invalid_scheduled_rounds:{raw_sched_rounds!r}")
+        sched_rounds = 3
+
+    raw_is_title = row["sf_is_title"]
+    if _is_exact_int(raw_is_title) and int(raw_is_title) in (0, 1):
+        is_title_flag = bool(int(raw_is_title))
+    else:
+        invalid_reasons.append(f"invalid_is_title:{raw_is_title!r}")
+        is_title_flag = False
+
+    for col in (
+        "sf_forecast_id",
+        "sf_fighter_a_name",
+        "sf_fighter_b_name",
+        "sf_weight_class",
+        "sf_canonical_weight_class",
+        "sf_model_artifact_fingerprint",
+        "sf_model_type",
+        "sf_model_version",
+        "sf_data_source_commit",
+    ):
+        val = row[col]
+        if not isinstance(val, str) or not val.strip():
+            invalid_reasons.append(f"invalid_forecast_metadata:{col}")
+
     if invalid_reasons:
         return None, invalid_reasons, has_invalid_method_probs
 
     ref = SelectedForecastRef(
         forecast_id=str(row["sf_forecast_id"]),
         matchup_id=matchup_id,
-        revision_number=int(row["sf_revision_number"]),
+        revision_number=fc_rev_num,
         recorded_at_utc=str(row["sf_recorded_at_utc"]),
         eligibility_cutoff_utc=str(row["sf_eligibility_cutoff_utc"]),
         eligibility_cutoff_source=cutoff_source,
@@ -1830,8 +2172,8 @@ def _parse_selected_forecast_from_row(
         matchup_cohort=cohort,
         weight_class=str(row["sf_weight_class"]),
         canonical_weight_class=str(row["sf_canonical_weight_class"]),
-        scheduled_rounds=int(row["sf_scheduled_rounds"]),
-        is_title=bool(row["sf_is_title"]),
+        scheduled_rounds=sched_rounds,
+        is_title=is_title_flag,
         prob_a=prob_a,
         prob_b=prob_b,
         method_overall=method_overall,
@@ -2047,12 +2389,18 @@ def _summarize_matchup_group(
         if cls is EvaluationClassification.EVALUATED:
             evaluated_cnt += 1
             evaluated_matchup_ids.append(item.matchup_id)
-            assert item.selected_forecast is not None and item.winner_label_a is not None
+            if item.selected_forecast is None or item.winner_label_a is None:
+                raise CorruptLedgerError(
+                    f"Evaluated matchup {item.matchup_id!r} missing selected_forecast or winner_label_a"
+                )
             winner_obs.append(
                 (item.selected_forecast.prob_a, item.selected_forecast.prob_b, item.winner_label_a)
             )
             if item.method_eligible:
-                assert item.selected_forecast.method_overall is not None and item.actual_method is not None
+                if item.selected_forecast.method_overall is None or item.actual_method is None:
+                    raise CorruptLedgerError(
+                        f"Method-eligible matchup {item.matchup_id!r} missing method_overall or actual_method"
+                    )
                 method_obs.append((dict(item.selected_forecast.method_overall), item.actual_method))
             else:
                 reason = item.method_exclusion_reason
@@ -2487,6 +2835,174 @@ def _evaluate_matchup_row(
     )
 
 
+def _validate_report_reconciliation(
+    *,
+    totals: Mapping[str, int],
+    rows: Sequence[sqlite3.Row],
+    evaluations: Sequence[MatchupEvaluation],
+    classification_counts: PrimaryClassificationCounts,
+    diagnostic_counts: LedgerDiagnosticCounts,
+    coverage: CoverageAndExclusionAccounting,
+    primary_summary: CohortEvaluationSummary,
+    cohort_summary_pairs: Sequence[tuple[MatchupCohort, CohortEvaluationSummary]],
+    combined_summary: CombinedCohortSummary | None,
+    db_path: Path,
+) -> None:
+    """Independently verify all report population and accounting invariants at runtime."""
+    db_matchups = totals["total_matchups"]
+    snap_matchups = len(rows)
+    eval_matchups = len(evaluations)
+
+    if not (
+        db_matchups
+        == snap_matchups
+        == eval_matchups
+        == classification_counts.total_unique_matchups
+        == diagnostic_counts.total_unique_matchups
+    ):
+        raise CorruptLedgerError(
+            f"Report matchup reconciliation failed for {db_path}: "
+            f"db_matchups={db_matchups}, snapshot_rows={snap_matchups}, "
+            f"evaluations={eval_matchups}, classification_total={classification_counts.total_unique_matchups}, "
+            f"diagnostic_total={diagnostic_counts.total_unique_matchups}"
+        )
+
+    if not classification_counts.is_reconciled:
+        raise CorruptLedgerError(
+            f"Primary classification reconciliation failed for {db_path}: "
+            f"sum={classification_counts.reconciled_total()} != total_unique_matchups="
+            f"{classification_counts.total_unique_matchups}"
+        )
+
+    qual_pop_sum = (
+        diagnostic_counts.matchups_with_qualifying_forecast
+        + diagnostic_counts.matchups_without_qualifying_forecast
+    )
+    if qual_pop_sum != db_matchups:
+        raise CorruptLedgerError(
+            f"Qualifying population reconciliation failed for {db_path}: "
+            f"with_qualifying ({diagnostic_counts.matchups_with_qualifying_forecast}) + "
+            f"without_qualifying ({diagnostic_counts.matchups_without_qualifying_forecast}) "
+            f"!= total_unique_matchups ({db_matchups})"
+        )
+
+    qual_cohort_sum = (
+        diagnostic_counts.qualifying_known_with_history
+        + diagnostic_counts.qualifying_known_zero_history
+        + diagnostic_counts.qualifying_unknown_external
+        + diagnostic_counts.qualifying_invalid_cohort
+    )
+    if qual_cohort_sum != diagnostic_counts.matchups_with_qualifying_forecast:
+        raise CorruptLedgerError(
+            f"Qualifying cohort population reconciliation failed for {db_path}: "
+            f"sum={qual_cohort_sum} != matchups_with_qualifying_forecast="
+            f"{diagnostic_counts.matchups_with_qualifying_forecast}"
+        )
+
+    comp_sum = (
+        diagnostic_counts.all_win_outcomes
+        + diagnostic_counts.all_draw_outcomes
+        + diagnostic_counts.all_no_contest_outcomes
+    )
+    if comp_sum != diagnostic_counts.all_completed_competitive_outcomes:
+        raise CorruptLedgerError(
+            f"Competitive outcome reconciliation failed for {db_path}: "
+            f"win+draw+no_contest ({comp_sum}) != all_completed_competitive_outcomes "
+            f"({diagnostic_counts.all_completed_competitive_outcomes})"
+        )
+
+    outcome_dist_sum = (
+        diagnostic_counts.all_pending_outcomes
+        + diagnostic_counts.all_completed_competitive_outcomes
+        + diagnostic_counts.all_cancelled_outcomes
+        + diagnostic_counts.all_opponent_replaced_outcomes
+        + diagnostic_counts.all_invalid_outcome_statuses
+    )
+    if outcome_dist_sum != db_matchups:
+        raise CorruptLedgerError(
+            f"Outcome distribution reconciliation failed for {db_path}: "
+            f"sum={outcome_dist_sum} != total_unique_matchups={db_matchups}"
+        )
+
+    eval_fc_total = sum(item.forecast_revision_count for item in evaluations)
+    if eval_fc_total != diagnostic_counts.total_forecast_revisions or eval_fc_total != totals["total_forecasts"]:
+        raise CorruptLedgerError(
+            f"Forecast revision reconciliation failed for {db_path}: "
+            f"evaluated_sum={eval_fc_total}, diagnostic={diagnostic_counts.total_forecast_revisions}, "
+            f"db_total={totals['total_forecasts']}"
+        )
+
+    row_oc_total = sum(int(row["lo_outcome_revision_count"]) for row in rows)
+    if row_oc_total != diagnostic_counts.total_outcome_revisions or row_oc_total != totals["total_outcomes"]:
+        raise CorruptLedgerError(
+            f"Outcome revision reconciliation failed for {db_path}: "
+            f"snapshot_sum={row_oc_total}, diagnostic={diagnostic_counts.total_outcome_revisions}, "
+            f"db_total={totals['total_outcomes']}"
+        )
+
+    if (
+        coverage.method_eligible_observations + coverage.method_excluded_from_evaluated_winners
+        != classification_counts.evaluated_winner_observations
+    ):
+        raise CorruptLedgerError(
+            f"Method observation reconciliation failed for {db_path}: "
+            f"{coverage.method_eligible_observations} + {coverage.method_excluded_from_evaluated_winners} "
+            f"!= {classification_counts.evaluated_winner_observations}"
+        )
+
+    cohort_excl_sum = sum(cnt for _, cnt in coverage.cohort_exclusion_breakdown)
+    if cohort_excl_sum != classification_counts.excluded_cohort:
+        raise CorruptLedgerError(
+            f"Cohort exclusion breakdown reconciliation failed for {db_path}: "
+            f"sum={cohort_excl_sum} != excluded_cohort={classification_counts.excluded_cohort}"
+        )
+
+    total_cohort_matchups = 0
+    for cohort, summary in cohort_summary_pairs:
+        total_cohort_matchups += summary.counts.cohort_matchups
+        if not summary.counts.is_reconciled:
+            raise CorruptLedgerError(
+                f"Cohort {cohort.value!r} count reconciliation failed for {db_path}: "
+                f"sum={summary.counts.reconciled_total()} != cohort_matchups={summary.counts.cohort_matchups}"
+            )
+        if summary.winner_metrics.observation_count != summary.counts.evaluated_winner_observations:
+            raise CorruptLedgerError(
+                f"Cohort {cohort.value!r} winner metric count mismatch for {db_path}"
+            )
+        if (
+            summary.method_metrics.observation_count + summary.method_metrics.excluded_from_winner_count
+            != summary.counts.evaluated_winner_observations
+        ):
+            raise CorruptLedgerError(
+                f"Cohort {cohort.value!r} method metric count mismatch for {db_path}"
+            )
+
+    if combined_summary is not None:
+        if not combined_summary.counts.is_reconciled:
+            raise CorruptLedgerError(
+                f"Combined cohort summary count reconciliation failed for {db_path}"
+            )
+        if combined_summary.counts.cohort_matchups != total_cohort_matchups:
+            raise CorruptLedgerError(
+                f"Combined cohort summary matchup count ({combined_summary.counts.cohort_matchups}) "
+                f"!= sum of segregated cohort matchups ({total_cohort_matchups}) for {db_path}"
+            )
+
+    pc = primary_summary.counts
+    if (
+        pc.evaluated_winner_observations != classification_counts.evaluated_winner_observations
+        or pc.pending_outcomes != classification_counts.pending_outcomes
+        or pc.excluded_draw != classification_counts.excluded_draw
+        or pc.excluded_no_contest != classification_counts.excluded_no_contest
+        or pc.excluded_cancelled != classification_counts.excluded_cancelled
+        or pc.excluded_opponent_replaced != classification_counts.excluded_opponent_replaced
+        or pc.excluded_invalid_record > classification_counts.excluded_invalid_record
+    ):
+        raise CorruptLedgerError(
+            f"Primary benchmark counts disagree with primary classification counts for {db_path}"
+        )
+
+
 # ------------------------------------------------------------------ main entry point
 def evaluate_prospective_ledger(
     ledger_or_path: ForecastLedger | Path | str,
@@ -2512,6 +3028,8 @@ def evaluate_prospective_ledger(
         schema_version, totals, rows = _fetch_ledger_snapshot(conn, db_path, cfg.policy)
     finally:
         conn.close()
+
+    _validate_snapshot_population(totals, rows, db_path)
 
     evaluations: list[MatchupEvaluation] = []
 
@@ -2628,7 +3146,10 @@ def evaluate_prospective_ledger(
             p_no_qual += 1
         elif cls is EvaluationClassification.EXCLUDED_COHORT:
             p_cohort += 1
-            assert item.selected_forecast is not None
+            if item.selected_forecast is None:
+                raise CorruptLedgerError(
+                    f"Cohort-excluded matchup {item.matchup_id!r} missing selected_forecast"
+                )
             cohort_excl_counts[item.selected_forecast.matchup_cohort] += 1
         elif cls is EvaluationClassification.EXCLUDED_REPORTING_FILTER:
             p_filter += 1
@@ -2683,7 +3204,10 @@ def evaluate_prospective_ledger(
         cohort_summary_pairs.append((cohort, summary))
         if cohort is cfg.primary_cohort:
             primary_summary = summary
-    assert primary_summary is not None
+    if primary_summary is None:
+        raise CorruptLedgerError(
+            f"Primary cohort {cfg.primary_cohort!r} missing from cohort summaries for {db_path}"
+        )
 
     combined_summary: CombinedCohortSummary | None = None
     if cfg.include_combined_summary:
@@ -2735,7 +3259,6 @@ def evaluate_prospective_ledger(
         excluded_opponent_replaced=p_replaced,
         excluded_invalid_record=p_invalid,
     )
-    assert classification_counts.is_reconciled
 
     diagnostic_counts = LedgerDiagnosticCounts(
         total_recorded_events=totals["total_events"],
@@ -2774,6 +3297,19 @@ def evaluate_prospective_ledger(
         cohort_exclusion_breakdown=tuple(
             (c, cohort_excl_counts[c]) for c in COHORT_DISPLAY_ORDER if c is not cfg.primary_cohort
         ),
+    )
+
+    _validate_report_reconciliation(
+        totals=totals,
+        rows=rows,
+        evaluations=evaluations,
+        classification_counts=classification_counts,
+        diagnostic_counts=diagnostic_counts,
+        coverage=coverage,
+        primary_summary=primary_summary,
+        cohort_summary_pairs=cohort_summary_pairs,
+        combined_summary=combined_summary,
+        db_path=db_path,
     )
 
     ledger_selected_prov = _build_provenance_summary(all_selected_matchups, evaluated_only=False)

@@ -1502,6 +1502,7 @@ def test_synthetic_scale_constant_query_count_and_no_manifest_loading(tmp_path: 
     assert len(sql_small) == len(sql_large)
     assert len(sql_large) <= 12
     joined_sql = "\n".join(sql_large)
+    assert "PRAGMA foreign_key_check" in joined_sql
     assert "model_artifact_manifest_json" not in joined_sql
     assert "round_probs_json" not in joined_sql
     assert "joint_a_ko_tko" not in joined_sql
@@ -1655,3 +1656,811 @@ def test_full_spectrum_reconciliation_across_all_ten_classification_buckets(tmp_
     assert cc.excluded_invalid_record == 1
     assert cc.reconciled_total() == 10
     assert len({m.classification for m in report.matchups}) == 10
+
+
+# ------------------------------------------------------------------ 9. M5B.1 Corrective Regression Tests (FIX 1, FIX 2, FIX 3)
+def _build_two_rev_two_outcome_ledger(tmp_path: Path, name: str):
+    """Build an isolated schema v2 ledger with 1 event, 1 matchup, 2 forecasts, and 2 outcomes."""
+    ledger, clock, db_path = _new_ledger(tmp_path, name)
+    ev = EventRef("UFC Integrity Repro", "2026-12-20", None, "wikipedia:UFC_Integrity_Repro")
+    f1 = ledger.record_forecast(_make_sub(event=ev, fa_id="f_1", fb_id="f_2", prob_a=0.70, prob_b=0.30)).record
+    clock.advance(hours=1)
+    f2 = ledger.record_forecast(_make_sub(event=ev, fa_id="f_1", fb_id="f_2", prob_a=0.80, prob_b=0.20)).record
+    clock.set(datetime(2026, 12, 21, 6, 0, 0, tzinfo=timezone.utc))
+    o1 = ledger.record_outcome(
+        OutcomeSubmission(f1.matchup_id, OutcomeStatus.WIN, "ufcstats:o1", winner_fighter_id="f_1", outcome_method="KO/TKO")
+    ).record
+    clock.advance(hours=1)
+    o2 = ledger.record_outcome(
+        OutcomeSubmission(
+            f1.matchup_id,
+            OutcomeStatus.WIN,
+            "ufcstats:o2",
+            winner_fighter_id="f_2",
+            outcome_method="SUB",
+            correction_reason="Scorecard correction",
+        )
+    ).record
+    return ledger, clock, db_path, f1, f2, o1, o2
+
+
+def _mutate_with_triggers_restored(
+    db_path: Path,
+    trigger_names: tuple[str, ...],
+    statements: list[tuple[str, tuple]],
+) -> None:
+    """Deliberately inject synthetic corruption into a temporary SQLite fixture while restoring triggers."""
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        saved_triggers: list[str] = []
+        for trig_name in trigger_names:
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?",
+                (trig_name,),
+            ).fetchone()
+            assert row is not None, f"Expected trigger {trig_name!r} to exist"
+            saved_triggers.append(row[0])
+            conn.execute(f"DROP TRIGGER {trig_name}")
+        for sql, params in statements:
+            conn.execute(sql, params)
+        for trig_sql in saved_triggers:
+            conn.execute(trig_sql)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_fix1_case_a_deleted_matchup_with_retained_forecasts_and_outcomes_raises(tmp_path: Path):
+    """FIX 1 Case A: Deleting parent matchup while retaining forecasts & outcomes fails closed with CorruptLedgerError."""
+    _, _, db_path, f1, _, _, _ = _build_two_rev_two_outcome_ledger(tmp_path, "fix1_case_a.sqlite3")
+    _mutate_with_triggers_restored(
+        db_path,
+        ("trg_matchups_no_delete",),
+        [("DELETE FROM matchups WHERE matchup_id = ?", (f1.matchup_id,))],
+    )
+    # Switch to DELETE mode so file bytes can be checked strictly unchanged during read-only failure.
+    c = sqlite3.connect(db_path)
+    c.execute("PRAGMA journal_mode = DELETE")
+    c.commit()
+    fk_count = len(c.execute("PRAGMA foreign_key_check").fetchall())
+    c.close()
+    assert fk_count == 4
+
+    before_sha = hashlib.sha256(db_path.read_bytes()).hexdigest()
+    before_mtime = db_path.stat().st_mtime_ns
+    os.chmod(db_path, 0o444)
+    try:
+        with pytest.raises(CorruptLedgerError, match="foreign-key"):
+            evaluate_prospective_ledger(db_path)
+    finally:
+        os.chmod(db_path, 0o644)
+    assert hashlib.sha256(db_path.read_bytes()).hexdigest() == before_sha
+    assert db_path.stat().st_mtime_ns == before_mtime
+
+
+def test_fix1_case_b_deleted_event_with_retained_matchup_forecasts_outcomes_raises(tmp_path: Path):
+    """FIX 1 Case B: Deleting parent event while retaining matchup, forecasts & outcomes fails closed with CorruptLedgerError."""
+    _, _, db_path, f1, _, _, _ = _build_two_rev_two_outcome_ledger(tmp_path, "fix1_case_b.sqlite3")
+    _mutate_with_triggers_restored(
+        db_path,
+        ("trg_events_no_delete",),
+        [("DELETE FROM events WHERE event_id = ?", (f1.event_id,))],
+    )
+    c = sqlite3.connect(db_path)
+    fk_count = len(c.execute("PRAGMA foreign_key_check").fetchall())
+    c.close()
+    assert fk_count == 3
+
+    with pytest.raises(CorruptLedgerError, match="foreign-key"):
+        evaluate_prospective_ledger(db_path)
+
+
+def test_fix1_isolated_foreign_key_corruption_variants_all_fail_closed(tmp_path: Path):
+    """Cover forecasts->matchup, outcomes->matchup, revision chain FKs, and replacement_matchup_id FK."""
+    # 1. Forecast referencing missing matchup (only forecast row corrupted; no outcomes).
+    l1, _, p1 = _new_ledger(tmp_path, "fk_forecast_matchup.sqlite3")
+    r1 = l1.record_forecast(_make_sub(fa_id="f_1", fb_id="f_2", prob_a=0.7)).record
+    _mutate_with_triggers_restored(
+        p1,
+        ("trg_forecasts_no_update",),
+        [("UPDATE forecasts SET matchup_id = 'missing_matchup_id' WHERE forecast_id = ?", (r1.forecast_id,))],
+    )
+    with pytest.raises(CorruptLedgerError, match="foreign-key"):
+        evaluate_prospective_ledger(p1)
+
+    # 2. Outcome referencing missing matchup (forecast remains valid; outcome points to missing matchup).
+    l2, c2, p2 = _new_ledger(tmp_path, "fk_outcome_matchup.sqlite3")
+    r2 = l2.record_forecast(_make_sub(fa_id="f_1", fb_id="f_2", prob_a=0.7)).record
+    c2.set(datetime(2026, 12, 21, 6, 0, 0, tzinfo=timezone.utc))
+    o2 = l2.record_outcome(
+        OutcomeSubmission(r2.matchup_id, OutcomeStatus.WIN, "ufcstats:o2", winner_fighter_id="f_1", outcome_method="DEC")
+    ).record
+    _mutate_with_triggers_restored(
+        p2,
+        ("trg_outcomes_no_update",),
+        [("UPDATE outcomes SET matchup_id = 'missing_outcome_matchup' WHERE outcome_id = ?", (o2.outcome_id,))],
+    )
+    with pytest.raises(CorruptLedgerError, match="foreign-key"):
+        evaluate_prospective_ledger(p2)
+
+    # 3. Missing foreign-key target in forecast revision chain (supersedes_forecast_id).
+    _, _, p3, _, f3_rev2, _, _ = _build_two_rev_two_outcome_ledger(tmp_path, "fk_forecast_chain.sqlite3")
+    _mutate_with_triggers_restored(
+        p3,
+        ("trg_forecasts_no_update",),
+        [("UPDATE forecasts SET supersedes_forecast_id = 'missing_parent_fc' WHERE forecast_id = ?", (f3_rev2.forecast_id,))],
+    )
+    with pytest.raises(CorruptLedgerError, match="foreign-key"):
+        evaluate_prospective_ledger(p3)
+
+    # 4. Missing foreign-key target in outcome revision chain (supersedes_outcome_id).
+    _, _, p4, _, _, _, o4_rev2 = _build_two_rev_two_outcome_ledger(tmp_path, "fk_outcome_chain.sqlite3")
+    _mutate_with_triggers_restored(
+        p4,
+        ("trg_outcomes_no_update",),
+        [("UPDATE outcomes SET supersedes_outcome_id = 'missing_parent_oc' WHERE outcome_id = ?", (o4_rev2.outcome_id,))],
+    )
+    with pytest.raises(CorruptLedgerError, match="foreign-key"):
+        evaluate_prospective_ledger(p4)
+
+    # 5. Invalid replacement_matchup_id foreign-key link.
+    l5, c5, p5 = _new_ledger(tmp_path, "fk_replacement.sqlite3")
+    ev = EventRef("UFC Repl FK", "2026-12-20", None, "wikipedia:UFC_Repl_FK")
+    m_orig = l5.record_forecast(_make_sub(event=ev, fa_id="f_1", fb_id="f_2", prob_a=0.7)).record
+    m_repl = l5.record_forecast(_make_sub(event=ev, fa_id="f_1", fb_id="f_3", prob_a=0.6)).record
+    c5.set(datetime(2026, 12, 21, 6, 0, 0, tzinfo=timezone.utc))
+    o_repl = l5.record_outcome(
+        OutcomeSubmission(
+            m_orig.matchup_id,
+            OutcomeStatus.OPPONENT_REPLACED,
+            "ufcstats:repl",
+            replacement_matchup_id=m_repl.matchup_id,
+        )
+    ).record
+    # Verify valid populated replacement link succeeds first.
+    valid_rep = evaluate_prospective_ledger(p5)
+    _assert_reconciled(valid_rep)
+    assert valid_rep.coverage.classification_counts.excluded_opponent_replaced == 1
+
+    _mutate_with_triggers_restored(
+        p5,
+        ("trg_outcomes_no_update",),
+        [("UPDATE outcomes SET replacement_matchup_id = 'missing_repl_matchup' WHERE outcome_id = ?", (o_repl.outcome_id,))],
+    )
+    with pytest.raises(CorruptLedgerError, match="foreign-key"):
+        evaluate_prospective_ledger(p5)
+
+
+def test_fix1_bounded_fk_violation_sampling_does_not_load_unbounded_rows(tmp_path: Path):
+    """Many FK violations fail closed with bounded details rather than materializing all violations."""
+    ledger, clock, db_path = _new_ledger(tmp_path, "fk_many.sqlite3")
+    ev = EventRef("UFC Many FK", "2026-12-20", None, "wikipedia:UFC_Many_FK")
+    matchup_ids: list[str] = []
+    for idx in range(25):
+        rec = ledger.record_forecast(
+            _make_sub(event=ev, fa_id=f"fa_{idx:02d}", fb_id=f"fb_{idx:02d}", prob_a=0.65)
+        ).record
+        matchup_ids.append(rec.matchup_id)
+    _mutate_with_triggers_restored(
+        db_path,
+        ("trg_matchups_no_delete",),
+        [("DELETE FROM matchups", ())],
+    )
+    with pytest.raises(CorruptLedgerError) as exc_info:
+        evaluate_prospective_ledger(db_path)
+    msg = str(exc_info.value)
+    assert "foreign-key" in msg.lower()
+    # Error message must stay bounded (shows only a small sample, indicating truncation).
+    assert "additional" in msg.lower() or "truncated" in msg.lower() or "more" in msg.lower()
+    assert len(msg) < 2000
+
+
+def test_fix1_snapshot_reconciliation_fails_closed_even_without_fk_pragma_and_under_minus_O(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Independent runtime reconciliation rejects snapshot population mismatches without relying on assert or FK pragma."""
+    ledger, clock, db_path = _new_ledger(tmp_path, "reconcile_fail.sqlite3")
+    ev = EventRef("UFC Reconcile", "2026-12-20", None, "wikipedia:UFC_Reconcile")
+    r1 = ledger.record_forecast(_make_sub(event=ev, fa_id="f_1", fb_id="f_2", prob_a=0.75)).record
+    r2 = ledger.record_forecast(_make_sub(event=ev, fa_id="f_3", fb_id="f_4", prob_a=0.65)).record
+    clock.set(datetime(2026, 12, 21, 6, 0, 0, tzinfo=timezone.utc))
+    ledger.record_outcome(
+        OutcomeSubmission(r1.matchup_id, OutcomeStatus.WIN, "ufcstats:r1", winner_fighter_id="f_1", outcome_method="DEC")
+    )
+
+    orig_fetch = pe_mod._fetch_ledger_snapshot
+
+    # Case 1: total_matchups disagrees with snapshot matchup rows.
+    def _bad_matchup_total(conn, path, policy):
+        ver, totals, rows = orig_fetch(conn, path, policy)
+        tampered = dict(totals)
+        tampered["total_matchups"] = len(rows) + 1
+        return ver, tampered, rows
+
+    monkeypatch.setattr(pe_mod, "_fetch_ledger_snapshot", _bad_matchup_total)
+    with pytest.raises(CorruptLedgerError, match="reconcil|matchup"):
+        evaluate_prospective_ledger(db_path)
+
+    # Case 2: total_forecasts disagrees with sum of snapshot forecast revision counts.
+    def _bad_forecast_total(conn, path, policy):
+        ver, totals, rows = orig_fetch(conn, path, policy)
+        tampered = dict(totals)
+        tampered["total_forecasts"] = totals["total_forecasts"] + 1
+        return ver, tampered, rows
+
+    monkeypatch.setattr(pe_mod, "_fetch_ledger_snapshot", _bad_forecast_total)
+    with pytest.raises(CorruptLedgerError, match="forecast"):
+        evaluate_prospective_ledger(db_path)
+
+    # Case 3: total_outcomes disagrees with sum of snapshot outcome revision counts.
+    def _bad_outcome_total(conn, path, policy):
+        ver, totals, rows = orig_fetch(conn, path, policy)
+        tampered = dict(totals)
+        tampered["total_outcomes"] = totals["total_outcomes"] + 1
+        return ver, tampered, rows
+
+    monkeypatch.setattr(pe_mod, "_fetch_ledger_snapshot", _bad_outcome_total)
+    with pytest.raises(CorruptLedgerError, match="outcome"):
+        evaluate_prospective_ledger(db_path)
+
+    # Case 4: Duplicate matchup row (join fan-out).
+    def _duplicate_matchup_row(conn, path, policy):
+        ver, totals, rows = orig_fetch(conn, path, policy)
+        tampered = dict(totals)
+        tampered["total_matchups"] = len(rows) + 1
+        return ver, tampered, [rows[0], rows[0], rows[1]]
+
+    monkeypatch.setattr(pe_mod, "_fetch_ledger_snapshot", _duplicate_matchup_row)
+    with pytest.raises(CorruptLedgerError, match="duplicate|matchup"):
+        evaluate_prospective_ledger(db_path)
+
+    monkeypatch.undo()
+
+    # Case 5: Real SQLite DB with missing FK constraint in DDL (so PRAGMA foreign_key_check returns 0 rows)
+    # and a deleted parent event -> LEFT JOIN + reconciliation still fails closed even under python -O!
+    no_fk_db = tmp_path / "no_fk_ddl.sqlite3"
+    l_nofk, _, _ = _new_ledger(tmp_path, "no_fk_ddl.sqlite3")
+    rf = l_nofk.record_forecast(_make_sub(event=ev, fa_id="f_1", fb_id="f_2", prob_a=0.7)).record
+    conn = sqlite3.connect(no_fk_db)
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute("PRAGMA legacy_alter_table = ON")
+    trigs = conn.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'").fetchall()
+    for tname, _ in trigs:
+        conn.execute(f"DROP TRIGGER {tname}")
+    # Recreate matchups & forecasts without REFERENCES events so PRAGMA foreign_key_check reports 0 violations.
+    conn.execute("ALTER TABLE matchups RENAME TO matchups_old")
+    conn.execute(
+        """
+        CREATE TABLE matchups (
+            matchup_id TEXT PRIMARY KEY NOT NULL,
+            event_id TEXT NOT NULL,
+            canonical_fighter_1_id TEXT NOT NULL,
+            canonical_fighter_2_id TEXT NOT NULL,
+            created_at_utc TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute("INSERT INTO matchups SELECT * FROM matchups_old")
+    conn.execute("DROP TABLE matchups_old")
+    conn.execute("ALTER TABLE forecasts RENAME TO forecasts_old")
+    old_fc_sql = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='forecasts_old'"
+    ).fetchone()[0]
+    new_fc_sql = old_fc_sql.replace("forecasts_old", "forecasts").replace(
+        "REFERENCES events(event_id) ON DELETE RESTRICT ON UPDATE RESTRICT", ""
+    )
+    conn.execute(new_fc_sql)
+    conn.execute("INSERT INTO forecasts SELECT * FROM forecasts_old")
+    conn.execute("DROP TABLE forecasts_old")
+    conn.execute("DELETE FROM events WHERE event_id = ?", (rf.event_id,))
+    for _, tsql in trigs:
+        conn.execute(tsql)
+    conn.commit()
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    conn.close()
+
+    # Verify fails closed with CorruptLedgerError under BOTH normal execution and python -O (asserts disabled)!
+    with pytest.raises(CorruptLedgerError, match="parent event|relational"):
+        evaluate_prospective_ledger(no_fk_db)
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-O",
+            "-c",
+            (
+                "from src.prospective_evaluation import CorruptLedgerError, evaluate_prospective_ledger; "
+                "raised = False\n"
+                "try:\n"
+                f"    evaluate_prospective_ledger({str(no_fk_db)!r})\n"
+                "except CorruptLedgerError:\n"
+                "    raised = True\n"
+                "assert raised, 'CorruptLedgerError not raised under python -O'"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "PYTHONNOUSERSITE": "1"},
+    )
+    assert proc.returncode == 0, f"stderr: {proc.stderr}\nstdout: {proc.stdout}"
+
+
+def test_fix1_valid_empty_populated_concurrent_and_no_writes_during_fk_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Valid empty & populated ledgers pass FK validation cleanly without writes and keep snapshot atomicity."""
+    # 1. Valid empty ledger in chmod 0444 mode: zero writes, FK check runs cleanly.
+    _, _, empty_db = _new_ledger(tmp_path, "valid_empty_fk.sqlite3")
+    c = sqlite3.connect(empty_db)
+    c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    c.execute("PRAGMA journal_mode = DELETE")
+    c.commit()
+    c.close()
+    before_empty_sha = hashlib.sha256(empty_db.read_bytes()).hexdigest()
+    before_empty_mtime = empty_db.stat().st_mtime_ns
+    os.chmod(empty_db, 0o444)
+    try:
+        rep_empty = evaluate_prospective_ledger(empty_db)
+        _assert_reconciled(rep_empty)
+        assert rep_empty.coverage.classification_counts.total_unique_matchups == 0
+    finally:
+        os.chmod(empty_db, 0o644)
+    assert hashlib.sha256(empty_db.read_bytes()).hexdigest() == before_empty_sha
+    assert empty_db.stat().st_mtime_ns == before_empty_mtime
+
+    # 2. Valid populated ledger with revision chains + replacement links in chmod 0444 mode.
+    ledger, clock, pop_db, f1, _, _, _ = _build_two_rev_two_outcome_ledger(tmp_path, "valid_pop_fk.sqlite3")
+    ev = EventRef("UFC Integrity Repro", "2026-12-20", None, "wikipedia:UFC_Integrity_Repro")
+    clock.set(datetime(2026, 12, 16, 14, 0, 0, tzinfo=timezone.utc))
+    m_orig = ledger.record_forecast(_make_sub(event=ev, fa_id="f_3", fb_id="f_4", prob_a=0.6)).record
+    m_repl = ledger.record_forecast(_make_sub(event=ev, fa_id="f_3", fb_id="f_5", prob_a=0.65)).record
+    clock.set(datetime(2026, 12, 21, 8, 0, 0, tzinfo=timezone.utc))
+    ledger.record_outcome(
+        OutcomeSubmission(
+            m_orig.matchup_id,
+            OutcomeStatus.OPPONENT_REPLACED,
+            "ufcstats:pop_repl",
+            replacement_matchup_id=m_repl.matchup_id,
+        )
+    )
+    c = sqlite3.connect(pop_db)
+    c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    c.execute("PRAGMA journal_mode = DELETE")
+    c.commit()
+    c.close()
+    before_pop_sha = hashlib.sha256(pop_db.read_bytes()).hexdigest()
+    before_pop_mtime = pop_db.stat().st_mtime_ns
+    os.chmod(pop_db, 0o444)
+    try:
+        rep_pop = evaluate_prospective_ledger(pop_db)
+        _assert_reconciled(rep_pop)
+        assert rep_pop.coverage.classification_counts.total_unique_matchups == 3
+        assert rep_pop.coverage.classification_counts.evaluated_winner_observations == 1
+        assert rep_pop.coverage.classification_counts.excluded_opponent_replaced == 1
+        assert rep_pop.coverage.classification_counts.pending_outcomes == 1
+    finally:
+        os.chmod(pop_db, 0o644)
+    assert hashlib.sha256(pop_db.read_bytes()).hexdigest() == before_pop_sha
+    assert pop_db.stat().st_mtime_ns == before_pop_mtime
+
+    # 3. Concurrent write immediately after FK validation inside the snapshot still yields atomic pre-write report.
+    conc_ledger, conc_clock, conc_db = _new_ledger(tmp_path, "conc_after_fk.sqlite3")
+    m_conc = conc_ledger.record_forecast(_make_sub(event=ev, fa_id="f_10", fb_id="f_11", prob_a=0.7)).record
+    orig_fk = pe_mod._validate_foreign_keys_readonly
+    fired = {"done": False}
+
+    def _fk_then_concurrent_write(conn: sqlite3.Connection, path: Path) -> None:
+        orig_fk(conn, path)
+        if not fired["done"]:
+            fired["done"] = True
+            w_clock = SteppableClock(datetime(2026, 12, 16, 15, 0, 0, tzinfo=timezone.utc))
+            w_ledger = ForecastLedger(path, clock=w_clock)
+            w_ledger.record_forecast(_make_sub(event=ev, fa_id="f_12", fb_id="f_13", prob_a=0.8))
+            w_clock.set(datetime(2026, 12, 21, 9, 0, 0, tzinfo=timezone.utc))
+            w_ledger.record_outcome(
+                OutcomeSubmission(m_conc.matchup_id, OutcomeStatus.WIN, "ufcstats:conc_fk", winner_fighter_id="f_10")
+            )
+
+    monkeypatch.setattr(pe_mod, "_validate_foreign_keys_readonly", _fk_then_concurrent_write)
+    rep_before = evaluate_prospective_ledger(conc_db)
+    _assert_reconciled(rep_before)
+    assert fired["done"] is True
+    assert rep_before.coverage.classification_counts.total_unique_matchups == 1
+    assert rep_before.coverage.classification_counts.pending_outcomes == 1
+
+    rep_after = evaluate_prospective_ledger(conc_db)
+    _assert_reconciled(rep_after)
+    assert rep_after.coverage.classification_counts.total_unique_matchups == 2
+    assert rep_after.coverage.classification_counts.evaluated_winner_observations == 1
+    assert rep_after.coverage.classification_counts.pending_outcomes == 1
+
+
+def test_fix1_report_reconciliation_validator_rejects_inconsistent_counts(tmp_path: Path):
+    """Direct verification that runtime report reconciliation rejects classification/diagnostic/outcome mismatches."""
+    from dataclasses import replace as dc_replace
+
+    _, _, db_path, _, _, _, _ = _build_two_rev_two_outcome_ledger(tmp_path, "rep_reconcile.sqlite3")
+    conn = pe_mod._open_readonly_connection(db_path)
+    try:
+        _, totals, rows = pe_mod._fetch_ledger_snapshot(conn, db_path, ForecastSelectionPolicy.FIRST_ELIGIBLE)
+    finally:
+        conn.close()
+    report = evaluate_prospective_ledger(db_path)
+
+    base_kwargs = dict(
+        totals=totals,
+        rows=rows,
+        evaluations=report.matchups,
+        classification_counts=report.coverage.classification_counts,
+        diagnostic_counts=report.coverage.diagnostic_counts,
+        coverage=report.coverage,
+        primary_summary=report.primary_benchmark,
+        cohort_summary_pairs=report.cohort_summaries,
+        combined_summary=report.combined_summary,
+        db_path=db_path,
+    )
+    # Valid report passes cleanly.
+    pe_mod._validate_report_reconciliation(**base_kwargs)
+
+    # 1. Classification total mismatch.
+    bad_cls = dc_replace(report.coverage.classification_counts, pending_outcomes=1)
+    with pytest.raises(CorruptLedgerError, match="Primary classification reconciliation"):
+        pe_mod._validate_report_reconciliation(**{**base_kwargs, "classification_counts": bad_cls})
+
+    # 2. Qualifying + non-qualifying population mismatch.
+    bad_qual = dc_replace(report.coverage.diagnostic_counts, matchups_without_qualifying_forecast=1)
+    with pytest.raises(CorruptLedgerError, match="Qualifying population reconciliation"):
+        pe_mod._validate_report_reconciliation(**{**base_kwargs, "diagnostic_counts": bad_qual})
+
+    # 3. Outcome distribution mismatch.
+    bad_outcome = dc_replace(report.coverage.diagnostic_counts, all_cancelled_outcomes=1)
+    with pytest.raises(CorruptLedgerError, match="Outcome distribution reconciliation"):
+        pe_mod._validate_report_reconciliation(**{**base_kwargs, "diagnostic_counts": bad_outcome})
+
+    # 4. Diagnostic vs classification matchup total mismatch.
+    bad_diag_total = dc_replace(report.coverage.diagnostic_counts, total_unique_matchups=0)
+    with pytest.raises(CorruptLedgerError, match="Report matchup reconciliation"):
+        pe_mod._validate_report_reconciliation(**{**base_kwargs, "diagnostic_counts": bad_diag_total})
+
+
+def test_fix2_reproduced_orientation_invariance_tolerated_residual_and_catastrophic_cancellation(tmp_path: Path):
+    """FIX 2: Both independently reproduced orientation cases produce bit-for-bit identical scores."""
+    ev = EventRef("UFC Fix2 Repro", "2026-12-20", None, "wikipedia:UFC_Fix2_Repro")
+
+    # Reproduction 1: prob_a = 1.0, prob_b = 5e-10 (tolerated residual <= 1e-9), fighter_2 wins.
+    l1, c1, p1 = _new_ledger(tmp_path, "fix2_case1.sqlite3")
+    rev1 = l1.record_forecast(_make_sub(event=ev, fa_id="fighter_1", fb_id="fighter_2", prob_a=1.0, prob_b=5e-10)).record
+    c1.advance(hours=1)
+    rev2 = l1.record_forecast(_make_sub(event=ev, fa_id="fighter_2", fb_id="fighter_1", prob_a=5e-10, prob_b=1.0)).record
+    assert rev1.matchup_id == rev2.matchup_id
+    c1.set(datetime(2026, 12, 21, 6, 0, 0, tzinfo=timezone.utc))
+    l1.record_outcome(
+        OutcomeSubmission(rev1.matchup_id, OutcomeStatus.WIN, "ufcstats:f2_c1", winner_fighter_id="fighter_2", outcome_method="SUB")
+    )
+
+    rep_first = evaluate_prospective_ledger(p1, EvaluationConfig(policy=ForecastSelectionPolicy.FIRST_ELIGIBLE))
+    rep_latest = evaluate_prospective_ledger(p1, EvaluationConfig(policy=ForecastSelectionPolicy.LATEST_ELIGIBLE))
+    _assert_reconciled(rep_first)
+    _assert_reconciled(rep_latest)
+
+    expected_ll_1 = -math.log(5e-10)
+    expected_brier_1 = (1.0 - 5e-10) ** 2
+    wm_f1 = rep_first.primary_benchmark.winner_metrics
+    wm_l1 = rep_latest.primary_benchmark.winner_metrics
+    assert wm_f1.log_loss == expected_ll_1
+    assert wm_l1.log_loss == expected_ll_1
+    assert wm_f1.log_loss == wm_l1.log_loss
+    assert wm_f1.brier_score == expected_brier_1
+    assert wm_l1.brier_score == expected_brier_1
+    assert wm_f1.brier_score == wm_l1.brier_score
+    assert wm_f1.brier_skill_score == wm_l1.brier_skill_score
+    assert wm_f1.directional_accuracy == wm_l1.directional_accuracy == 0.0
+    assert wm_f1.mean_predicted_favorite_confidence == wm_l1.mean_predicted_favorite_confidence == 1.0
+    assert rep_first.matchups[0].log_loss_contribution == wm_f1.log_loss
+    assert rep_latest.matchups[0].log_loss_contribution == wm_l1.log_loss
+    assert rep_first.matchups[0].brier_contribution == wm_f1.brier_score
+    assert rep_latest.matchups[0].brier_contribution == wm_l1.brier_score
+    # Stored probabilities must NOT be rounded, renormalized, or altered.
+    assert rep_first.matchups[0].selected_forecast.prob_a == 1.0
+    assert rep_first.matchups[0].selected_forecast.prob_b == 5e-10
+    assert rep_latest.matchups[0].selected_forecast.prob_a == 5e-10
+    assert rep_latest.matchups[0].selected_forecast.prob_b == 1.0
+    assert rep_first.matchups[0].selected_forecast.probability_for("fighter_2") == 5e-10
+    assert rep_latest.matchups[0].selected_forecast.probability_for("fighter_2") == 5e-10
+    assert rep_first.matchups[0].selected_forecast.probability_for_side("B") == 5e-10
+    assert rep_latest.matchups[0].selected_forecast.probability_for_side("A") == 5e-10
+
+    # Reproduction 2: p_high = 1.0 - 1.5e-15, p_low = 1.5e-15 (catastrophic cancellation in 1.0 - p_high).
+    p_high = 1.0 - 1.5e-15
+    p_low = 1.5e-15
+    l2, c2, p2 = _new_ledger(tmp_path, "fix2_case2.sqlite3")
+    g1 = l2.record_forecast(_make_sub(event=ev, fa_id="fighter_1", fb_id="fighter_2", prob_a=p_high, prob_b=p_low)).record
+    c2.advance(hours=1)
+    g2 = l2.record_forecast(_make_sub(event=ev, fa_id="fighter_2", fb_id="fighter_1", prob_a=p_low, prob_b=p_high)).record
+    assert g1.matchup_id == g2.matchup_id
+    c2.set(datetime(2026, 12, 21, 6, 0, 0, tzinfo=timezone.utc))
+    l2.record_outcome(
+        OutcomeSubmission(g1.matchup_id, OutcomeStatus.WIN, "ufcstats:f2_c2", winner_fighter_id="fighter_2", outcome_method="KO/TKO")
+    )
+
+    rep_b1 = evaluate_prospective_ledger(p2, EvaluationConfig(policy=ForecastSelectionPolicy.FIRST_ELIGIBLE))
+    rep_b2 = evaluate_prospective_ledger(p2, EvaluationConfig(policy=ForecastSelectionPolicy.LATEST_ELIGIBLE))
+    _assert_reconciled(rep_b1)
+    _assert_reconciled(rep_b2)
+
+    expected_ll_2 = -math.log(p_low)
+    expected_brier_2 = (1.0 - p_low) ** 2
+    wm_b1 = rep_b1.primary_benchmark.winner_metrics
+    wm_b2 = rep_b2.primary_benchmark.winner_metrics
+    assert wm_b1.log_loss == expected_ll_2
+    assert wm_b2.log_loss == expected_ll_2
+    assert wm_b1.log_loss == wm_b2.log_loss
+    assert wm_b1.brier_score == expected_brier_2
+    assert wm_b2.brier_score == expected_brier_2
+    assert wm_b1.brier_score == wm_b2.brier_score
+    assert rep_b1.matchups[0].log_loss_contribution == rep_b2.matchups[0].log_loss_contribution == expected_ll_2
+    assert rep_b1.matchups[0].brier_contribution == rep_b2.matchups[0].brier_contribution == expected_brier_2
+
+
+def test_fix2_bit_exact_orientation_invariance_across_full_probability_spectrum(tmp_path: Path):
+    """Ordinary, exact 0/1, tiny nonzero, and tolerated residual pairs are bit-for-bit identical under reversal."""
+    # Direct aggregate & per-observation orientation invariance checks.
+    pairs_and_winners = [
+        # (p_fighter_1, p_fighter_2, fighter_1_won)
+        (0.78, 0.22, True),
+        (0.78, 0.22, False),
+        (0.7312345678912345, 0.2687654321087655, False),
+        (1.0, 0.0, True),
+        (1.0, 0.0, False),
+        (0.0, 1.0, True),
+        (0.0, 1.0, False),
+        (1.0, 5e-10, False),
+        (1.0, 5e-10, True),
+        (1.0 - 1.5e-15, 1.5e-15, False),
+        (1.0 - 1.5e-15, 1.5e-15, True),
+        (1.0, 1e-18, False),       # tiny nonzero below LOG_LOSS_CLIP_EPS -> clipped in log loss, unclipped in Brier
+        (1.0 - 1e-12, 1e-12, False),  # tiny nonzero above LOG_LOSS_CLIP_EPS
+        (0.6 + 4e-10, 0.4 + 4e-10, False),  # positive tolerated residual (+8e-10 <= 1e-9)
+        (0.6 - 4e-10, 0.4 - 4e-10, True),   # negative tolerated residual (-8e-10 <= 1e-9)
+        (0.5, 0.5, True),          # exact 50/50 tie
+    ]
+
+    forward_obs = [(p1, p2, 1 if f1_won else 0) for p1, p2, f1_won in pairs_and_winners]
+    reversed_obs = [(p2, p1, 0 if f1_won else 1) for p1, p2, f1_won in pairs_and_winners]
+
+    wm_fwd = compute_winner_metrics(forward_obs)
+    wm_rev = compute_winner_metrics(reversed_obs)
+    assert wm_fwd == wm_rev
+
+    cal_fwd = compute_favorite_calibration(forward_obs)
+    cal_rev = compute_favorite_calibration(reversed_obs)
+    assert cal_fwd == cal_rev
+
+    # Verify tiny nonzero below clip eps: Brier is NEVER clipped, log loss clips at LOG_LOSS_CLIP_EPS.
+    wm_tiny_fwd = compute_winner_metrics([(1.0, 1e-18, 0)])
+    wm_tiny_rev = compute_winner_metrics([(1e-18, 1.0, 1)])
+    assert wm_tiny_fwd == wm_tiny_rev
+    assert wm_tiny_fwd.log_loss == -math.log(LOG_LOSS_CLIP_EPS)
+    assert wm_tiny_fwd.brier_score == (1.0 - 1e-18) ** 2
+
+    # Verify probabilities outside PROBABILITY_TOLERANCE are still rejected!
+    for bad_pair in ((0.6, 0.4 + 2e-9, 1), (0.6, 0.4 - 2e-9, 0), (1.0, 2e-9, 0)):
+        with pytest.raises(EvaluationValidationError):
+            compute_winner_metrics([bad_pair])
+
+    # End-to-end ledger comparison: full multi-matchup card in forward vs reversed fighter orientations.
+    ev = EventRef("UFC Full Reversal", "2026-12-20", None, "wikipedia:UFC_Full_Reversal")
+    l_fwd, c_fwd, p_fwd = _new_ledger(tmp_path, "full_rev_fwd.sqlite3")
+    l_rev, c_rev, p_rev = _new_ledger(tmp_path, "full_rev_rev.sqlite3")
+    for idx, (p1, p2, f1_won) in enumerate(pairs_and_winners, start=1):
+        fa = f"fa_{idx:02d}"
+        fb = f"fb_{idx:02d}"
+        winner_id = fa if f1_won else fb
+        r_f = l_fwd.record_forecast(_make_sub(event=ev, fa_id=fa, fb_id=fb, prob_a=p1, prob_b=p2)).record
+        r_r = l_rev.record_forecast(_make_sub(event=ev, fa_id=fb, fb_id=fa, prob_a=p2, prob_b=p1)).record
+        assert r_f.matchup_id == r_r.matchup_id
+        c_fwd.set(datetime(2026, 12, 21, 6, idx, 0, tzinfo=timezone.utc))
+        c_rev.set(datetime(2026, 12, 21, 6, idx, 0, tzinfo=timezone.utc))
+        l_fwd.record_outcome(OutcomeSubmission(r_f.matchup_id, OutcomeStatus.WIN, f"ufcstats:f{idx}", winner_fighter_id=winner_id, outcome_method="DEC"))
+        l_rev.record_outcome(OutcomeSubmission(r_r.matchup_id, OutcomeStatus.WIN, f"ufcstats:f{idx}", winner_fighter_id=winner_id, outcome_method="DEC"))
+        c_fwd.set(datetime(2026, 12, 16, 12, idx, 0, tzinfo=timezone.utc))
+        c_rev.set(datetime(2026, 12, 16, 12, idx, 0, tzinfo=timezone.utc))
+
+    rep_fwd = evaluate_prospective_ledger(p_fwd)
+    rep_rev = evaluate_prospective_ledger(p_rev)
+    _assert_reconciled(rep_fwd)
+    _assert_reconciled(rep_rev)
+
+    assert rep_fwd.primary_benchmark.winner_metrics == rep_rev.primary_benchmark.winner_metrics
+    assert rep_fwd.primary_benchmark.calibration == rep_rev.primary_benchmark.calibration
+    for mf, mr in zip(rep_fwd.matchups, rep_rev.matchups):
+        assert mf.matchup_id == mr.matchup_id
+        assert mf.brier_contribution == mr.brier_contribution
+        assert mf.log_loss_contribution == mr.log_loss_contribution
+        assert mf.favorite_probability == mr.favorite_probability
+        assert mf.is_directional_tie == mr.is_directional_tie
+        assert mf.is_directional_correct == mr.is_directional_correct
+
+
+def test_fix3_malformed_schema_meta_raises_typed_schema_version_error_without_mutation(tmp_path: Path):
+    """FIX 3: Non-numeric, fractional, missing, or malformed schema_meta raises SchemaVersionError (never ValueError/truncation)."""
+    from src.forecast_ledger import LedgerError
+
+    def _make_v2_delete_mode(name: str) -> Path:
+        _, _, p = _new_ledger(tmp_path, name)
+        c = sqlite3.connect(p)
+        c.execute("PRAGMA journal_mode = DELETE")
+        c.commit()
+        c.close()
+        return p
+
+    # 1. Independently reproduced case: schema_version = 'bad' (TEXT).
+    p_bad = _make_v2_delete_mode("schema_bad_text.sqlite3")
+    c = sqlite3.connect(p_bad)
+    c.execute("UPDATE schema_meta SET schema_version = 'bad' WHERE id = 1")
+    c.commit()
+    c.close()
+    before_bad = p_bad.read_bytes()
+    with pytest.raises(SchemaVersionError, match="schema_version|malformed|integer") as exc_bad:
+        evaluate_prospective_ledger(p_bad)
+    assert isinstance(exc_bad.value, LedgerError)
+    assert not isinstance(exc_bad.value, UnsupportedSchemaVersionError)
+    assert p_bad.read_bytes() == before_bad
+
+    # 2. Fractional schema version: 2.5 (REAL) must NOT silently truncate to 2!
+    p_frac = _make_v2_delete_mode("schema_frac_real.sqlite3")
+    c = sqlite3.connect(p_frac)
+    c.execute("UPDATE schema_meta SET schema_version = 2.5 WHERE id = 1")
+    c.commit()
+    c.close()
+    before_frac = p_frac.read_bytes()
+    with pytest.raises(SchemaVersionError, match="schema_version|malformed|integer"):
+        evaluate_prospective_ledger(p_frac)
+    assert p_frac.read_bytes() == before_frac
+
+    # 3. Fractional string schema version ('2.5') and numeric string ('2') in TEXT column, and REAL 2.0 in REAL column.
+    for case_name, col_type, val in (
+        ("schema_frac_str.sqlite3", "TEXT", "2.5"),
+        ("schema_int_str.sqlite3", "TEXT", "2"),
+        ("schema_real_2_0.sqlite3", "REAL", 2.0),
+        ("schema_null.sqlite3", "INTEGER", None),
+        ("schema_blob.sqlite3", "BLOB", b"2"),
+    ):
+        p_case = tmp_path / case_name
+        c = sqlite3.connect(p_case)
+        c.execute(f"CREATE TABLE schema_meta (id INTEGER PRIMARY KEY, schema_version {col_type})")
+        c.execute("INSERT INTO schema_meta (id, schema_version) VALUES (1, ?)", (val,))
+        c.commit()
+        c.close()
+        before = p_case.read_bytes()
+        with pytest.raises(SchemaVersionError, match="schema_version|malformed|integer"):
+            evaluate_prospective_ledger(p_case)
+        assert p_case.read_bytes() == before
+
+    # 4. Missing metadata rows (0 rows) and duplicate metadata rows (2 rows).
+    p_zero = _make_v2_delete_mode("schema_zero_rows.sqlite3")
+    c = sqlite3.connect(p_zero)
+    c.execute("DELETE FROM schema_meta")
+    c.commit()
+    c.close()
+    before_zero = p_zero.read_bytes()
+    with pytest.raises(SchemaVersionError, match="row count"):
+        evaluate_prospective_ledger(p_zero)
+    assert p_zero.read_bytes() == before_zero
+
+    p_two = tmp_path / "schema_two_rows.sqlite3"
+    c = sqlite3.connect(p_two)
+    c.execute("CREATE TABLE schema_meta (id INTEGER PRIMARY KEY, schema_version INTEGER)")
+    c.execute("INSERT INTO schema_meta VALUES (1, 2), (2, 2)")
+    c.commit()
+    c.close()
+    with pytest.raises(SchemaVersionError, match="row count"):
+        evaluate_prospective_ledger(p_two)
+
+    # 5. Malformed schema_meta table missing schema_version column.
+    p_nocol = tmp_path / "schema_no_col.sqlite3"
+    c = sqlite3.connect(p_nocol)
+    c.execute("CREATE TABLE schema_meta (id INTEGER PRIMARY KEY)")
+    c.execute("INSERT INTO schema_meta VALUES (1)")
+    c.commit()
+    c.close()
+    before_nocol = p_nocol.read_bytes()
+    with pytest.raises(SchemaVersionError, match="schema_version"):
+        evaluate_prospective_ledger(p_nocol)
+    assert p_nocol.read_bytes() == before_nocol
+
+    # 6. Unsupported newer schema via schema_meta (with user_version=0) still raises UnsupportedSchemaVersionError.
+    p_v3_meta = _make_v2_delete_mode("schema_v3_meta.sqlite3")
+    c = sqlite3.connect(p_v3_meta)
+    c.execute("PRAGMA user_version = 0")
+    c.execute("UPDATE schema_meta SET schema_version = 3 WHERE id = 1")
+    c.commit()
+    c.close()
+    before_v3 = p_v3_meta.read_bytes()
+    with pytest.raises(UnsupportedSchemaVersionError):
+        evaluate_prospective_ledger(p_v3_meta)
+    assert p_v3_meta.read_bytes() == before_v3
+
+    # 7. Existing valid schema v2 continues to succeed.
+    p_valid = _make_v2_delete_mode("schema_valid_v2.sqlite3")
+    rep_valid = evaluate_prospective_ledger(p_valid)
+    assert rep_valid.schema_version == SCHEMA_VERSION
+    _assert_reconciled(rep_valid)
+
+
+def test_fix3_nearby_malformed_row_integer_fields_excluded_without_unhandled_value_error(tmp_path: Path):
+    """Nearby row integer/boolean parsing rejects malformed values cleanly as EXCLUDED_INVALID_RECORD."""
+    # Construct a synthetic v2 ledger whose forecasts/outcomes contain non-integral values
+    # in scheduled_rounds, is_title, or end_round (simulating bypassed CHECK constraints).
+    ledger, clock, db_path = _new_ledger(tmp_path, "nearby_parse.sqlite3")
+    ev = EventRef("UFC Nearby Parse", "2026-12-20", None, "wikipedia:UFC_Nearby_Parse")
+    r_ok = ledger.record_forecast(_make_sub(event=ev, fa_id="f_1", fb_id="f_2", prob_a=0.7)).record
+    r_bad_fc = ledger.record_forecast(_make_sub(event=ev, fa_id="f_3", fb_id="f_4", prob_a=0.7)).record
+    r_bad_oc = ledger.record_forecast(_make_sub(event=ev, fa_id="f_5", fb_id="f_6", prob_a=0.7)).record
+    clock.set(datetime(2026, 12, 21, 6, 0, 0, tzinfo=timezone.utc))
+    for rec in (r_ok, r_bad_fc, r_bad_oc):
+        ledger.record_outcome(
+            OutcomeSubmission(rec.matchup_id, OutcomeStatus.WIN, "ufcstats:np", winner_fighter_id=rec.fighter_a_id, outcome_method="KO/TKO", end_round=1)
+        )
+
+    # Rebuild tables without CHECK constraints (keeping all FKs and triggers intact) to inject non-integer strings/floats.
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA foreign_keys = OFF")
+    trigs = conn.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'").fetchall()
+    for tname, _ in trigs:
+        conn.execute(f"DROP TRIGGER {tname}")
+
+    conn.execute("ALTER TABLE forecasts RENAME TO forecasts_old")
+    fc_cols = [row[1] for row in conn.execute("PRAGMA table_info(forecasts_old)").fetchall()]
+    fc_col_defs = []
+    for col in fc_cols:
+        if col == "forecast_id":
+            fc_col_defs.append("forecast_id TEXT PRIMARY KEY")
+        elif col == "event_id":
+            fc_col_defs.append("event_id TEXT REFERENCES events(event_id)")
+        elif col == "matchup_id":
+            fc_col_defs.append("matchup_id TEXT REFERENCES matchups(matchup_id)")
+        elif col == "supersedes_forecast_id":
+            fc_col_defs.append("supersedes_forecast_id TEXT REFERENCES forecasts(forecast_id)")
+        else:
+            fc_col_defs.append(col)
+    conn.execute(f"CREATE TABLE forecasts ({', '.join(fc_col_defs)})")
+    conn.execute("INSERT INTO forecasts SELECT * FROM forecasts_old")
+    conn.execute("DROP TABLE forecasts_old")
+
+    conn.execute("ALTER TABLE outcomes RENAME TO outcomes_old")
+    oc_cols = [row[1] for row in conn.execute("PRAGMA table_info(outcomes_old)").fetchall()]
+    oc_col_defs = []
+    for col in oc_cols:
+        if col == "outcome_id":
+            oc_col_defs.append("outcome_id TEXT PRIMARY KEY")
+        elif col == "matchup_id":
+            oc_col_defs.append("matchup_id TEXT REFERENCES matchups(matchup_id)")
+        elif col == "replacement_matchup_id":
+            oc_col_defs.append("replacement_matchup_id TEXT REFERENCES matchups(matchup_id)")
+        elif col == "supersedes_outcome_id":
+            oc_col_defs.append("supersedes_outcome_id TEXT REFERENCES outcomes(outcome_id)")
+        else:
+            oc_col_defs.append(col)
+    conn.execute(f"CREATE TABLE outcomes ({', '.join(oc_col_defs)})")
+    conn.execute("INSERT INTO outcomes SELECT * FROM outcomes_old")
+    conn.execute("DROP TABLE outcomes_old")
+
+    conn.execute("UPDATE forecasts SET scheduled_rounds = 'bad', is_title = 'nope' WHERE forecast_id = ?", (r_bad_fc.forecast_id,))
+    conn.execute("UPDATE outcomes SET end_round = 'bad_round' WHERE matchup_id = ?", (r_bad_oc.matchup_id,))
+    for _, tsql in trigs:
+        conn.execute(tsql)
+    conn.commit()
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    conn.close()
+
+    report = evaluate_prospective_ledger(db_path)
+    _assert_reconciled(report)
+    by_mu = {m.matchup_id: m for m in report.matchups}
+    assert by_mu[r_ok.matchup_id].classification is EvaluationClassification.EVALUATED
+    assert by_mu[r_bad_fc.matchup_id].classification is EvaluationClassification.EXCLUDED_INVALID_RECORD
+    assert by_mu[r_bad_oc.matchup_id].classification is EvaluationClassification.EXCLUDED_INVALID_RECORD

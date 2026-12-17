@@ -100,8 +100,11 @@ A forecast revision qualifies for selection **only** when **all** of the followi
 - **Orientation invariance:** Stable winner identity is resolved via the existing
   `OutcomeRecord.winner_side_for(selected_forecast)` contract. Reversed corner orientations
   (`original_orientation = 'reversed'`) map cleanly to `'A'` or `'B'` relative to the
-  selected forecast's stored `fighter_a_id` / `fighter_b_id` and produce identical Brier,
-  log loss, favorite confidence, and calibration assignments as canonical orientation.
+  selected forecast's stored `fighter_a_id` / `fighter_b_id`. Paired scoring reads the
+  actual winner's probability directly from the recorded corner (`prob_a` when Fighter A wins,
+  `prob_b` when Fighter B wins) rather than reconstructing `1.0 - prob_a`, producing
+  bit-for-bit identical Brier score, log loss, favorite confidence, and calibration
+  assignments as canonical orientation—even near 0/1 or with tolerated complementary residuals.
 - **Opponent replacements:** Each replacement bout is a distinct `matchup_id`. An original
   bout settled as `opponent_replaced` is excluded (`excluded_opponent_replaced`), and the
   replacement bout is evaluated independently using only its own qualifying forecast and
@@ -189,9 +192,20 @@ Every unique matchup in `matchups` is assigned exactly one `EvaluationClassifica
    - `accuracy_denominator + directional_tie_count == observation_count`
    - `correct_method_count + incorrect_method_count == method_accuracy_denominator`
    - `method_accuracy_denominator + method_tie_count == method_observation_count`
+6. **Runtime structural integrity and snapshot population reconciliation:**
+   - All reconciliation invariants above—plus equality between database matchup counts,
+     snapshot matchup row counts, classification totals, diagnostic totals, and summed
+     per-matchup forecast/outcome revision counts against ledger-wide table totals—are
+     enforced unconditionally at runtime (never relying on Python `assert` statements, which
+     are stripped under `python -O`).
+   - Any violation fails closed with `CorruptLedgerError`.
 
-Problematic or inconsistent records are never silently dropped or replaced with fabricated
-probabilities.
+Problematic or inconsistent row-level metadata (where ledger foreign-key relationships remain
+structurally valid) is explicitly classified as `excluded_invalid_record` or
+`invalid_method_probabilities` and never silently dropped or replaced with fabricated
+probabilities. Structural relational corruption (orphaned forecasts/outcomes, missing parent
+events, broken revision chains, invalid replacement links, or snapshot count mismatches) fails
+closed with `CorruptLedgerError`.
 
 ---
 
@@ -202,25 +216,52 @@ before aggregation. When an applicable denominator is zero, the corresponding me
 returned explicitly as `None` (never misleading `0.0`).
 
 ### Binary Winner Probability Metrics (`WinnerMetrics`)
-For each evaluated matchup $i \in \{1, \dots, N\}$, let $p_i = \text{prob\_a}$ and
-$y_i = 1$ if Fighter A won (`winner_side == 'A'`), else $y_i = 0$ (`winner_side == 'B'`):
+For each evaluated matchup $i \in \{1, \dots, N\}$ with recorded paired probabilities
+$(p_{i,A}, p_{i,B})$ validated within `PROBABILITY_TOLERANCE = 1e-9`
+($|(p_{i,A} + p_{i,B}) - 1| \le 10^{-9}$) and stable winner side resolved via
+`OutcomeRecord.winner_side_for(selected_forecast)`, let the recorded winner probability be:
+$$p_{i,\text{win}} = \begin{cases} p_{i,A} & \text{if Fighter A won (`winner\_side == 'A'`, } y_i = 1\text{)}, \\ p_{i,B} & \text{if Fighter B won (`winner\_side == 'B'`, } y_i = 0\text{)}. \end{cases}$$
 
 1. **Binary Brier score** (single contribution per matchup; **not** doubled two-class):
-   $$\text{Brier} = \frac{1}{N} \sum_{i=1}^{N} (p_i - y_i)^2$$
+   $$\text{Brier} = \frac{1}{N} \sum_{i=1}^{N} (1 - p_{i,\text{win}})^2$$
    Never clipped; exact 0 and 1 probabilities are scored directly.
 
 2. **Binary logarithmic loss** (natural logarithm):
-   $$\text{LogLoss} = -\frac{1}{N} \sum_{i=1}^{N} \left[ y_i \ln(p_i) + (1 - y_i) \ln(1 - p_i) \right] = -\frac{1}{N} \sum_{i=1}^{N} \ln\!\left(\max(p_{i,\text{true}}, \epsilon)\right)$$
-   where $p_{i,\text{true}} = p_i$ if $y_i = 1$ else $1 - p_i$, and $\epsilon = \text{LOG\_LOSS\_CLIP\_EPS} = 10^{-15}$.
+   $$\text{LogLoss} = -\frac{1}{N} \sum_{i=1}^{N} \ln\!\left(\max(p_{i,\text{win}}, \epsilon)\right)$$
+   where $\epsilon = \text{LOG\_LOSS\_CLIP\_EPS} = 10^{-15}$.
 
-3. **Probability clipping policy:**
+3. **Why winner-oriented paired scoring is used:**
+   - **Exact mathematical equivalence for complementary distributions:** Whenever
+     $p_{i,A} + p_{i,B} = 1$, if $y_i = 1$ then $(1 - p_{i,\text{win}})^2 = (1 - p_{i,A})^2 = (p_{i,A} - 1)^2$
+     and $-\ln(p_{i,\text{win}}) = -\ln(p_{i,A})$; if $y_i = 0$ then
+     $p_{i,\text{win}} = p_{i,B} = 1 - p_{i,A}$, so
+     $(1 - p_{i,\text{win}})^2 = p_{i,A}^2 = (p_{i,A} - 0)^2$ and
+     $-\ln(p_{i,\text{win}}) = -\ln(1 - p_{i,A})$.
+   - **Numerical stability and bit-for-bit orientation invariance:** Reconstructing Fighter B's
+     probability as $1 - p_{i,A}$ loses information in two important cases:
+     1. *Tolerated complementary residuals:* The ledger accepts pairs satisfying
+        $|(p_A + p_B) - 1| \le 10^{-9}$ (for example, $p_A = 1.0, p_B = 5\times 10^{-10}$).
+        Reconstructing $1 - p_A = 0.0$ discards $p_B$ and triggers clipping at $10^{-15}$
+        ($\approx 34.54$), whereas reversing corners evaluates $-\ln(5\times 10^{-10}) \approx 21.42$.
+     2. *IEEE-754 cancellation near 1.0:* For extreme complements such as
+        $p_{\text{high}} = 1 - 1.5\times 10^{-15}$ and $p_{\text{low}} = 1.5\times 10^{-15}$,
+        floating-point spacing near $1.0$ ($\approx 1.11\times 10^{-16}$) causes
+        $1.0 - p_{\text{high}} \ne p_{\text{low}}$, making log loss depend on corner order.
+     Reading $p_{i,\text{win}}$ directly from the recorded winning corner without rounding,
+     renormalizing, or altering stored forecasts guarantees identical per-observation and
+     aggregate Brier score and log loss under fighter reversal.
+   - Public single-probability helper functions (`binary_brier_contribution(prob_a, y_a)` and
+     `binary_log_loss_contribution(prob_a, y_a, eps=...)`) remain available with their standard
+     single-probability contracts.
+
+4. **Probability clipping policy:**
    - Applied **only** inside log loss (never to Brier score, calibration, or stored values).
-   - Clamps $p_{\text{true}}$ from below at $\epsilon = 10^{-15}$ so exact certainty errors
-     ($p_{\text{true}} = 0$) evaluate finitely to $-\ln(10^{-15}) \approx 34.5388$ while exact
-     certainty hits ($p_{\text{true}} = 1$) evaluate to $-\ln(1.0) = 0.0$ with bit-for-bit
+   - Clamps $p_{\text{win}}$ from below at $\epsilon = 10^{-15}$ so exact certainty errors
+     ($p_{\text{win}} = 0$) evaluate finitely to $-\ln(10^{-15}) \approx 34.5388$ while exact
+     certainty hits ($p_{\text{win}} = 1$) evaluate to $-\ln(1.0) = 0.0$ with bit-for-bit
      fighter reversal symmetry.
 
-4. **Directional winner accuracy and exact 50/50 ties:**
+5. **Directional winner accuracy and exact 50/50 ties:**
    - When `prob_a > prob_b`, predicted winner is Fighter A (favorite confidence `prob_a`).
    - When `prob_b > prob_a`, predicted winner is Fighter B (favorite confidence `prob_b`).
    - When `prob_a == prob_b` (exact 50/50 tie), no favorite exists: the observation is
@@ -229,16 +270,16 @@ $y_i = 1$ if Fighter A won (`winner_side == 'A'`), else $y_i = 0$ (`winner_side 
      `directional_tie_count`, and **retained** in Brier score, Brier skill score, and log loss.
    - $\text{DirectionalAccuracy} = \frac{\text{correct\_directional\_count}}{\text{accuracy\_denominator}}$ (`None` when `accuracy_denominator == 0`).
 
-5. **Mean predicted favorite confidence:**
+6. **Mean predicted favorite confidence:**
    Mean of $\max(\text{prob\_a}, \text{prob\_b})$ across directional (non-tie) observations
    (denominator = `accuracy_denominator`, matching favorite calibration bins; `None` when 0).
 
-6. **Neutral reference baselines (`NeutralWinnerBaselines`):**
+7. **Neutral reference baselines (`NeutralWinnerBaselines`):**
    - Neutral Brier baseline: $0.25$
    - Neutral log loss baseline: $\ln(2) \approx 0.6931471805599453$
    - Random directional accuracy expectation: $0.5$
 
-7. **Brier skill score (BSS):**
+8. **Brier skill score (BSS):**
    $$\text{BSS} = 1 - \frac{\text{Brier}}{0.25}$$
    Negative values are explicitly allowed and indicate worse-than-neutral probabilistic error.
 
@@ -316,16 +357,38 @@ non-tie predictions), which is explicitly distinct from Fighter-A orientation ca
 
 ## 11. Read-Only Operational Guarantees and Known Limitations
 
-### Read-Only and Concurrency Guarantees
+### Read-Only, Structural Integrity, and Concurrency Guarantees
 - Opens existing SQLite files strictly via `file:<path>?mode=ro` with `PRAGMA query_only = ON`.
 - Never creates missing directories or database files, never initializes empty files, never
   migrates v1 databases, and never repairs or mutates corrupt/unsupported databases.
-- Executes schema validation, aggregate counts, and per-matchup selection inside a **single**
-  consistent `BEGIN ... ROLLBACK` read snapshot transaction, preventing mixed-state reports
-  under concurrent forecast or outcome writes.
-- Uses constant O(1) SQL statements per report (no N+1 per-matchup queries) and skips
-  loading full `model_artifact_manifest_json`, `round_probs_json`, joint/conditional columns,
-  and superseded revisions.
+- Executes schema metadata validation, relational foreign-key validation
+  (`PRAGMA foreign_key_check` with bounded O(1) violation sampling), global table count queries,
+  and non-dropping per-matchup selection (`LEFT JOIN events`, `ROW_NUMBER()` selection) inside
+  a **single** consistent `BEGIN ... ROLLBACK` read snapshot transaction, preventing mixed-state
+  reports under concurrent forecast or outcome writes.
+- Enforces full runtime reconciliation between database table counts, snapshot rows,
+  classification counts, diagnostic populations, outcome distributions, forecast/outcome
+  revision totals, and cohort summaries without relying on Python `assert` statements.
+- Uses constant O(1) SQL statements per report (9 traced statements inside the snapshot
+  transaction, independent of matchup population—no N+1 per-matchup queries) and skips loading
+  full `model_artifact_manifest_json`, `round_probs_json`, joint/conditional columns, and
+  superseded revisions.
+
+### Typed Error Guarantees
+All operational, schema, validation, and integrity failures raise typed domain exceptions
+inheriting from `LedgerError` (never raw `ValueError` or `TypeError` from unvalidated metadata):
+- `LedgerNotInitializedError`: Database file does not exist or is an uninitialized empty file.
+- `UnsupportedSchemaVersionError` (subclass of `SchemaVersionError`): Valid integer schema
+  version newer than supported schema v2 (`> 2`).
+- `SchemaVersionError`: Missing, malformed, non-integral, or fractional `schema_meta.schema_version`
+  or `PRAGMA user_version` (e.g., `'bad'`, `2.5`, `NULL`, `BLOB`, missing `schema_version`
+  column, invalid row count), mismatched versions, unsupported older/v1 schema versions, or
+  missing required tables/triggers. Fractional versions are never silently truncated.
+- `CorruptLedgerError` (subclass of `EvaluationError`): Unreadable/non-SQLite files, SQLite
+  foreign-key integrity violations (with bounded violation details), or snapshot/report
+  population reconciliation failures.
+- `EvaluationValidationError` (subclass of `EvaluationError`): Invalid `EvaluationConfig` or
+  direct pure-metric function inputs (including probabilities outside `PROBABILITY_TOLERANCE`).
 
 ### Known Limitations
 - **Local clock trust boundary:** Temporal qualification (`recorded_at_utc < cutoff` and
