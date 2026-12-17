@@ -331,3 +331,121 @@ def test_constant_nonzero_and_directional_subset(tmp_path):
     assert a.improvement == 1 and a.bootstrap.reason is Evidence.DEGENERATE
     assert result.brier_score.events == 3 and result.brier_score.observations == 4
     assert result.brier_score.improvement == pytest.approx((1.5 + .09) / 4)
+
+
+def synchronized_reference(row, **changes):
+    row = change_reference(row, **changes)
+    ref = row.reference.forecast
+    return replace(row, reference=replace(row.reference, selected_id=ref.forecast_id,
+                                          selected_revision=ref.revision_number))
+
+
+def synchronized_outcome(row, **changes):
+    outcome = replace(row.outcome, **changes)
+    return replace(row, outcome=outcome, pair=replace(row.pair, outcome=outcome))
+
+
+@pytest.mark.parametrize("source", ["reference", "candidate", "outcome"])
+def test_snapshot_reused_ids(tmp_path, source):
+    report = read(cards(tmp_path, [[(.8, .7), (.6, .9)]]))
+    first, second = report.matchups
+    if source == "outcome":
+        bad = synchronized_outcome(second, outcome_id=first.outcome.outcome_id)
+    else:
+        bad = synchronized_reference(second, forecast_id=getattr(first, source).selected_id)
+    with pytest.raises(ValueError, match="duplicate"):
+        evaluate(replace(report, matchups=(first, bad)))
+
+
+@pytest.mark.parametrize("revision", [2, True, 1.0, 0, -1])
+def test_snapshot_forecast_revision(settled, revision):
+    row, = settled.matchups
+    assert row.candidate.selected_revision == 2
+    bad = synchronized_reference(row, revision_number=revision)
+    with pytest.raises(ValueError, match="revision"):
+        evaluate(replace(settled, matchups=(bad,)))
+
+
+@pytest.mark.parametrize("changes", [
+    dict(outcome_revision_count=2), dict(revision_number=2), dict(revision_number=True),
+    dict(revision_number=1.0), dict(outcome_revision_count=True), dict(outcome_revision_count=1.0),
+])
+def test_snapshot_outcome_revision(settled, changes):
+    bad = synchronized_outcome(settled.matchups[0], **changes)
+    with pytest.raises(ValueError, match="revision"):
+        evaluate(replace(settled, matchups=(bad,)))
+
+
+@pytest.mark.parametrize("trained", [
+    "2027-01-01T00:00:00Z", "2026-12-16T07:00:00.000001-05:00",
+    "2026-12-20T00:00:00Z", "bad", "2026-12-16T12:00:00",
+])
+def test_snapshot_invalid_training(settled, trained):
+    bad = change_reference(settled.matchups[0], model_trained_at_utc=trained)
+    with pytest.raises(ValueError, match="training"):
+        evaluate(replace(settled, matchups=(bad,)))
+
+
+@pytest.mark.parametrize("changes", [
+    dict(recorded_at_utc="2000-01-01T00:00:00Z"),
+    dict(recorded_at_utc="2026-12-22T12:00:00.000001Z"),
+    dict(recorded_at_utc="bad"), dict(first_outcome_recorded_at_utc="bad"),
+    dict(recorded_at_utc="2026-12-16T07:00:00-05:00",
+         first_outcome_recorded_at_utc="2026-12-16T12:00:00Z"),
+])
+def test_snapshot_invalid_outcome_time(settled, changes):
+    bad = synchronized_outcome(settled.matchups[0], **changes)
+    with pytest.raises(ValueError, match="outcome"):
+        evaluate(replace(settled, matchups=(bad,)))
+
+
+@pytest.mark.parametrize("trained", [None, "2026-12-16T07:00:00-05:00"])
+def test_snapshot_equal_instants(settled, trained):
+    row = change_reference(settled.matchups[0], model_trained_at_utc=trained)
+    row = synchronized_outcome(row, recorded_at_utc="2026-12-22T13:00:00+01:00")
+    assert evaluate(replace(settled, matchups=(row,))) == evaluate(settled)
+
+
+@pytest.mark.parametrize("first,second", [(A, B), (B, A)])
+def test_snapshot_global_revision_history(tmp_path, first, second):
+    ledger, clock, path = _new_ledger(tmp_path)
+    for model in (first, second, first):
+        rec = put(ledger, model)
+    for i in range(7):
+        put(ledger, "c"*64, prob_a=.1 + .05*i)
+    put(ledger, second, prob_a=.3)
+    put(ledger, first, prob_a=.4)
+    assert_empty(read(path, policy=LATEST))
+    clock.advance(days=6)
+    win(ledger, rec, "f_001")
+    clock.advance(microseconds=1)
+    win(ledger, rec, "f_002", correction_reason="Updated scorecard")
+    for report, expected in [(read(path), {1, 2}), (read(path, policy=LATEST), {11, 12})]:
+        obs, = evaluate(report).observations
+        assert {obs.reference.revision_number, obs.candidate.revision_number} == expected
+        assert obs.outcome_revision == 2 and obs.winner_id == "f_002"
+
+
+def test_snapshot_pair_revision_types(settled):
+    # Dataclass equality alone treats True and 1.0 as equal to revision 1.
+    row, = settled.matchups
+    pair = row.pair
+    for bad in (replace(pair, reference=replace(pair.reference, revision_number=True)),
+                replace(pair, outcome=replace(pair.outcome, revision_number=1.0)),
+                replace(pair, outcome=replace(pair.outcome, outcome_revision_count=True))):
+        with pytest.raises(ValueError, match="revision"):
+            evaluate(replace(settled, matchups=(replace(row, pair=bad),)))
+
+
+def test_snapshot_correction_chronology(tmp_path):
+    ledger, clock, path = _new_ledger(tmp_path)
+    rec = put(ledger, A)
+    put(ledger, B)
+    clock.advance(days=6)
+    win(ledger, rec, "f_001")
+    win(ledger, rec, "f_002", correction_reason="Updated scorecard")
+    report = read(path)
+    assert evaluate(report).observations[0].outcome_revision == 2
+    bad = synchronized_outcome(report.matchups[0], recorded_at_utc="2026-12-22T11:59:59.999999Z")
+    with pytest.raises(ValueError, match="outcome"):
+        evaluate(replace(report, matchups=(bad,)))

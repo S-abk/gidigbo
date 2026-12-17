@@ -136,7 +136,7 @@ class PairedComparisonReport:
 
 
 def _validate_selection(row: MatchupAudit, side: selection.SelectionAudit,
-                        fingerprint: str) -> None:
+                        fingerprint: str, first_outcome: int | None) -> None:
     if not 0 <= side.qualifying <= side.revisions or side.invalid_timestamps:
         raise ValueError("invalid qualifying revision count")
     ref = side.forecast
@@ -145,7 +145,8 @@ def _validate_selection(row: MatchupAudit, side: selection.SelectionAudit,
             raise ValueError("missing selected forecast")
         return
     if (not side.qualifying or side.reasons or not ref.forecast_id
-            or ref.revision_number < 1 or side.selected_id != ref.forecast_id
+            or type(ref.revision_number) is not int or ref.revision_number < 1
+            or type(side.selected_revision) is not int or side.selected_id != ref.forecast_id
             or side.selected_revision != ref.revision_number):
         raise ValueError("selected forecast contradicts revision audit")
     if ref.model_artifact_fingerprint != fingerprint:
@@ -160,14 +161,17 @@ def _validate_selection(row: MatchupAudit, side: selection.SelectionAudit,
     cutoff = evaluation._iso_to_utc_microseconds(ref.eligibility_cutoff_utc)
     if recorded is None or cutoff is None or recorded >= cutoff:
         raise ValueError("invalid recording time or eligibility cutoff")
-    if row.outcome is not None:
-        first = evaluation._iso_to_utc_microseconds(row.outcome.first_outcome_recorded_at_utc)
-        if first is None or recorded >= first:
-            raise ValueError("forecast must precede first outcome")
+    if ref.model_trained_at_utc is not None:
+        trained = evaluation._iso_to_utc_microseconds(ref.model_trained_at_utc)
+        if trained is None or trained > recorded or trained >= cutoff:
+            raise ValueError("invalid model training time relative to recording or cutoff")
+    if first_outcome is not None and recorded >= first_outcome:
+        raise ValueError("forecast must precede first outcome")
     evaluation._validate_binary_probabilities(ref.prob_a, ref.prob_b)
 
 
-def _validate_row(row: MatchupAudit, config: selection.ComparisonConfig) -> None:
+def _validate_row(row: MatchupAudit, config: selection.ComparisonConfig,
+                  forecast_ids: set[str], outcome_ids: set[str]) -> None:
     status = row.disposition
     if not isinstance(status, Disposition):
         raise ValueError("invalid audit disposition")
@@ -181,8 +185,31 @@ def _validate_row(row: MatchupAudit, config: selection.ComparisonConfig) -> None
         if not filtered and not row.reasons:
             raise ValueError("invalid audit record lacks exclusion reason")
         return
-    _validate_selection(row, row.reference, config.reference_fingerprint)
-    _validate_selection(row, row.candidate, config.candidate_fingerprint)
+    first = None
+    outcome = row.outcome
+    if outcome is not None:
+        if not outcome.outcome_id or outcome.outcome_id in outcome_ids:
+            raise ValueError("missing or duplicate outcome ID")
+        outcome_ids.add(outcome.outcome_id)
+        # Outcome counts cover the complete, contiguous history for this matchup.
+        if (type(outcome.revision_number) is not int or outcome.revision_number < 1
+                or type(outcome.outcome_revision_count) is not int
+                or outcome.revision_number != outcome.outcome_revision_count):
+            raise ValueError("latest outcome revision must equal the positive revision count")
+        first = evaluation._iso_to_utc_microseconds(outcome.first_outcome_recorded_at_utc)
+        latest = evaluation._iso_to_utc_microseconds(outcome.recorded_at_utc)
+        if (first is None or latest is None or latest < first
+                or (outcome.revision_number == 1 and latest != first)):
+            raise ValueError("inconsistent first and authoritative outcome timestamps")
+
+    for side, fingerprint in ((row.reference, config.reference_fingerprint),
+                              (row.candidate, config.candidate_fingerprint)):
+        _validate_selection(row, side, fingerprint, first)
+        if side.forecast is not None:
+            if side.forecast.forecast_id in forecast_ids:
+                raise ValueError("duplicate selected forecast ID")
+            forecast_ids.add(side.forecast.forecast_id)
+
     x, y = row.reference.forecast, row.candidate.forecast
     if x is None or y is None:
         expected = Disposition.NEITHER
@@ -194,8 +221,11 @@ def _validate_row(row: MatchupAudit, config: selection.ComparisonConfig) -> None
 
     micros = evaluation._iso_to_utc_microseconds
     gap = abs(micros(x.recorded_at_utc) - micros(y.recorded_at_utc)) / 1_000_000
-    if row.gap_seconds != gap or x.forecast_id == y.forecast_id:
-        raise ValueError("inconsistent recording gap or duplicate forecast ID")
+    if row.gap_seconds != gap:
+        raise ValueError("inconsistent recording gap")
+    # Forecast revisions span all releases, while each side counts one fingerprint.
+    if x.revision_number == y.revision_number:
+        raise ValueError("different releases cannot share a matchup forecast revision")
     if (not selection._compatible_weight_context(x, y) or x.scheduled_rounds != y.scheduled_rounds
             or x.is_title != y.is_title or micros(x.eligibility_cutoff_utc) != micros(y.eligibility_cutoff_utc)):
         expected = Disposition.INCOMPATIBLE_CONTEXT
@@ -217,6 +247,12 @@ def _validate_row(row: MatchupAudit, config: selection.ComparisonConfig) -> None
             or pair.reference != x or pair.candidate != y or pair.outcome != row.outcome
             or pair.gap_seconds != gap):
         raise ValueError("pair references contradict matchup audit")
+    # Equal dataclasses can still substitute booleans or floats for integer revisions.
+    if (type(pair.reference.revision_number) is not int
+            or type(pair.candidate.revision_number) is not int
+            or (pair.outcome is not None and (type(pair.outcome.revision_number) is not int
+                                              or type(pair.outcome.outcome_revision_count) is not int))):
+        raise ValueError("pair revision metadata must use integers")
     if (pair.fighter_ids != tuple(sorted((x.fighter_a_id, x.fighter_b_id)))
             or pair.fighter_ids != tuple(sorted((y.fighter_a_id, y.fighter_b_id)))):
         raise ValueError("inconsistent canonical fighter identities")
@@ -229,8 +265,7 @@ def _validate_row(row: MatchupAudit, config: selection.ComparisonConfig) -> None
             raise ValueError("missing outcome for settled pair")
     else:
         if (not isinstance(outcome.outcome_status, OutcomeStatus)
-                or outcome.outcome_status.value != status.value or not outcome.outcome_id
-                or outcome.revision_number < 1):
+                or outcome.outcome_status.value != status.value):
             raise ValueError("outcome contradicts audit disposition")
         winner = outcome.winner_fighter_id
         if status is Disposition.WIN:
@@ -244,14 +279,15 @@ def _validated_pairs(report: ComparisonReport) -> tuple[PairedForecast, ...]:
     if report.config.reference_fingerprint == report.config.candidate_fingerprint:
         raise ValueError("distinct model fingerprints required")
     seen = set()
+    forecast_ids, outcome_ids = set(), set()
     for row in report.matchups:
         if not row.matchup_id or row.matchup_id in seen:
             raise ValueError("missing or duplicate matchup ID")
         seen.add(row.matchup_id)
         try:
-            _validate_row(row, report.config)
+            _validate_row(row, report.config, forecast_ids, outcome_ids)
         except (ForecastValidationError, evaluation.EvaluationValidationError,
-                AttributeError, TypeError, ValueError) as exc:
+                AttributeError, OverflowError, TypeError, ValueError) as exc:
             raise ValueError(f"Invalid matchup {row.matchup_id}: {exc}") from exc
     pairs = report.competitive_pairs
     if (selection._coverage(report.matchups) != report.coverage
