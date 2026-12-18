@@ -13,6 +13,8 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
+from src.prospective_comparison_ui import clear_comparison_state, render_comparison
+
 from src.prospective_uncertainty import evaluate_uncertainty
 from src.prospective_uncertainty_view import build_uncertainty_view
 from src.forecast_ledger import LedgerError, MatchupCohort
@@ -97,6 +99,7 @@ FORECAST_PERF_SESSION_KEYS: tuple[str, ...] = (
 
 def clear_forecast_performance_session_state(state: Any) -> None:
     """Clear all Forecast Performance dashboard session-state keys safely."""
+    clear_comparison_state(state)
     for key in FORECAST_PERF_SESSION_KEYS:
         state.pop(key, None)
 
@@ -1022,6 +1025,7 @@ def render_forecast_performance_tab(ledger_cfg: LocalLedgerConfig) -> None:
         return
 
     if ledger_cfg.config_error or ledger_cfg.db_path is None:
+        clear_forecast_performance_session_state(st.session_state)
         st.session_state["forecast_perf_state"] = {
             "is_ready": False,
             "state": "config_error",
@@ -1029,6 +1033,13 @@ def render_forecast_performance_tab(ledger_cfg: LocalLedgerConfig) -> None:
             "generated_at_utc": None,
         }
         st.error(ledger_cfg.config_error or "Local forecast ledger path configuration is invalid.")
+        return
+
+    view = st.radio("Performance view", ("Performance overview", "Compare models"),
+                    horizontal=True, key="paired_view", label_visibility="collapsed")
+    if view == "Compare models":
+        st.session_state.pop("forecast_perf_state", None)
+        render_comparison(ledger_cfg.db_path)
         return
 
     # 1. Read active control state (sanitizing static enum values).
