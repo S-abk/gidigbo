@@ -7,6 +7,7 @@ or committed model retraining.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import http.client
 from pathlib import Path
@@ -164,6 +165,12 @@ def _all_text(at: AppTest) -> str:
     return "\n".join(str(p) for p in parts)
 
 
+def _intervals(at):
+    tables = [df.value for df in at.dataframe if "95% event bootstrap CI" in df.value.columns]
+    assert len(tables) == 1
+    return tables[0]
+
+
 def _metric_map(at: AppTest) -> dict[str, str]:
     tab = _perf_tab(at)
     return {m.label: str(m.value) for m in tab.metric}
@@ -298,6 +305,7 @@ def test_ui_forecast_performance_enabled_tab_and_lazy_rendering(
     assert calls["count"] == 1
     assert at.session_state["forecast_perf_state"]["is_ready"] is True
     assert at.session_state["forecast_perf_state"]["empty_state_kind"] == "empty_ledger"
+    assert _intervals(at)["Estimate"].tolist() == ["—"] * 4
 
 
 # ------------------------------------------------------------------ 3. Error states, read-only integrity, no sensitive paths
@@ -321,6 +329,7 @@ def test_ui_forecast_performance_error_states_and_readonly_integrity(
     assert not missing_dir.exists()
     assert at.session_state["forecast_perf_state"]["state"] == "uninitialized"
     assert "secret_missing_parent" not in _all_text(at)
+    assert "Statistical uncertainty" not in _all_text(at)
 
     # C. Schema v1 database: never migrates
     v1_path = tmp_path / "v1_perf.sqlite3"
@@ -556,17 +565,30 @@ def test_ui_forecast_performance_populated_controls_filters_audit_and_zero_metri
     db_bytes_before = db_path.read_bytes()
 
     # Verify single-snapshot evaluation (no per-event/per-chart DB re-evaluations!)
-    eval_calls = {"n": 0}
-    real_eval = prospective_eval_mod.evaluate_prospective_ledger
+    reports = []
+    results = []
+    real_uncertainty = prospective_ui_mod.evaluate_uncertainty
 
     def _counting_eval(*args, **kwargs):
-        eval_calls["n"] += 1
-        return real_eval(*args, **kwargs)
+        report = prospective_eval_mod.evaluate_prospective_ledger(*args, **kwargs)
+        reports.append(report)
+        return report
+
+    def _uncertainty(report, *, cohort, combined):
+        assert reports[-1] is report
+        assert combined == report.config.include_combined_summary
+        assert cohort is (None if combined else report.primary_cohort)
+        result = real_uncertainty(report, cohort=cohort, combined=combined)
+        results.append(result)
+        return result
 
     monkeypatch.setattr(prospective_ui_mod, "evaluate_prospective_ledger", _counting_eval)
+    monkeypatch.setattr(prospective_ui_mod, "evaluate_uncertainty", _uncertainty)
 
     at = launch_perf_app(enable_ledger="1", db_path=db_path, clock=clock)
-    assert eval_calls["n"] == 1
+    assert len(reports) == len(results) == 1
+    assert _intervals(at)["Observations"].tolist() == [3, 4, 4, 4]
+    assert "Intervals cover multiple model releases" in _all_text(at)
     st0 = at.session_state["forecast_perf_state"]
     assert st0["policy"] == ForecastSelectionPolicy.FIRST_ELIGIBLE.value
     assert st0["cohort_mode"] == MatchupCohort.KNOWN_WITH_HISTORY.value
@@ -580,9 +602,9 @@ def test_ui_forecast_performance_populated_controls_filters_audit_and_zero_metri
     assert any("mixed-model" in w.value.lower() for w in _perf_tab(at).warning)
 
     # Switch policy to LATEST_ELIGIBLE: fr1 now picks reversed rev 2 (Beta Prime favored -> Alpha won -> 2/3 directional)
-    eval_calls["n"] = 0
     _select(at, "perf_policy", ForecastSelectionPolicy.LATEST_ELIGIBLE.value)
-    assert eval_calls["n"] == 1
+    assert len(reports) == len(results) == 2
+    assert _intervals(at)["Estimate"][0] == "66.7%"
     assert at.session_state["forecast_perf_state"]["directional_accuracy"] == pytest.approx(2.0 / 3.0)
     _select(at, "perf_audit_matchup", fr1.record.matchup_id)
     assert "reversed corner orientation" in _all_text(at).lower()
@@ -593,10 +615,17 @@ def test_ui_forecast_performance_populated_controls_filters_audit_and_zero_metri
     assert at.session_state["forecast_perf_state"]["evaluated_count"] == 5
     assert any("combined cohorts active" in w.value.lower() for w in _perf_tab(at).warning)
 
+    assert "Intervals pool all cohorts" in _all_text(at)
+    assert _intervals(at)["Observations"].tolist() == [4, 5, 5, 5]
+    _select(at, "perf_cohort", MatchupCohort.UNKNOWN_EXTERNAL.value)
+    assert _intervals(at)["Observations"].tolist() == [1] * 4
+
     # Switch cohort to known_zero_history (empty cohort -> unavailable metrics, distinct from 0.0!)
     _select(at, "perf_cohort", MatchupCohort.KNOWN_ZERO_HISTORY.value)
     assert at.session_state["forecast_perf_state"]["empty_state_kind"] == "cohort_empty"
     assert _metric_map(at)["Brier score"] == UNAVAILABLE_DISPLAY
+
+    assert _intervals(at)["Estimate"].tolist() == ["—"] * 4
 
     # Switch back to known_with_history, select Event 1 matchup in audit, then filter to Event 2:
     # Verifies: (1) no stale Event 1 detail panel, (2) genuine zero Brier/log loss = "0.0000", (3) single-model no mixed warning!
@@ -612,6 +641,7 @@ def test_ui_forecast_performance_populated_controls_filters_audit_and_zero_metri
     assert st_ev2["evaluated_has_mixed_models"] is False
     assert _metric_map(at)["Brier score"] == "0.0000"
     assert _metric_map(at)["Log loss"] == "0.0000"
+    assert _intervals(at)["Estimate"].tolist() == ["100.0%", "0.0000", "0.0000", "+1.000"]
     # Stale Event 1 matchup MUST be replaced by Event 2 matchup!
     assert st_ev2["selected_audit_matchup_id"] == fr_zero.record.matchup_id
     assert fr1.record.matchup_id not in st_ev2["visible_audit_matchup_ids"]
@@ -621,12 +651,20 @@ def test_ui_forecast_performance_populated_controls_filters_audit_and_zero_metri
     _select(at, "perf_model_fp", prov_v2.model_artifact_fingerprint)
     assert at.session_state["forecast_perf_state"]["evaluated_has_mixed_models"] is False
 
+    assert _intervals(at)["Observations"].tolist() == [2, 3, 3, 3]
+    _select(at, "perf_model_version", "1.0")
+    assert _intervals(at)["Observations"].tolist() == [0] * 4
+
     # Inspect excluded matchup without selected forecast via audit status filter
     _click_key(at, "perf_reset_filters_btn")
+    reset = _intervals(at)
+    assert reset["Observations"].tolist() == [3, 4, 4, 4]
     _select(at, "perf_audit_status", "excluded")
     assert fr_late.record.matchup_id in at.session_state["forecast_perf_state"]["visible_audit_matchup_ids"]
     _select(at, "perf_audit_matchup", fr_late.record.matchup_id)
     assert "no qualifying forecast" in _all_text(at).lower()
+
+    assert reset.equals(_intervals(at))
 
     # Real stale-option reset: select prov_v1_rev1_only under FIRST_ELIGIBLE (filters are already at defaults),
     # then switch to LATEST_ELIGIBLE (where that fingerprint no longer exists in selected forecasts) -> resets cleanly!
@@ -636,6 +674,9 @@ def test_ui_forecast_performance_populated_controls_filters_audit_and_zero_metri
     assert at.session_state["forecast_perf_state"]["model_fingerprint_filter"] == ALL_OPTION
     assert len(at.session_state["forecast_perf_state"]["reset_notices"]) == 1
     assert at.session_state["forecast_perf_state"]["evaluated_count"] == 4
+
+    assert len(reports) == len(results) + 1  # stale fingerprint required a second ledger report
+    assert _intervals(at)["Estimate"][0] == "66.7%"
 
     # Strict read-only verification: DB file bytes completely untouched across all interactions
     assert db_path.read_bytes() == db_bytes_before
@@ -693,6 +734,9 @@ def test_ui_forecast_performance_wal_freshness_failed_refresh_and_config_cleanup
         assert st_after["evaluated_count"] == 1
         assert st_after["directional_accuracy"] == pytest.approx(1.0)
 
+        assert _intervals(at)["Estimate"][0] == "100.0%"
+        assert "20.7% to 100.0%" in _all_text(at)
+
         # Append an uncheckpointed WAL outcome correction overturning winner to fw_2 -> Refresh reflects it immediately!
         clock.advance(minutes=5)
         led1.record_outcome(
@@ -712,6 +756,8 @@ def test_ui_forecast_performance_wal_freshness_failed_refresh_and_config_cleanup
         assert st_corr["evaluated_count"] == 1
         assert st_corr["directional_accuracy"] == 0.0
         assert _metric_map(at)["Directional accuracy"] == "0.0% (0/1)"
+        assert _intervals(at)["Estimate"][0] == "0.0%"
+        assert "0.0% to 79.3%" in _all_text(at)
         assert "wal correction overturned winner" in _all_text(at).lower()
     finally:
         wal_holder.rollback()
@@ -729,6 +775,7 @@ def test_ui_forecast_performance_wal_freshness_failed_refresh_and_config_cleanup
     assert st_failed["has_report"] is False
     assert st_failed["state"] == "database_locked"
     assert "Directional accuracy" not in _metric_map(at)
+    assert "Wilson interval" not in _all_text(at)
 
     # Restore evaluation and switch ledger path -> stale filter/state cleared cleanly!
     monkeypatch.setattr(prospective_ui_mod, "evaluate_prospective_ledger", real_eval)
@@ -753,3 +800,77 @@ def test_ui_forecast_performance_wal_freshness_failed_refresh_and_config_cleanup
         "Model Performance",
         "Model Insights",
     ]
+
+
+def _dashboard(path):
+    from pathlib import Path
+    from src.local_ledger import LocalLedgerConfig
+    from src.prospective_evaluation_ui import render_forecast_performance_tab
+
+    render_forecast_performance_tab(LocalLedgerConfig(True, Path(path), True))
+
+
+def test_uncertainty_pending_card_and_audit_isolation(tmp_path):
+    clock = SteppableClock(datetime(2026, 12, 15, tzinfo=timezone.utc))
+    path = tmp_path / "pending.sqlite3"
+    ledger = ForecastLedger(path, clock=clock)
+    ledger.initialize()
+    event = EventRef("Synthetic card", "2026-12-20")
+    for i in range(13):
+        ledger.record_forecast(_sub(
+            event=event, fa_id=f"a_{i}", fb_id=f"b_{i}", fa_name=f"A {i}", fb_name=f"B {i}",
+            fa_prior=0 if i == 12 else 5,
+        ))
+    at = AppTest.from_function(_dashboard, args=(str(path),)).run()
+    assert not at.exception
+    assert at.session_state["forecast_perf_state"]["qualifying_in_scope"] == 12
+    table = _intervals(at)
+    assert table["Estimate"].tolist() == ["—"] * 4
+    assert table["95% event bootstrap CI"].tolist() == ["No evaluated fights"] * 4
+    assert table["Observations"].tolist() == table["Events"].tolist() == [0] * 4
+    at.selectbox(key="perf_audit_page").select(2).run()
+    assert table.equals(_intervals(at))
+    at.text_input(key="perf_audit_search").set_value("A 11").run()
+    assert table.equals(_intervals(at))
+    at.selectbox(key="perf_cohort").select(MatchupCohort.KNOWN_ZERO_HISTORY.value).run()
+    assert at.session_state["forecast_perf_state"]["qualifying_in_scope"] == 1
+    assert table.equals(_intervals(at))
+
+
+def test_uncertainty_bootstrap_and_rejected_refresh(tmp_path, monkeypatch):
+    from src.predict import Predictor
+    from src.prospective_uncertainty import evaluate_uncertainty
+    from test_prospective_uncertainty import _report
+
+    report = _report(tmp_path, [[.5]] + [[.7 if i % 2 else .2] for i in range(19)])
+    result = evaluate_uncertainty(report)
+    path = tmp_path / "eval.sqlite3"
+    before = path.read_bytes()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Unexpected model or scoring call")
+
+    monkeypatch.setattr(Predictor, "__init__", forbidden)
+    monkeypatch.setattr(Predictor, "predict_fight", forbidden)
+    at = AppTest.from_function(_dashboard, args=(str(path),), default_timeout=30).run()
+    assert not at.exception
+    table = _intervals(at)
+    assert table["Events"].tolist() == [19, 20, 20, 20]
+    ci = table["95% event bootstrap CI"]
+    assert ci[0] == "Too few events"
+    brier = result.brier_score.bootstrap
+    assert ci[1] == f"{brier.lower:.4f} to {brier.upper:.4f}"
+    assert any("Wilson interval" in c.value for c in at.caption)
+
+    # Reject a contradictory snapshot through the real engine without rescoring.
+    inconsistent = replace(report, matchups=report.matchups + report.matchups[:1])
+    monkeypatch.setattr(prospective_ui_mod, "evaluate_prospective_ledger", lambda *a, **kw: inconsistent)
+    monkeypatch.setattr(prospective_eval_mod, "compute_winner_metrics", forbidden)
+    monkeypatch.setattr(sqlite3, "connect", forbidden)
+    at.button(key="perf_refresh_btn").click().run()
+    assert not at.exception
+    assert any("Uncertainty is unavailable" in w.value for w in at.warning)
+    assert not any("Wilson interval" in c.value for c in at.caption)
+    assert not any("95% event bootstrap CI" in df.value.columns for df in at.dataframe)
+    assert any("Calibration (favorite" in m.value for m in at.markdown)
+    assert path.read_bytes() == before

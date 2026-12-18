@@ -503,13 +503,14 @@ GIDIGBO_ENABLE_LOCAL_LEDGER=1 streamlit run app.py
   inspect the non-authoritative preview (context, cohorts, cutoffs, expected eligibility, and
   model/dataset provenance), and explicitly confirm to commit atomically.
 - **Read-only prospective performance dashboard:** Open **Forecast Performance** to inspect
-  operational coverage, prospective winner/method metrics, favorite-confidence calibration,
+  operational coverage, prospective winner/method metrics, event-clustered confidence intervals
+  for winner metrics, the separate Wilson accuracy interval, favorite-confidence calibration,
   cohort and event breakdowns, per-matchup audit records, and model/dataset provenance—kept
   distinct from the historical held-out backtest in **Model Performance**.
 - See [`docs/forecast-ledger.md`](docs/forecast-ledger.md) for full schema, provenance,
   concurrency, backup, outcome settlement, and local-only trust boundary details, and
   [`docs/prospective-evaluation.md`](docs/prospective-evaluation.md) for the read-only
-  prospective evaluation engine (M5B.1) and **Forecast Performance** dashboard (M5B.2).
+  prospective evaluation engine (M5B.1) and **Forecast Performance** dashboard (through M5B.3c.1).
 
 ## Explanations
 

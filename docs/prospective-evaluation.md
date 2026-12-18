@@ -1,4 +1,4 @@
-# Prospective Forecast Evaluation & Dashboard (M5B.1 through M5B.3b.1)
+# Prospective Forecast Evaluation & Dashboard (M5B.1 through M5B.3c.1)
 
 This document specifies Gidigbo's standalone, read-only prospective forecast evaluation engine
 implemented in [`src/prospective_evaluation.py`](../src/prospective_evaluation.py) (verified in
@@ -489,6 +489,46 @@ controls, layout, and session-state coordination).
     and preserved operational coverage counts—never as `0` or `0.0`.
   - Genuine numerical zero values (such as `0.0000` Brier/log loss on a perfect prediction or
     `0.0% (0/N)` accuracy when zero picks won) render numerically as zero, distinct from `—`.
+
+### Statistical uncertainty (M5B.3c.1)
+
+In **Forecast Performance**, the **Statistical uncertainty** table follows the active
+overview and precedes calibration. Each render passes the final overview snapshot to
+the [winner uncertainty engine](../src/prospective_uncertainty.py) once. The first or
+latest eligible policy, recorded event, version and exact fingerprint filters carry
+through unchanged. The selected cohort stays separate unless you explicitly choose
+combined mode. Audit search, status, pagination and matchup inspection leave the
+population unchanged.
+
+Each row shows the estimate, contributing observations, distinct contributing events
+and an event-clustered confidence interval or the reason it is unavailable.
+
+- Directional accuracy measures the percentage of correct picks. Exact 50/50 ties
+  drop out, so a card consisting entirely of ties contributes no accuracy event.
+- Binary Brier score and natural log loss include ties and reward lower values.
+  Brier skill uses the same fights and events. Positive skill indicates lower Brier
+  loss than constant 50/50 forecasts, negative skill indicates higher loss.
+- A pending card contributes zero observations and zero events. Dashes indicate
+  unavailable estimates. A genuine zero remains visible.
+
+The separate Wilson interval uses only directional picks and assumes independent
+matchups. It can appear after one event. Fights on a card may be dependent, so Wilson
+cannot substitute for the bootstrap that resamples whole events while weighting
+matchups equally. Recurring fighters can also link events.
+
+Coverage warnings apply per metric. Coverage is very limited at 1–9 events and
+limited at 10–29. The bootstrap skips fewer than 20 events, distinguishing a single
+event from multiple events. Invalid replicates or coincident percentile limits
+suppress the interval. Missing limits imply neither poor performance nor certainty.
+Mixed releases and pooled cohorts describe a blend of populations. Small samples
+can yield unstable intervals even above the minimum.
+
+Expand **How to read these intervals** for the confidence level, requested repetitions,
+seed, event minimum and per-metric replicate counts or skipped status. Section 13
+details the statistical assumptions. Refresh and reset use fresh results. A rejected
+snapshot shows a local warning and clears the intervals. This section retains no
+cached reports and adds no ledger reads, writes, schema changes, inference or network
+requests. Historical evaluation and paired comparisons remain separate.
 
 ### Confidence Bands, Calibration, and Small-Sample Limitations
 - The **Calibration** section renders a responsive Plotly reliability diagram and compact
