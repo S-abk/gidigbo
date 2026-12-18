@@ -5,11 +5,11 @@ performance estimates and establishes no superior calibration method.
 
 ## Why the direction matters
 
-`src.train.choose_calibration` divides the validation period into two halves.
-One pass fits on the earlier half and scores the later half. The reverse pass
-fits on later outcomes before scoring earlier fights. Holding out those fights
-does not make those later outcomes available at the earlier scoring date.
-Production training and selection remain unchanged.
+The historical trainer split validation in half and scored each half using
+calibration fitted on the other. The reverse pass used outcomes that would
+have been unknown on the earlier scoring dates. Winner training now uses
+this plan for [forward-only selection](calibration-selection.md). The
+historical artifacts retain their original scores.
 
 ## Fixed development protocol
 
