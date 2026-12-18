@@ -114,7 +114,16 @@ def _probabilities(values: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
     p = np.asarray(values)
     if p.shape != shape or p.dtype.kind not in "iuf" or not ((0 <= p) & (p <= 1)).all():
         raise ValueError(f"expected finite probabilities in [0, 1] with shape {shape}")
-    return p.astype(float, copy=False)
+    # Calibrator's logit and FightModel's symmetric mean depend on the input dtype.
+    return p
+
+
+def _complementary(a: np.ndarray, b: np.ndarray) -> bool:
+    # Each float32 symmetric prediction rounds twice before halving, so the
+    # two directions can differ from unity by up to one epsilon in total.
+    # Widen only the check so addition cannot hide a discrepancy.
+    atol = np.finfo(np.float32).eps if a.dtype == b.dtype == np.float32 else 1e-12
+    return bool(np.all(np.abs(np.add(a, b, dtype=np.float64) - 1) <= atol))
 
 
 class _CheckedModel(FightModel):
@@ -122,7 +131,7 @@ class _CheckedModel(FightModel):
 
     def raw_proba(self, X: pd.DataFrame) -> np.ndarray:
         p = _probabilities(self.estimator.predict_proba(X[MODEL_FEATURES]), (len(X), 2))
-        if not np.allclose(p.sum(axis=1), 1, atol=1e-6, rtol=0):
+        if not _complementary(p[:, 0], p[:, 1]):
             raise ValueError("binary probabilities must sum to one")
         return p[:, 1]
 
@@ -180,7 +189,7 @@ def _fit_sigmoid(reference: _CheckedModel, history: pd.DataFrame) -> _CheckedMod
 def _predict(model: _CheckedModel, x: pd.DataFrame) -> np.ndarray:
     p = _probabilities(model.predict_proba_symmetric(x), (len(x),))
     reverse = _probabilities(model.predict_proba_symmetric(swap(x)), (len(x),))
-    if np.any(np.abs(p + reverse - 1) > 1e-12):
+    if not _complementary(p, reverse):
         raise ValueError("reversal symmetry violation")
     return p
 
@@ -189,7 +198,9 @@ def _losses(rows: tuple[Prediction, ...]) -> LogLosses:
     labels = [r.label for r in rows]
 
     def score(values: list[float]) -> float:
-        return float(log_loss(labels, np.clip(values, 1e-6, 1 - 1e-6), labels=[0, 1]))
+        # Score the finished, unclipped predictions in binary64 for both arms.
+        p = np.asarray(values, dtype=np.float64)
+        return float(log_loss(labels, np.clip(p, 1e-6, 1 - 1e-6), labels=[0, 1]))
 
     return LogLosses(score([r.none for r in rows]), score([r.sigmoid for r in rows]))
 

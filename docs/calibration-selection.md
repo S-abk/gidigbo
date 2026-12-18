@@ -86,10 +86,23 @@ with both classes present. A fresh `Calibrator("sigmoid")` fits the raw
 oriented probabilities. Identity needs no fit. Both use
 `FightModel.predict_proba_symmetric` on the same ordered fights. For
 calibration function g the A probability is
-`(g(p_AB) + 1 - g(p_BA)) / 2`. The reversed call must sum with it to one
-within absolute 1e-12. Raw binary rows must sum to one within 1e-6 to
-accommodate float32 outputs. All raw, transformed and symmetric values
-must have the expected shapes and lie in [0, 1].
+`(g(p_AB) + 1 - g(p_BA)) / 2`.
+
+Validation preserves the estimator's probability dtype. Mirrored fitting
+and both oriented transformations receive the native values, including
+float32. The calibrator keeps its existing clipped logit transform.
+Symmetric averaging uses the dtype returned by each transformation.
+Promoting float32 before the logit can change the fitted sigmoid enough
+to reverse the decision, even for probabilities near 0.5.
+
+All raw, transformed and symmetric values must have the expected shapes
+and lie in [0, 1]. Both binary row sums and forward plus reverse predictions
+are checked against one using float64 addition and zero relative tolerance.
+The absolute limit is 1e-12 for float64 and one float32 epsilon (2⁻²³) for
+a pair of float32 values. Each direction has two operations on values up to
+two, each with rounding error at most 2⁻²⁴, before halving. One epsilon
+covers both directions and also bounds the rounding of complementary raw
+values. These checks never alter a probability or set a selection margin.
 
 A missing candidate, invalid sigmoid classes or parameters, convergence
 warning, exhausted sigmoid iteration budget, failed fit or invalid prediction
@@ -105,7 +118,11 @@ Each plan population exposes fights, fight and event counts, observed
 minimum and maximum dates and the M6.1a ID digest. Keep the dates and
 events alongside the digest since it covers IDs alone.
 
-For each candidate, clip to [1e-6, 1 − 1e-6] for historical log loss.
+Store the final symmetric probabilities as Python floats, which represent
+float32 and float64 results exactly. For each candidate, use float64 for
+historical clipping to [1e-6, 1 − 1e-6] and log-loss accumulation. This
+matches the M6.1b replay. Calling the historical metric directly on a
+float32 array can round a small loss difference to zero.
 Take the mean negative natural log probability of the winning side over
 the unique pooled fights. Each fight has equal weight. Only a strictly
 lower full-precision pooled loss selects sigmoid. Exact ties select

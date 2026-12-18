@@ -14,8 +14,10 @@ from sklearn.exceptions import ConvergenceWarning
 
 from src import calibration_selection as selection
 from src.chronological_benchmark import BenchmarkConfig, plan_benchmark
+from src.evaluate import metrics
 from src.features import MODEL_FEATURES, orientation_flip
 from src.modeling import Calibrator, FightModel, swap
+from src.train import mirrored_raw
 
 
 class Frozen:
@@ -167,6 +169,151 @@ def test_explicit_config_one_fold_without_supplied_plan(case):
     assert len(result.predictions) == 2
 
 
+class Float32Tree:
+    classes_ = np.array([0, 1])
+
+    def predict_proba(self, x):
+        h = x.height_in_diff.to_numpy()
+        v = np.where(abs(h) == 6, np.float32(.500337), np.float32(.5005))
+        p = np.where(h > 0, v, 1 - v).astype(np.float32)
+        return np.column_stack([1 - p, p])
+
+
+@pytest.fixture
+def one_fold(case):
+    case.pop("expected_plan")
+    case["config"] = BenchmarkConfig(scoring_edges=(date(2022, 7, 1), date(2023, 1, 1)))
+    case["features"] = case["features"].iloc[:6].copy()
+    case["model"] = FightModel("xgboost", {}, Float32Tree())
+    return case
+
+
+def native_fold(model, table):
+    raw, labels = mirrored_raw(model, table.iloc[:4])
+    cal = Calibrator("sigmoid").fit(raw, labels)
+    candidate = FightModel(model.kind, {}, model.estimator, cal)
+    score = table.iloc[4:]
+    predictions = (model.predict_proba_symmetric(score), candidate.predict_proba_symmetric(score))
+    return raw, labels, cal, predictions
+
+
+def test_float32_near_half_native_selection(one_fold):
+    table = one_fold["features"]
+    _, _, _, predictions = native_fold(one_fold["model"], table)
+    y = table.label.to_numpy()[4:]
+    identity, sigmoid = [metrics(y, p)["log_loss"] for p in predictions]
+    result = selection.select_forward_calibration(**one_fold)
+    assert result.method == ("sigmoid" if sigmoid < identity else "none")
+    for method, p in zip(("none", "sigmoid"), predictions, strict=True):
+        np.testing.assert_array_equal([getattr(r, method) for r in result.predictions], p)
+        assert getattr(result.pooled, method) == metrics(y, p.astype(np.float64))["log_loss"]
+
+
+class Grid(Frozen):
+    """One pair of independent oriented probabilities per fixture fight."""
+
+    def __init__(self, forward, reverse, dtype=np.float32):
+        self.values = np.array([forward, reverse], dtype=dtype)
+
+    def predict_proba(self, x):
+        self.calls += 1
+        h = x.height_in_diff.to_numpy(dtype=int)
+        p = self.values[(h < 0).astype(int), abs(h) - 1]
+        return np.column_stack([1 - p, p])
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("forward,reverse", [
+    pytest.param([.21, .42, .63, .84, .3, .7], [.91, .8, .61, .2, .34, .1], id="asymmetric"),
+    pytest.param([.75] * 6, [.4] * 6, id="discrete"),
+    pytest.param([0, 1, 1e-7, 1 - 1e-7, 1e-7, 1 - 1e-7],
+                 [1, 0, 1 - 1e-7, 1e-7, 1 - 1e-7, 1e-7], id="endpoints"),
+])
+def test_native_grid_fit_and_predictions(one_fold, dtype, forward, reverse, monkeypatch):
+    table = one_fold["features"]
+    model = one_fold["model"]
+    model.estimator = Grid(forward, reverse, dtype)
+    raw, labels, cal, predictions = native_fold(model, table)
+    assert raw.dtype == predictions[0].dtype == dtype
+    calls = model.estimator.calls
+    fit, transform = Calibrator.fit, Calibrator.transform
+    transformed = set()
+
+    def check_fit(self, p, y):
+        np.testing.assert_array_equal(p, raw, strict=True)
+        np.testing.assert_array_equal(y, labels)
+        fit(self, p, y)
+        np.testing.assert_array_equal(self._model.coef_, cal._model.coef_)
+        np.testing.assert_array_equal(self._model.intercept_, cal._model.intercept_)
+        return self
+
+    def check_transform(self, p):
+        assert p.dtype == dtype
+        transformed.add(self.method)
+        return transform(self, p)
+
+    monkeypatch.setattr(Calibrator, "fit", check_fit)
+    monkeypatch.setattr(Calibrator, "transform", check_transform)
+    result = selection.select_forward_calibration(**one_fold)
+    assert transformed == {"none", "sigmoid"}
+    assert selection.select_forward_calibration(**one_fold) == result
+    assert model.estimator.calls == calls and model.calibrator._model is None
+    np.testing.assert_array_equal([(r.none, r.sigmoid) for r in result.predictions],
+                                  np.column_stack(predictions))
+    losses = [metrics(table.label.to_numpy()[4:], p.astype(np.float64))["log_loss"] for p in predictions]
+    assert result.pooled == selection.LogLosses(*losses)
+    assert result.fold_losses == (result.pooled,)
+    assert result.method == ("sigmoid" if losses[1] < losses[0] else "none")
+
+
+@pytest.mark.parametrize("value,method", [(.5, "none"), (.3, "sigmoid")])
+def test_float32_reversal_and_tiny_loss_difference(one_fold, value, method):
+    # Identical .3 inputs give a native symmetric mean one float32 step below .5.
+    # With opposite labels the excess loss is real but disappears in float32.
+    model = one_fold["model"]
+    model.estimator = Grid([value] * 6, [value] * 6)
+    score = one_fold["features"].iloc[4:]
+    p = model.predict_proba_symmetric(score)
+    reverse = model.predict_proba_symmetric(swap(score))
+    result = selection.select_forward_calibration(**one_fold)
+    assert result.method == method
+    np.testing.assert_array_equal([r.none for r in result.predictions], p)
+    assert all(r.sigmoid == .5 for r in result.predictions)
+    if value == .5:
+        assert result.pooled.improvement == 0
+    else:
+        assert 1e-12 < abs(float(p[0]) + float(reverse[0]) - 1) <= np.finfo(np.float32).eps
+        assert 0 < result.pooled.improvement < 1e-12
+
+
+@pytest.mark.parametrize("dtype,delta", [(np.float32, 2e-7), (np.float64, 2e-12)])
+def test_small_reversal_violation(one_fold, monkeypatch, dtype, delta):
+    original = FightModel.predict_proba_symmetric
+    one_fold["model"].estimator = Grid([.5] * 6, [.5] * 6, dtype)
+
+    def corrupt(self, x):
+        p = original(self, x)
+        if x.height_in_diff.iloc[0] < 0:
+            p[0] += delta
+        return p
+
+    monkeypatch.setattr(FightModel, "predict_proba_symmetric", corrupt)
+    with pytest.raises(ValueError, match="reversal"):
+        selection.select_forward_calibration(**one_fold)
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -1e-8, 1.0000001, .5000002])
+def test_invalid_float32_binary_row(one_fold, monkeypatch, bad):
+    def corrupt(self, x):
+        p = np.full((len(x), 2), .5, dtype=np.float32)
+        p[0, 0] = bad
+        return p
+
+    monkeypatch.setattr(Float32Tree, "predict_proba", corrupt)
+    with pytest.raises(ValueError, match="probabilities"):
+        selection.select_forward_calibration(**one_fold)
+
+
 @pytest.mark.parametrize("fault", ["reverse", "overlap", "repeat", "order", "omitted", "protected",
                                     "event", "config", "invalid config", "empty"])
 def test_forged_schedule_rejected_before_prediction(case, fault, monkeypatch):
@@ -248,10 +395,11 @@ def test_invalid_features_and_orientation(case, column, bad):
         selection.select_forward_calibration(**case)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("history_label,winner", [(1, "sigmoid"), (0, "none")])
-def test_genuine_wins_with_discrete_probabilities(case, history_label, winner, monkeypatch):
+def test_genuine_wins_with_discrete_probabilities(case, history_label, winner, dtype, monkeypatch):
     def discrete(self, x):
-        p = np.where(x.height_in_diff > 0, .75, .4)
+        p = np.where(x.height_in_diff > 0, .75, .4).astype(dtype)
         return np.column_stack([1 - p, p])
 
     monkeypatch.setattr(Frozen, "predict_proba", discrete)
