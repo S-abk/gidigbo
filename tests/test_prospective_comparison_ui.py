@@ -194,3 +194,29 @@ def test_app_disabling_ledger_discards_comparison(launch_perf_app, tmp_path, mon
     app.run()
     _open_perf_tab(app)
     assert app.radio(key="paired_view").value == "Performance overview"
+
+
+def test_small_audit_improvements(tmp_path):
+    app = choose(open_view(cards(tmp_path, [[(.6, .600001)]])))
+    for sign in ("+", "-"):
+        caption = next(c.value for c in app.caption if c.value.startswith("Improvements"))
+        for name in ("Brier", "Log loss", "Skill"):
+            assert f"{name} {sign}" in caption
+        details = next(df.value for df in app.dataframe if "Field" in df.value).set_index("Field")
+        for name in ("Binary Brier", "Natural log loss"):
+            assert details.loc[name, "Reference"] != details.loc[name, "Candidate"]
+        if sign == "+":
+            app.button(key="paired_swap").click().run()
+            assert not app.exception
+
+
+def test_evidence_caption_by_metric(tmp_path):
+    path = cards(tmp_path, [[(.5, .6)]] + [[(.2 if i % 2 else .8, .65)] for i in range(19)])
+    app = choose(open_view(path))
+    summary = next(c.value for c in app.caption if "Limited event coverage" in c.value)
+    assert summary.count("Limited event coverage") == 1
+    assert "Directional accuracy" in summary and "insufficient contributing events" in summary.lower()
+    details = next(df.value for df in app.dataframe if "Evidence" in df.value)
+    assert all("Limited event coverage" in text for text in details.Evidence)
+    assert ["Insufficient contributing events" in text for text in details.Evidence] == [
+        True, False, False, False]

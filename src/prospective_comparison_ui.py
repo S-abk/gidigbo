@@ -8,12 +8,13 @@ from .prospective_comparison import ComparisonConfig, ComparisonReport, Disposit
 from .prospective_comparison_catalog import Catalog, CatalogError, discover_catalog
 from .prospective_comparison_metrics import PairedComparisonReport, evaluate_paired_comparison
 from .prospective_comparison_view import (
-    NOTES, agreement_rows, audit_details, audit_matches, human, matchup_name, metrics_view,
+    NOTES, agreement_rows, audit_details, audit_matches, evidence_caption, format_improvement,
+    human, matchup_name, metrics_view,
     population_note, release_labels,
 )
 from .prospective_evaluation_view import (
     POLICY_LABELS, POLICY_OPTIONS, UNAVAILABLE_DISPLAY as DASH, _is_lock_or_busy_exception,
-    format_metric_pct, format_signed_float, format_signed_pp, paginate_sequence,
+    format_metric_pct, paginate_sequence,
 )
 
 
@@ -115,12 +116,13 @@ def _performance(result: PairedComparisonReport):
     rows, details = metrics_view(result)
     st.markdown("##### Paired performance")
     st.caption("Positive improvement favors the candidate. Accuracy changes use percentage points (pp). "
-               "Event-clustered confidence intervals describe paired improvement only.")
+               "Event-clustered confidence intervals describe paired improvement only. "
+               "A small improvement may have little practical importance.")
     st.dataframe(rows, hide_index=True, width="stretch")
     st.caption(" ".join(NOTES[w] for w in result.warnings) +
                " Differences reflect recorded conditions as well as model choice.")
-    if any(d["Evidence"] != DASH for d in details):
-        st.caption(" · ".join(dict.fromkeys(d["Evidence"] for d in details if d["Evidence"] != DASH)))
+    if summary := evidence_caption(result):
+        st.caption(summary)
     with st.expander("Interval evidence and methodology"):
         st.caption(f"{cfg.confidence:.0%} percentile bootstrap · {cfg.repetitions:,} requested repetitions "
                    f"· seed {cfg.seed} · minimum {cfg.minimum_events} contributing events per metric. "
@@ -171,10 +173,10 @@ def _audit(report: ComparisonReport, result: PairedComparisonReport):
                     f"Winner {out.winner_fighter_id or DASH}")
         obs = next((o for o in result.observations if o.matchup_id == mid), None)
         if obs:
-            st.caption(f"Improvements · Accuracy {format_signed_pp(obs.accuracy_improvement)} · "
-                       f"Brier {format_signed_float(obs.brier_improvement)} · "
-                       f"Log loss {format_signed_float(obs.log_loss_improvement)} · "
-                       f"Skill {format_signed_float(obs.brier_skill_improvement)}")
+            st.caption(f"Improvements · Accuracy {format_improvement(obs.accuracy_improvement, accuracy=True)} · "
+                       f"Brier {format_improvement(obs.brier_improvement)} · "
+                       f"Log loss {format_improvement(obs.log_loss_improvement)} · "
+                       f"Skill {format_improvement(obs.brier_skill_improvement)}")
         st.dataframe(audit_details(row, obs), hide_index=True, width="stretch")
 
 

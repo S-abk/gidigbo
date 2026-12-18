@@ -1,5 +1,6 @@
 """Presentation helpers for paired snapshots. No ledger reads or scoring."""
 from dataclasses import asdict
+from decimal import Decimal
 import math
 
 from .prospective_comparison import ComparisonReport, Disposition, MatchupAudit, SelectionAudit
@@ -7,10 +8,7 @@ from .prospective_comparison_catalog import Catalog
 from .prospective_comparison_metrics import (
     ComparisonEvidence, Interpretation, PairedComparisonReport, PairedObservation, WinnerContribution,
 )
-from .prospective_evaluation_view import (
-    UNAVAILABLE_DISPLAY as DASH, format_metric_float, format_metric_pct, format_signed_float,
-    format_signed_pp,
-)
+from .prospective_evaluation_view import UNAVAILABLE_DISPLAY as DASH
 from .prospective_uncertainty import Evidence
 
 INTERPRETATIONS = {
@@ -56,24 +54,90 @@ def release_labels(catalog: Catalog) -> dict[str, str]:
             for r in catalog.releases}
 
 
+def _format_values(*values: float | None, digits: int, signed: bool = False,
+                   unit: str = "") -> tuple[str, ...]:
+    """Share precision within a pair without rounding away signs or differences."""
+    finite = [v if v is not None and math.isfinite(v) else None for v in values]
+    scale = 100 if unit else 1
+    scaled = [v * scale if v is not None else None for v in finite]
+    places = digits
+    for value in scaled:
+        if value and round(value, digits) == 0:
+            # Keep three significant digits when the usual precision loses the sign.
+            places = max(places, 2 - math.floor(math.log10(abs(value))))
+
+    def render(numbers, spec):
+        return tuple(DASH if v is None else
+                     format(v or 0., ("+" if signed and v else "") + spec) + unit
+                     for v in numbers)
+
+    distinct = len(set(finite))
+    # Switch to scientific notation beyond eight decimal places.
+    for precision in range(places, 9):
+        labels = render(scaled, f".{precision}f")
+        if len(set(labels)) == distinct:
+            return labels
+
+    # Scale in decimal here so even adjacent floats survive percentage conversion.
+    exact = [Decimal.from_float(v) * scale if v is not None else None for v in finite]
+    for precision in range(2, 16):
+        labels = render(exact, f".{precision}e")
+        if len(set(labels)) == distinct:
+            return labels
+    return render(exact, ".16e")  # 17 significant digits distinguish binary64 values.
+
+
+def _improvements(*values: float | None, accuracy: bool) -> tuple[str, ...]:
+    return _format_values(*values, digits=1 if accuracy else 3, signed=True,
+                          unit=" pp" if accuracy else "")
+
+
+def format_improvement(value: float | None, *, accuracy: bool = False) -> str:
+    return _improvements(value, accuracy=accuracy)[0]
+
+
+def _metrics(result: PairedComparisonReport):
+    return (
+        ("Directional accuracy", result.directional_accuracy),
+        ("Binary Brier score", result.brier_score),
+        ("Natural log loss", result.log_loss),
+        ("Brier skill score", result.brier_skill_score),
+    )
+
+
+def evidence_caption(result: PairedComparisonReport) -> str:
+    metrics = _metrics(result)
+    affected: dict[Evidence, list[str]] = {}
+    for label, metric in metrics:
+        for code in dict.fromkeys(metric.warnings):
+            if isinstance(code, Evidence):
+                affected.setdefault(code, []).append(label)
+    return " · ".join(
+        human(code) if len(labels) == len(metrics) else f"{', '.join(labels)} — {human(code)}"
+        for code, labels in affected.items()
+    )
+
+
 def metrics_view(result: PairedComparisonReport):
     rows, details = [], []
-    for label, metric, estimate, delta in (
-        ("Directional accuracy", result.directional_accuracy, format_metric_pct, format_signed_pp),
-        ("Binary Brier score", result.brier_score, format_metric_float, format_signed_float),
-        ("Natural log loss", result.log_loss, format_metric_float, format_signed_float),
-        ("Brier skill score", result.brier_skill_score, format_signed_float, format_signed_float),
-    ):
+    for label, metric in _metrics(result):
+        accuracy = metric is result.directional_accuracy
+        skill = metric is result.brier_skill_score
+        reference, candidate = _format_values(
+            metric.reference, metric.candidate, digits=1 if accuracy else 3 if skill else 4,
+            signed=skill, unit="%" if accuracy else "")
         ci = metric.bootstrap
         available = ci.reason is None and all(
             v is not None and math.isfinite(v) for v in (ci.lower, ci.upper))
         interpretation = metric.interpretation if available else Interpretation.UNAVAILABLE
+        interval = DASH
+        if available:
+            interval = " to ".join(_improvements(ci.lower, ci.upper, accuracy=accuracy))
         rows.append({
-            "Metric": label, "Reference": estimate(metric.reference),
-            "Candidate": estimate(metric.candidate), "Improvement": delta(metric.improvement),
+            "Metric": label, "Reference": reference, "Candidate": candidate,
+            "Improvement": format_improvement(metric.improvement, accuracy=accuracy),
             "Observations": metric.observations, "Events": metric.events,
-            f"{result.config.confidence:.0%} improvement CI":
-                f"{delta(ci.lower)} to {delta(ci.upper)}" if available else DASH,
+            f"{result.config.confidence:.0%} improvement CI": interval,
             "Interval": INTERPRETATIONS[interpretation],
         })
         details.append({
@@ -149,8 +213,8 @@ def _side_details(side: SelectionAudit, score: WinnerContribution | None) -> dic
     if score:
         fields.update({
             "Predicted winner": score.predicted_winner_id or "Tie",
-            "Correct": score.correct, "Binary Brier": format_metric_float(score.brier),
-            "Natural log loss": format_metric_float(score.log_loss),
+            "Correct": score.correct, "Binary Brier": score.brier,
+            "Natural log loss": score.log_loss,
         })
     elif f:
         # No outcome contribution is available. Display only the recorded favorite.
@@ -165,6 +229,9 @@ def audit_details(row: MatchupAudit, observation: PairedObservation | None):
     sides = row.reference, row.candidate
     left = _side_details(sides[0], observation.reference if observation else None)
     right = _side_details(sides[1], observation.candidate if observation else None)
+    if observation:
+        for field in ("Binary Brier", "Natural log loss"):
+            left[field], right[field] = _format_values(left[field], right[field], digits=4)
     fighters = sorted({fighter for side in sides if (f := side.forecast)
                        for fighter in (f.fighter_a_id, f.fighter_b_id)})
     for fighter in fighters:

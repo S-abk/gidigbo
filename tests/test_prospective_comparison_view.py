@@ -108,3 +108,75 @@ def test_population_notes(tmp_path):
     assert "no common" in population_note(read(path))
     put(ledger, B, rounds=5)
     assert "incompatible" in population_note(read(path))
+
+
+def test_small_brier_improvement_and_swap(tmp_path):
+    path = cards(tmp_path, [[(.6, .600100 + i * .000001)] for i in range(24)])
+    forward = evaluate(read(path))
+    reverse = evaluate(select_paired_forecasts(path, ComparisonConfig(B, A)))
+    brier = forward.brier_score
+    assert brier.events == brier.observations == 24
+    # Seeded draws index sorted event IDs, here derived from the cards fixture.
+    assert (brier.improvement, brier.bootstrap.lower, brier.bootstrap.upper) == pytest.approx(
+        (8.918751983333824e-5, 8.702146252083824e-5, 9.138689079167059e-5), abs=1e-13)
+    for result, delta, interval, direction in [
+        (forward, "+0.0000892", "+0.0000870 to +0.0000914", "Favors candidate"),
+        (reverse, "-0.0000892", "-0.0000914 to -0.0000870", "Favors reference"),
+    ]:
+        row = metrics_view(result)[0][1]
+        assert row["Improvement"] == delta
+        assert row["95% improvement CI"] == interval
+        assert row["Interval"] == direction
+
+
+@pytest.fixture
+def sample(tmp_path):
+    return evaluate(read(cards(tmp_path, [[(.6, .600001)]])))
+
+
+@pytest.mark.parametrize("low,high,expected", [
+    (8.688816437292353e-5, 9.122028026668231e-5, "+0.0000869 to +0.0000912"),
+    (-2e-5, 1e-5, "-0.0000200 to +0.0000100"),
+    (-0., 1e-5, "0.0000000 to +0.0000100"),
+    (-1e-5, 0., "-0.0000100 to 0.0000000"),
+    (.12341, .12342, "+0.12341 to +0.12342"),
+    (None, .1, "—"), (.1, None, "—"), (float("-inf"), .1, "—"), (.1, float("nan"), "—"),
+])
+def test_comparison_endpoints(sample, low, high, expected):
+    metric = sample.brier_score
+    ci = replace(metric.bootstrap, lower=low, upper=high, reason=None)
+    result = replace(sample, brier_score=replace(metric, bootstrap=ci))
+    row = metrics_view(result)[0][1]
+    assert row["95% improvement CI"] == expected
+    if expected == "—":
+        assert row["Interval"] == "Unavailable"
+
+
+@pytest.mark.parametrize("value,expected", [
+    (-0., "0.000"), (0., "0.000"), (1e-25, "+1.00e-25"), (-1e-25, "-1.00e-25"),
+    (None, "—"), (float("inf"), "—"), (float("nan"), "—"),
+])
+def test_comparison_deltas(sample, value, expected):
+    metric = replace(sample.brier_score, improvement=value)
+    assert metrics_view(replace(sample, brier_score=metric))[0][1]["Improvement"] == expected
+
+
+def test_close_estimates_and_tiny_accuracy(sample):
+    acc = sample.directional_accuracy
+    ci = replace(acc.bootstrap, lower=-1e-7, upper=2e-7, reason=None)
+    acc = replace(acc, reference=.5, candidate=.5000001, improvement=1e-7, bootstrap=ci)
+    rows, _ = metrics_view(replace(sample, directional_accuracy=acc))
+    assert (rows[0]["Reference"], rows[0]["Candidate"]) == ("50.00000%", "50.00001%")
+    assert rows[0]["Improvement"] == "+0.0000100 pp"
+    assert rows[0]["95% improvement CI"] == "-0.0000100 pp to +0.0000200 pp"
+    for row in rows[1:]:
+        assert row["Reference"] != row["Candidate"]
+
+
+def test_adjacent_endpoints_in_percentage_points(sample):
+    acc = sample.directional_accuracy
+    ci = replace(acc.bootstrap, lower=.5, upper=.5000000000000001, reason=None)
+    result = replace(sample, directional_accuracy=replace(acc, bootstrap=ci))
+    low, high = metrics_view(result)[0][0]["95% improvement CI"].split(" to ")
+    assert low != high
+    assert all(value.startswith("+") and value.endswith(" pp") for value in (low, high))
