@@ -507,10 +507,17 @@ GIDIGBO_ENABLE_LOCAL_LEDGER=1 streamlit run app.py
   for winner metrics, the separate Wilson accuracy interval, favorite-confidence calibration,
   cohort and event breakdowns, per-matchup audit records, and model/dataset provenance—kept
   distinct from the historical held-out backtest in **Model Performance**.
+- In **Forecast Performance → Compare models**, explicitly choose reference and candidate
+  releases from all recorded revisions. Full SHA-256 fingerprints distinguish versions.
+  Ledger-wide qualification can exceed compatible overlap. Only competitive pairs contribute
+  scores, and accuracy requires two directional picks. Positive improvement favors the
+  candidate. Event-clustered intervals describe paired improvement and may be unavailable
+  with sparse evidence. Two releases are required. This read-only view cannot separate model
+  effects from recording time, dataset or predictor differences.
 - See [`docs/forecast-ledger.md`](docs/forecast-ledger.md) for full schema, provenance,
   concurrency, backup, outcome settlement, and local-only trust boundary details, and
   [`docs/prospective-evaluation.md`](docs/prospective-evaluation.md) for the read-only
-  prospective evaluation engine (M5B.1) and **Forecast Performance** dashboard (through M5B.3c.1).
+  prospective evaluation engine (M5B.1) and **Forecast Performance** dashboard (through M5B.3c.2).
 
 ## Explanations
 

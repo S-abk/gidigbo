@@ -1,4 +1,4 @@
-# Prospective Forecast Evaluation & Dashboard (M5B.1 through M5B.3c.1)
+# Prospective Forecast Evaluation & Dashboard (M5B.1 through M5B.3c.2)
 
 This document specifies Gidigbo's standalone, read-only prospective forecast evaluation engine
 implemented in [`src/prospective_evaluation.py`](../src/prospective_evaluation.py) (verified in
@@ -19,7 +19,7 @@ loading, or network access.
 > read-only snapshot isolation, deterministic selection, cohort segregation, exclusion accounting,
 > mathematical scoring rules, and audit metadata. M5B.2 exposes that approved evaluation engine
 > through the opt-in local **Forecast Performance** Streamlit dashboard tab. Statistical
-> significance testing, bootstrap comparisons, combined winner+method
+> significance testing, combined winner+method
 > metrics, round/goes-the-distance analytics, betting or financial return calculations, and
 > model promotion remain intentionally out of scope.
 
@@ -563,7 +563,7 @@ requests. Historical evaluation and paired comparisons remain separate.
   observations (so mixed-model aggregates are never presented as a single model release).
 
 ### Refresh Behavior, SQLite WAL Freshness, and Read-Only Guarantees
-- Every active dashboard rerun—including clicking **Refresh evaluation** or returning from
+- Every active overview rerun—including clicking **Refresh evaluation** or returning from
   **Outcome Settlement**—executes a fresh single-snapshot read via
   `evaluate_prospective_ledger()`. Evaluation reports are intentionally not cached across
   reruns, guaranteeing immediate visibility of newly recorded forecasts, outcomes, corrections,
@@ -871,3 +871,59 @@ overlap may poorly represent future matchups. This comparison evaluates
 observed model releases under recorded conditions. Different datasets,
 information availability, prediction times and retrospective model or sample
 selection decisions can confound causal interpretation.
+
+## M5B.3c.2 — Compare models in Forecast Performance
+
+Open the opt-in local **Forecast Performance** tab. **Performance overview**
+opens first. Select **Compare models** to switch to paired winner evaluation.
+Only the active view runs its analysis. Both views read the ledger without
+initializing it, writing to it or invoking inference.
+
+### Choose the direction and scope
+
+Choose a **Reference model** and **Candidate model** explicitly. The release
+catalog reads every forecast revision in a separate read-only snapshot,
+including replays, late forecasts, pending cards and all cohorts. Each full
+SHA-256 fingerprint identifies one release. A version may describe several
+releases and a release may have several recorded versions. Labels extend
+their digest prefixes to distinguish collisions. Expand **Recorded releases**
+for full identifiers, revision counts, unique matchups and recording ranges.
+
+For an A/B/A history, the overview can show A under both policies. Comparing
+A to B selects revisions 1 and 2 under **First eligible** (default), or 3 and
+2 under **Latest eligible**, assuming all qualify. **Swap reference/candidate**
+reverses the sign of improvement. Pick one cohort (default known with history)
+and optionally one recorded event. Leave the maximum gap in seconds blank
+for unrestricted timing. Zero requires equal recording instants.
+
+**Refresh** discovers releases again and repeats the active comparison.
+**Reset** clears the direction and restores defaults. Missing choices require
+reselection. A failed read or rejected report leaves no scores on display.
+Catalog metadata can precede the comparison snapshot. All coverage, audit
+and scoring use one fresh paired selection report, including the latest
+outcome corrections. No results are cached between renders.
+
+### Read the results
+
+* Ledger-wide presence counts include excluded revisions. The four
+  qualification counts partition all unique matchups before event and
+  cohort restrictions. Two qualifying revisions can still have incompatible
+  context, different cohorts or an excessive gap. Expand reconciliation for
+  one final disposition per matchup. Revision exclusions have separate units.
+* An empty ledger or a single fingerprint cannot support a comparison.
+  Without competitive wins among compatible pairs, estimates remain blank
+  (—). Inspect pending, excluded and competitive records in **Matchup audit**.
+  Search and pagination affect only that display. Details preserve both
+  original corners, stored probabilities by fighter ID and weight descriptions.
+* Accuracy requires two directional predictions. Exact ties stay in Brier,
+  log loss and skill. Positive improvement favors the candidate for all four
+  metrics. Accuracy levels use percent and differences use percentage points.
+  The 95% event bootstrap interval describes the paired improvement. A zero
+  endpoint includes zero. Fewer than 20 contributing events for a metric or
+  no bootstrap spread can leave its interval unavailable even with estimates.
+  Expand interval evidence for reasons and replicate counts.
+* Treat intervals as descriptive. Overlap can be selective, recurring fighters
+  can connect events, and later forecasts may use additional information.
+  Check recording gaps, dataset commits and predictor dates before attributing
+  a difference to a release. These comparisons cannot isolate algorithm effects
+  or justify automatic promotion.
