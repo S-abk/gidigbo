@@ -1,10 +1,6 @@
 name: Refresh data and model
 
-# Weekly: pull the newest UFCStats data, retrain (held-out evaluation + production refit
-# on every fight through the latest event), run every test and the model-quality gate
-# against the currently committed model, and commit the new model files only if all of
-# that passes. A push to main redeploys the app (e.g. Streamlit Community Cloud), which
-# then downloads the matching data on its next start.
+# When enabled, verify a fresh candidate. Publication also requires repository opt-in.
 
 on:
   schedule:
@@ -17,7 +13,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: refresh
@@ -25,12 +21,31 @@ concurrency:
 
 jobs:
   refresh:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}  # higher GitHub API rate limit for fetch_data
+    outputs:
+      pin: ${{ steps.check.outputs.latest }}
+      digest: ${{ steps.verify.outputs.digest }}
+      transfer: ${{ steps.transfer.outcome }}
+      artifact: verified-models-${{ github.run_attempt }}
     steps:
+      # Actions compares strings case-insensitively. Only Bash issues this authorization.
+      - name: Require exact main and check publication opt-in
+        id: authorize
+        shell: bash
+        env:
+          ALLOW_PUBLICATION: ${{ vars.GIDIGBO_ALLOW_MODEL_PUBLICATION }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          if [[ "$ALLOW_PUBLICATION" == true ]]; then
+            echo "publish=yes" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -40,46 +55,103 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
 
-      - name: Check for new upstream data
+      - name: Resolve the upstream pin once
         id: check
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ inputs.force }}
         run: |
+          set -euo pipefail
           latest=$(python -m src.fetch_data --print-latest-commit)
-          current=$(python -c "import json; print(json.load(open('models/model_metadata.json'))['data_source'].get('commit') or '')")
+          current=$(python -m src.fetch_data --print-pinned-commit)
           echo "upstream: $latest   committed model: $current"
           echo "latest=$latest" >> "$GITHUB_OUTPUT"
-          if [ "$latest" != "$current" ] || [ "${{ inputs.force }}" = "true" ]; then
+          if [[ "$latest" != "$current" || "$FORCE" == true ]]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "No new data; nothing to do."
           fi
 
-      - name: Keep the committed model for comparison
+      - name: Train and verify against the committed release and pinned dataset
+        id: verify
         if: steps.check.outputs.changed == 'true'
-        run: cp -r models "$RUNNER_TEMP/previous_models"
-
-      - name: Download the latest source data
-        if: steps.check.outputs.changed == 'true'
-        run: python -m src.fetch_data --latest
-
-      - name: Retrain (held-out evaluation, then production refit)
-        if: steps.check.outputs.changed == 'true'
-        run: python -m src.train
-
-      - name: Run the test suite (incl. leakage and model-quality gates)
-        if: steps.check.outputs.changed == 'true'
-        run: pytest -q
-
-      - name: Quality gate against the committed model
-        if: steps.check.outputs.changed == 'true'
-        run: python -m src.quality_gate --previous-dir "$RUNNER_TEMP/previous_models"
-
-      - name: Commit the refreshed model
-        if: steps.check.outputs.changed == 'true'
+        shell: bash
+        env:
+          PIN: ${{ steps.check.outputs.latest }}
         run: |
+          set -euo pipefail
+          mv -T models "$RUNNER_TEMP/previous_models"
+          python -m src.fetch_data --commit "$PIN"
+          python -m src.train
+          digest=$(python -m src.release_verification inventory)
+          python -m pytest -q
+          python -m src.release_verification candidate --expected-commit "$PIN" \
+            --previous-dir "$RUNNER_TEMP/previous_models" --digest "$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Transfer only the authorized release
+        id: transfer
+        if: >-
+          success() && steps.authorize.outputs.publish == 'yes' &&
+          steps.check.outcome == 'success' && steps.verify.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-models-${{ github.run_attempt }}
+          path: |
+            models/*.json
+            models/*.joblib
+            !models/candidate_*.joblib
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: refresh
+    if: success() && needs.refresh.result == 'success' && needs.refresh.outputs.transfer == 'success'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.refresh.outputs.artifact }}
+          path: verified-models
+
+      - name: Check transferred bytes and commit only verified changes
+        id: stage
+        shell: bash
+        env:
+          ALLOW_PUBLICATION: ${{ vars.GIDIGBO_ALLOW_MODEL_PUBLICATION }}
+          PIN: ${{ needs.refresh.outputs.pin }}
+          DIGEST: ${{ needs.refresh.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$ALLOW_PUBLICATION" == true && "$GITHUB_REF" == refs/heads/main ]]
+          head=$(git rev-parse HEAD)
+          [[ "$head" == "$GITHUB_SHA" ]]
+          python3 -m src.release_verification stage --digest "$DIGEST" --from-dir verified-models
+          changes=$(git diff --cached --name-only)
+          if [[ -z "$changes" ]]; then echo "Model files unchanged."; exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add models/
-          if git diff --cached --quiet; then echo "Model files unchanged."; exit 0; fi
-          git commit -m "Refresh data and model (scrape_ufc_stats@${{ steps.check.outputs.latest }})"
-          git push
+          git commit -m "Refresh data and model (scrape_ufc_stats@$PIN)"
+          echo "push=yes" >> "$GITHUB_OUTPUT"
+
+      - name: Push with a process-local credential helper
+        if: success() && steps.stage.outcome == 'success' && steps.stage.outputs.push == 'yes'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git -c credential.helper= -c 'credential.helper=!provide() {
+            if [ "$1" = get ]; then
+              printf "username=x-access-token\npassword=%s\n" "$GITHUB_TOKEN"
+            fi
+          }; provide' push origin HEAD:refs/heads/main
