@@ -3,7 +3,8 @@
 `src.calibration_selection.select_forward_calibration` chooses between identity
 (`none`) and `sigmoid` for one frozen winner model. It runs in memory and
 returns immutable evidence. M6.1c.2 integrates the M6.1c.1 selector into
-winner training. The committed model files and quality gate are unchanged.
+winner training. M6.1c.3a validates the resulting JSON in the quality gate.
+The committed model files are unchanged.
 
 ## Caller contract
 
@@ -221,22 +222,59 @@ The selected method also appears in `model_metadata.json` as
 `calibration_method` and `production_fit.calibration`. The existing
 `estimator_class` there may name a pipeline wrapper.
 
-## M6.1c.3 quality-gate migration
+## M6.1c.3a quality gate
 
-Treat shipped artifacts without a protocol as legacy. Their validation
-losses equally weight two halves, including a reverse fit, over the full
-validation period. Do not relabel those scores or compare them directly
-with the new pooled scores.
+`src.quality_gate.check` calls the standard-library validator in
+`src.calibration_protocol`. The same checks apply to candidate reports
+through `check_release` and the CLI. No model loading or dataset access
+is needed. Existing release checks, including the selected validation
+loss ceiling of 0.68, still apply.
 
-The current gate checks finite metrics, selected-score agreement within
-1e-9, a 0.68 validation ceiling and other release safeguards. It cannot
-verify chronology. Before publication, add version-aware checks that
-retain legacy acceptance and reject unsupported or incomplete protocols.
-Rebuild membership from the pinned source to verify digests, dates,
-event counts, expanding histories and equal scoring coverage across
-families. Reconcile fold losses to pooled losses by fight count with
-numerical tolerance, then check the strict method and family decisions
-using stored full-precision scores. Verify backend and refit consistency
-and review the ceiling for the changed population. Exercise both shipped
-and clean-retrain CI paths and review automatic refresh controls. The
-existing workflow can publish changed choices after only the legacy gate.
+The shipped artifacts have no protocol. Their legacy scores equally
+weight two halves of the complete validation period and include a
+reverse fit. They remain subject to the existing checks. Do not compare
+these losses directly with pooled forward losses.
+
+An explicit protocol must be a complete `forward_pooled_v1` object.
+Nulls, unsupported versions and mixtures of legacy and forward evidence
+fail. Without a protocol, a forward selection rule or even one family
+backend, fold loss list or pooled digest signals incomplete evidence.
+If **every** forward marker is removed, JSON alone cannot distinguish
+the remaining fields from a legacy report.
+
+The validator fixes the v1 schedule, metric, clip, tie rule, grid order,
+margin and allowed classifier backends independently of the submitted
+values. Observed populations must fit their scheduled half-open windows.
+Each new fit includes the entire previous fit and scoring window. Event
+counts add across those windows because the planner requires one date
+per event. Multiple events may share a date. The pool covers all scoring
+folds and the full validation split includes the initial history. Both
+reports must agree with the resulting splits and protected test boundary.
+
+For each family and candidate the gate recomputes the pooled mean as
+`math.fsum(fold_loss * scoring_fights) / total_scoring_fights`. Regrouping
+float64 operations can change the last bits relative to the trainer's
+single mean across fights. The gate uses the historical full-precision
+verification tolerance of 1e-12 nats per fight, absolute only, for this
+reconciliation. All decisions use stored full-precision pooled scores
+without tolerance. The selected loss must equal the chosen score exactly.
+Sigmoid must strictly improve on identity. The lowest family score wins
+in grid order unless logistic regression is less than 0.002 above it.
+An excess of exactly 0.002 leaves the minimum in place.
+
+The selected method must match metadata and production calibration in
+both refit modes. Logistic regression has a `Pipeline` estimator and a
+`LogisticRegression` backend. For the other families the estimator names
+the classifier directly, including `HistGradientBoostingClassifier` when
+used as the XGBoost fallback.
+
+## Remaining work for M6.1c.3b
+
+A digest with valid syntax and matching family references cannot establish
+the underlying membership. Fold losses are positional, so a permutation
+that preserves both weighted means cannot be detected from these summaries.
+Reconstruct populations independently from pinned inputs and verify IDs,
+digests, event counts, dates, expanding histories and equal scoring coverage.
+Review the ceiling for the changed population, enforce release checks in
+both shipped and clean-retrain workflows, and add automatic publication
+safeguards before promoting any changed choices.

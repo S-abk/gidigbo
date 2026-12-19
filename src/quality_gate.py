@@ -17,6 +17,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from src.calibration_protocol import validate_calibration_protocol
 from src.config import MODELS_DIR
 
 # ---------------------------------------------------------------------------
@@ -82,6 +83,14 @@ def _fmt_int(value: int) -> str:
     return str(value)
 
 
+def _describe(value: Any) -> str:
+    """Even a malformed container can contain integers beyond Python's digit limit."""
+    try:
+        return repr(value)
+    except (ValueError, RecursionError):
+        return f"<unprintable {type(value).__name__}>"
+
+
 def _validate_finite_float(
     value: Any,
     field: str,
@@ -97,7 +106,7 @@ def _validate_finite_float(
         fails.append(f"{field}: missing required value (expected {expected_desc})")
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        fails.append(f"{field}: got {value!r} (expected {expected_desc})")
+        fails.append(f"{field}: got {_describe(value)} (expected {expected_desc})")
         return None
     try:
         fval = float(value)
@@ -144,7 +153,7 @@ def _validate_int(value: Any, field: str, fails: list[str], *, min_value: int = 
         fails.append(f"{field}: missing required value (expected {expected})")
         return None
     if isinstance(value, bool) or not isinstance(value, int):
-        fails.append(f"{field}: got {value!r} (expected {expected})")
+        fails.append(f"{field}: got {_describe(value)} (expected {expected})")
         return None
     if value < min_value:
         fails.append(f"{field}: got {_fmt_int(value)} (expected {expected})")
@@ -157,7 +166,7 @@ def _validate_bool(value: Any, field: str, fails: list[str]) -> bool | None:
         fails.append(f"{field}: missing required value (expected boolean)")
         return None
     if not isinstance(value, bool):
-        fails.append(f"{field}: got {value!r} (expected boolean)")
+        fails.append(f"{field}: got {_describe(value)} (expected boolean)")
         return None
     return value
 
@@ -167,7 +176,7 @@ def _validate_non_empty_str(value: Any, field: str, fails: list[str]) -> str | N
         fails.append(f"{field}: missing required value (expected non-empty string)")
         return None
     if not isinstance(value, str) or not value.strip():
-        fails.append(f"{field}: got {value!r} (expected non-empty string)")
+        fails.append(f"{field}: got {_describe(value)} (expected non-empty string)")
         return None
     return value
 
@@ -185,12 +194,12 @@ def _parse_iso_date(value: Any, field: str, fails: list[str]) -> date | None:
         fails.append(f"{field}: missing required value (expected ISO date YYYY-MM-DD)")
         return None
     if not isinstance(value, str) or not _ISO_DATE_RE.match(value):
-        fails.append(f"{field}: got {value!r} (expected ISO date YYYY-MM-DD)")
+        fails.append(f"{field}: got {_describe(value)} (expected ISO date YYYY-MM-DD)")
         return None
     try:
         return date.fromisoformat(value)
     except ValueError:
-        fails.append(f"{field}: invalid calendar date {value!r} (expected valid ISO date YYYY-MM-DD)")
+        fails.append(f"{field}: invalid calendar date {_describe(value)} (expected valid ISO date YYYY-MM-DD)")
         return None
 
 
@@ -200,7 +209,7 @@ def _get_mapping(container: dict, key: str, field: str, fails: list[str]) -> dic
         return None
     value = container[key]
     if not isinstance(value, dict):
-        fails.append(f"{field}: got {type(value).__name__} ({value!r}), expected object")
+        fails.append(f"{field}: got {type(value).__name__} ({_describe(value)}), expected object")
         return None
     return value
 
@@ -213,7 +222,7 @@ def _get_list(
         return None
     value = container[key]
     if not isinstance(value, list):
-        fails.append(f"{field}: got {type(value).__name__} ({value!r}), expected list")
+        fails.append(f"{field}: got {type(value).__name__} ({_describe(value)}), expected list")
         return None
     if non_empty and not value:
         fails.append(f"{field}: got empty list (expected non-empty list)")
@@ -239,7 +248,7 @@ def _load_json_object(path: Path, label: str, fails: list[str]) -> dict | None:
         return None
     try:
         parsed = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         fails.append(f"{label}: malformed JSON at {path} ({exc})")
         return None
     except ValueError as exc:
@@ -275,7 +284,7 @@ def validate_round_split(round_split: Any, *, field_prefix: str = "round_split.j
     """Validate round-of-finish conditional distributions for 3- and 5-round bouts."""
     if not isinstance(round_split, dict):
         return [
-            f"{field_prefix}: got {type(round_split).__name__} ({round_split!r}), "
+            f"{field_prefix}: got {type(round_split).__name__} ({_describe(round_split)}), "
             "expected object mapping round counts to probability lists"
         ]
     fails: list[str] = []
@@ -287,7 +296,7 @@ def validate_round_split(round_split: Any, *, field_prefix: str = "round_split.j
             continue
         probs = round_split[key]
         if not isinstance(probs, list):
-            fails.append(f"{entry_field}: got {type(probs).__name__} ({probs!r}), expected list of {k} probabilities")
+            fails.append(f"{entry_field}: got {type(probs).__name__} ({_describe(probs)}), expected list of {k} probabilities")
             continue
         if len(probs) != k:
             fails.append(f"{entry_field}: got {len(probs)} entries, expected {k} entries")
@@ -338,7 +347,7 @@ def _check_data_source(
             commit = ds["commit"]
             if not isinstance(commit, str) or not _GIT_SHA_RE.match(commit):
                 fails.append(
-                    f"{prefix}.commit: got {commit!r} (expected 40-character lowercase hex git SHA or null)"
+                    f"{prefix}.commit: got {_describe(commit)} (expected 40-character lowercase hex git SHA or null)"
                 )
     latest_date = _parse_iso_date(ds.get("latest_fight_date", _MISSING), f"{prefix}.latest_fight_date", fails)
     return n_fights, n_binary, latest_date
@@ -425,7 +434,7 @@ def _parse_test_results(
     sample_sizes: dict[str, int] = {}
     for idx, row in enumerate(raw_rows):
         if not isinstance(row, dict):
-            fails.append(f"{prefix}[{idx}]: got {type(row).__name__} ({row!r}), expected object")
+            fails.append(f"{prefix}[{idx}]: got {type(row).__name__} ({_describe(row)}), expected object")
             continue
         name = _validate_non_empty_str(row.get("model", _MISSING), f"{prefix}[{idx}].model", fails)
         if name is None:
@@ -506,7 +515,7 @@ def _check_winner_model(evaluation: dict, fails: list[str]) -> dict[str, Any]:
         for model_name, entry in validation.items():
             entry_prefix = f"evaluation.validation[{model_name}]"
             if not isinstance(entry, dict):
-                fails.append(f"{entry_prefix}: got {type(entry).__name__} ({entry!r}), expected object")
+                fails.append(f"{entry_prefix}: got {type(entry).__name__} ({_describe(entry)}), expected object")
                 continue
             val_ll = _validate_log_loss(
                 entry.get("validation_log_loss_crossfit", _MISSING),
@@ -691,7 +700,7 @@ def _check_production_fit(
         elif not isinstance(agree, dict):
             fails.append(
                 "meta.production_fit.agreement_with_evaluated_on_test: "
-                f"got {type(agree).__name__} ({agree!r}), expected object"
+                f"got {type(agree).__name__} ({_describe(agree)}), expected object"
             )
         else:
             _check_agreement(agree, fails, refit_on_all_data=True)
@@ -715,7 +724,7 @@ def _check_production_fit(
             if not isinstance(agree, dict):
                 fails.append(
                     "meta.production_fit.agreement_with_evaluated_on_test: "
-                    f"got {type(agree).__name__} ({agree!r}), expected object"
+                    f"got {type(agree).__name__} ({_describe(agree)}), expected object"
                 )
             else:
                 _check_agreement(agree, fails, refit_on_all_data=False)
@@ -851,7 +860,7 @@ def _check_method_share_dict(mm: dict, key: str, fails: list[str]) -> None:
     prefix = f"evaluation.method_model.{key}"
     shares = mm[key]
     if not isinstance(shares, dict):
-        fails.append(f"{prefix}: got {type(shares).__name__} ({shares!r}), expected object")
+        fails.append(f"{prefix}: got {type(shares).__name__} ({_describe(shares)}), expected object")
         return
     vals: list[float] = []
     for cls in METHOD_CLASSES:
@@ -892,7 +901,7 @@ def _check_method_production_fit(
             fails.append(f"{prefix}: missing required object when meta.production_fit.refit_on_all_data is True")
         return
     if not isinstance(raw, dict):
-        fails.append(f"{prefix}: got {type(raw).__name__} ({raw!r}), expected object")
+        fails.append(f"{prefix}: got {type(raw).__name__} ({_describe(raw)}), expected object")
         return
     mpf_start = _parse_iso_date(raw.get("start", _MISSING), f"{prefix}.start", fails)
     mpf_end = _parse_iso_date(raw.get("end", _MISSING), f"{prefix}.end", fails)
@@ -1034,7 +1043,7 @@ def _check_method_model(
 
     classes = _get_list(mm, "classes", f"{prefix}.classes", fails, non_empty=True)
     if classes is not None and classes != list(METHOD_CLASSES):
-        fails.append(f"{prefix}.classes: got {classes!r}, expected {list(METHOD_CLASSES)!r}")
+        fails.append(f"{prefix}.classes: got {_describe(classes)}, expected {list(METHOD_CLASSES)!r}")
 
     mm_c = _validate_positive_float(mm.get("C", _MISSING), f"{prefix}.C", fails)
     mm_min_date = _parse_iso_date(mm["min_train_date"], f"{prefix}.min_train_date", fails) if "min_train_date" in mm else None
@@ -1081,7 +1090,7 @@ def _check_method_model(
     if "holdout_log_loss_by_C" in mm:
         holdout = mm["holdout_log_loss_by_C"]
         if not isinstance(holdout, dict) or not holdout:
-            fails.append(f"{prefix}.holdout_log_loss_by_C: got {holdout!r}, expected non-empty object")
+            fails.append(f"{prefix}.holdout_log_loss_by_C: got {_describe(holdout)}, expected non-empty object")
         else:
             for c_key, c_loss in holdout.items():
                 _validate_log_loss(c_loss, f"{prefix}.holdout_log_loss_by_C[{c_key!r}]", fails)
@@ -1173,7 +1182,7 @@ def _check_previous_release(
     prev_ll: float | None = None
 
     if not isinstance(prev_eval, dict):
-        fails.append(f"prev_eval: got {type(prev_eval).__name__} ({prev_eval!r}), expected object")
+        fails.append(f"prev_eval: got {type(prev_eval).__name__} ({_describe(prev_eval)}), expected object")
     else:
         prev_sel = _validate_selected_model_name(
             prev_eval.get("selected_model", _MISSING), "prev_eval.selected_model", fails
@@ -1192,7 +1201,7 @@ def _check_previous_release(
 
     prev_reconciled = False
     if not isinstance(prev_meta, dict):
-        fails.append(f"prev_meta: got {type(prev_meta).__name__} ({prev_meta!r}), expected object")
+        fails.append(f"prev_meta: got {type(prev_meta).__name__} ({_describe(prev_meta)}), expected object")
     else:
         prev_n, _, prev_latest_date = _check_data_source(
             prev_meta, fails, prefix="prev_meta.data_source", enforce_min_fights=False
@@ -1246,10 +1255,10 @@ def check(
 
     meta_ok = isinstance(meta, dict)
     if not meta_ok:
-        fails.append(f"meta: got {type(meta).__name__} ({meta!r}), expected object")
+        fails.append(f"meta: got {type(meta).__name__} ({_describe(meta)}), expected object")
     eval_ok = isinstance(evaluation, dict)
     if not eval_ok:
-        fails.append(f"evaluation: got {type(evaluation).__name__} ({evaluation!r}), expected object")
+        fails.append(f"evaluation: got {type(evaluation).__name__} ({_describe(evaluation)}), expected object")
 
     n_fights: int | None = None
     n_binary: int | None = None
@@ -1286,6 +1295,7 @@ def check(
 
     if meta_ok and eval_ok:
         _check_metadata_consistency(meta, winner, meta_periods, eval_periods, fails)
+        fails.extend(validate_calibration_protocol(meta, evaluation))
 
     if round_split is not _UNSET:
         fails.extend(validate_round_split(round_split, field_prefix="round_split.json"))
