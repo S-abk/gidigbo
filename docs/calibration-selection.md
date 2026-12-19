@@ -4,7 +4,10 @@
 (`none`) and `sigmoid` for one frozen winner model. It runs in memory and
 returns immutable evidence. M6.1c.2 integrates the M6.1c.1 selector into
 winner training. M6.1c.3a validates the resulting JSON in the quality gate.
-The committed model files are unchanged.
+The [M6.1c.5 release decision](calibration-release-decision.md) records the
+M6.1c.4 controlled run, its paired historical comparison and the reasons
+for retaining the committed legacy artifacts. This forward-only procedure
+remains approved for future controlled retraining.
 
 ## Caller contract
 

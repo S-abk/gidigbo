@@ -9,9 +9,9 @@ Estimates **the probability that Fighter A beats Fighter B** for any two UFC fig
 and when the fight is likely to end. It uses historical UFCStats data, leakage-safe pre-fight
 features, chronologically validated models and a Streamlit app.
 
-**Live app: [gidigbo.streamlit.app](https://gidigbo.streamlit.app).** A weekly workflow
-retrains the model on new fight data and redeploys it automatically. Everything also runs
-locally; see the Quick start below.
+**Live app: [gidigbo.streamlit.app](https://gidigbo.streamlit.app).** The
+[2026-12-19 release decision](docs/calibration-release-decision.md) retained the committed
+models. Automatic refresh remains disabled. See Quick start below to run locally.
 
 > These probabilities are statistical model estimates, not guarantees. This project gives no
 > betting advice.
@@ -108,7 +108,8 @@ ufc_predictor/
 
 Source: [Greco1899/scrape_ufc_stats](https://github.com/Greco1899/scrape_ufc_stats), a daily-refreshed
 scrape of [ufcstats.com](http://ufcstats.com). The source commit used for training is stored in
-`models/model_metadata.json`. The current build covers fights from **1994-03-11 to 2026-09-26**.
+`models/model_metadata.json`. The October 2026 snapshot below covers fights from
+**1994-03-11 to 2026-09-26**.
 
 | File | Used for |
 |------|----------|
@@ -265,7 +266,7 @@ In the raw data the winner is listed first **64% of the time** (5,617 W/L vs 3,1
 ## Chronological validation
 
 A random split would let the model learn from fights *after* the ones it is tested on, and would
-mix the same fighters' futures into training. Splits are therefore by date:
+mix the same fighters' futures into training. The October 2026 snapshot used these date splits.
 
 | Period | Dates | Fights |
 |--------|-------|--------|
@@ -273,7 +274,13 @@ mix the same fighters' futures into training. Splits are therefore by date:
 | Validation | 2022-01-15 → 2023-12-16 | 1,010 |
 | Test | 2024-01-13 → 2026-09-26 | 1,437 |
 
-The 261 fights before 2001 are used only as fighter history.
+The 261 fights before 2001 in that snapshot supplied only fighter history.
+
+**Current training procedure.** The [controlled retraining experiment](docs/calibration-release-decision.md)
+used the following steps and a later data cutoff of 2026-12-12. Logistic regression with
+`C=0.01` and identity calibration won outright. The incumbent and candidate agreed on all
+1,565 protected picks. The experiment demonstrated no practical or statistical improvement,
+so the committed legacy release remains in use.
 
 1. **Walk-forward CV** inside the training period: test on each of 2017–2021, training on all prior
    years. This picks hyperparameters from small grids.
@@ -284,15 +291,15 @@ The 261 fights before 2001 are used only as fighter history.
    with one vote per fight. Exact ties keep identity. Isotonic remains excluded as described in
    [Glicko rating: backtest](#glicko-rating-backtest).
 4. **Family selection** takes the lowest selected pooled loss in grid order. Logistic regression
-   wins if its excess loss is strictly below 0.002. Each evaluated model gets a fresh calibration
-   fit on the full validation period, including the initial history.
+   wins if its excess loss is strictly below 0.002. For evaluated models using sigmoid,
+   the trainer fits a fresh calibrator on full validation, including the initial history.
 5. **The test set is scored once,** after selection.
-6. **Production refit.** The deployed model is the chosen configuration (same model family,
-   hyperparameters and calibration method) refit on *every* fight from 2001 through the latest
-   event. Nothing is re-chosen at this step. If a calibrator is selected, it is fit on out-of-time
-   predictions: each year from 2022 on is predicted by a model trained only on earlier fights.
+6. **Production refit.** The trainer refits the chosen configuration (same model family,
+   hyperparameters and calibration method) on every eligible fight from 2001 through the latest
+   event. Sigmoid calibration uses yearly predictions starting in 2022. For each year, the
+   model trains only on earlier fights. Publication requires separate authorization.
 
-**Historical results below** used the earlier bidirectional two-half validation procedure.
+**October 2026 results below** used the earlier bidirectional two-half validation procedure.
 The shipped artifacts predate `forward_pooled_v1`. Their validation losses cover a different
 population and cannot be compared directly with new training scores.
 
@@ -300,10 +307,10 @@ Selected: **logistic regression** (C = 0.01, no extra calibration: cross-fitting
 logistic regression already as well calibrated as Platt scaling). Its cross-fitted validation log loss
 was 0.6473, versus 0.6495 for XGBoost and 0.6569 for random forest.
 
-- **The metrics below come from the held-out run.** That run trained through 2021, chose on 2022–23
-  and scored 2024+; it is saved as `models/evaluated_model.joblib`.
-- **The deployed `model.joblib` is the refit.** It learned from 8,493 fights through the latest event
-  and changes test-period predictions by 1.9 points on average.
+- **The October held-out run** trained through 2021, chose on 2022–23 and scored fights from
+  2024 through September 2026.
+- **The October refit** learned from 8,493 fights and changed test-period predictions by
+  1.9 points on average.
 - **No held-out score exists for the refit itself,** since it has seen every fight. This is the
   standard trade: estimate performance on held-out data, then deploy the same recipe trained on
   everything.
@@ -601,7 +608,7 @@ The app is a single Streamlit script with its trained models committed, so any h
 3. Under *Advanced settings*, choose **Python 3.12**. No secrets are needed.
 
 On its first start the app downloads the source data and builds the dataset (~30 s). After that it
-starts in a few seconds. Every push to `main` redeploys the app, including the weekly refresh. If the
+starts in a few seconds. Every push to `main` redeploys the app. If the
 new model was trained on a different upstream commit, the app re-downloads the matching data by
 itself.
 
