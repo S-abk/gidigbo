@@ -2,13 +2,15 @@
 import copy
 import json
 import math
+from datetime import date
+from itertools import combinations
 
 import pandas as pd
 import pytest
 
 from src import train
-from src.calibration_selection import CalibrationSelection, LogLosses
-from src.chronological_benchmark import plan_benchmark
+from src.calibration_selection import CalibrationSelection, LogLosses, Prediction, _losses
+from src.chronological_benchmark import Fight, plan_benchmark
 from src.config import MODELS_DIR
 from src.quality_gate import check, check_release, load, main
 from test_model_quality import _write_release_dir, make_synthetic_release
@@ -277,14 +279,41 @@ def _declare(release, winner):
     meta["estimator_class"] = "Pipeline" if winner == LR else ev["validation"][winner]["estimator_backend"]
 
 
+@pytest.mark.parametrize("fault", ["winner", "unselected", "membership"])
+def test_review_reproductions_fail_complete_release(release, tmp_path, fault):
+    ev = release[1]
+    entry = ev["validation"][RF]
+    folds = entry["calibration_fold_log_loss"]
+    if fault == "winner":
+        # Weights 2, 3, 5 give .528 and would displace logistic regression.
+        folds[0]["none"] = 0.
+        entry["calibration_crossfit_log_loss"]["none"] = .528
+        entry.update(calibration_method="none", validation_log_loss_crossfit=.528)
+        _declare(release, RF)
+        field = "calibration_fold_log_loss[0].none"
+    elif fault == "unselected":
+        for pair in folds:
+            pair["none"] = 1e100
+        entry["calibration_crossfit_log_loss"]["none"] = 1e100
+        field = "calibration_fold_log_loss[0].none"
+    else:
+        windows = ev["calibration_protocol"]["folds"]
+        windows[2]["scoring"]["fight_ids_sha256"] = windows[0]["scoring"]["fight_ids_sha256"]
+        field = "folds[2].scoring.fight_ids_sha256"
+    failures = check_release(_write_release_dir(tmp_path, release=release))
+    assert any(field in failure for failure in failures), failures
+
+
 @pytest.mark.parametrize(("delta", "winner"), [
     (math.nextafter(.002, 0), LR), (.002, RF), (math.nextafter(.002, 1), RF),
 ])
 def test_strict_margin_and_grid_tie_independent_of_object_key_order(release, delta, winner):
     entries = release[1]["validation"]
-    # Zero makes the exact margin and both adjacent floats representable.
+    # A binary offset keeps all three differences exactly representable.
+    minimum = 2**-12
+    assert (minimum + delta) - minimum == delta
     for family in entries:
-        _constant(entries[family], delta if family == LR else 0.)
+        _constant(entries[family], minimum + delta if family == LR else minimum)
     release[1]["validation"] = dict(reversed(entries.items()))
     _declare(release, winner)
     assert check(*release[:2]) == []
@@ -365,4 +394,81 @@ def test_distinct_events_can_share_a_date(release):
     protocol = release[1]["calibration_protocol"]
     protocol["folds"][2]["scoring"]["n_events"] = 2
     protocol["pooled"]["n_events"] = 4
+    assert check(*release[:2]) == []
+
+
+@pytest.mark.parametrize("family", [LR, RF, XGB])
+@pytest.mark.parametrize("candidate", ["none", "sigmoid"])
+@pytest.mark.parametrize("pooled", [False, True], ids=["fold", "pool"])
+@pytest.mark.parametrize("bad", [0., 1e-6, -math.log(1e-6) + 5e-13, 1e100])
+def test_clipped_loss_bounds(release, family, candidate, pooled, bad):
+    entry = release[1]["validation"][family]
+    if pooled:
+        entry["calibration_crossfit_log_loss"][candidate] = bad
+        field = "calibration_crossfit_log_loss"
+    else:
+        entry["calibration_fold_log_loss"][2][candidate] = bad
+        field = "calibration_fold_log_loss[2]"
+    # A weighted-mean mismatch alone would not establish the bounds check.
+    _reject(release, f"validation[{family}].{field}.{candidate}: expected clipped log loss")
+
+
+@pytest.mark.parametrize("label", [0, 1])
+@pytest.mark.parametrize("prediction", [0., 1.])
+def test_selector_clipped_endpoints(release, label, prediction):
+    # Pass saturated predictions through the actual float64 scorer.
+    rows = tuple(Prediction(Fight(str(i), "event", date(2023, 1, 1)), 1, label,
+                            prediction, prediction) for i in range(10))
+    entry = release[1]["validation"][RF]
+    _constant(entry, _losses(rows).none)
+    for pair, fold in zip(entry["calibration_fold_log_loss"], (rows[:2], rows[2:5], rows[5:]), strict=True):
+        losses = _losses(fold)
+        pair.update(none=losses.none, sigmoid=losses.sigmoid)
+    if prediction == label:
+        _declare(release, RF)
+    assert check(*release[:2]) == []
+
+
+@pytest.mark.parametrize(("score", "winner"), [
+    (math.nextafter(-math.log(1 - 1e-6), math.inf), RF),
+    (math.nextafter(-math.log(1e-6), 0.), LR),
+    (math.nextafter(-math.log1p(-1e-6), 0.), RF),
+    (math.nextafter(-math.log(1e-6), math.inf), LR),
+])
+def test_interior_and_roundoff_at_clipped_limits(release, score, winner):
+    _constant(release[1]["validation"][RF], score)
+    _declare(release, winner)
+    assert check(*release[:2]) == []
+
+
+def test_clipping_bounds_are_specific_to_forward_calibration(release):
+    release[1]["validation"][LR]["walk_forward_cv_log_loss"] = 0.
+    assert check(*release[:2]) == []
+    meta, ev, _ = make_synthetic_release()
+    ev["validation"][RF]["calibration_crossfit_log_loss"]["none"] = 1e100
+    assert check(meta, ev) == []
+
+
+@pytest.mark.parametrize(("first", "second"), list(combinations(range(8), 2)))
+def test_distinct_populations_cannot_reuse_digest(release, first, second):
+    ev = release[1]
+    protocol = ev["calibration_protocol"]
+    populations = [protocol["base"]]
+    for fold in protocol["folds"]:
+        populations.extend([fold["calibration"], fold["scoring"]])
+    populations.append(protocol["pooled"])
+    populations[second]["fight_ids_sha256"] = populations[first]["fight_ids_sha256"]
+    # Keep all references consistent even when the pool itself is corrupted.
+    for entry in ev["validation"].values():
+        entry["pooled_fight_ids_sha256"] = protocol["pooled"]["fight_ids_sha256"]
+    _reject(release, "fight_ids_sha256: must differ from")
+
+
+def test_trainer_references_are_deliberately_shared(release):
+    ev = release[1]
+    protocol = ev["calibration_protocol"]
+    assert protocol["initial_history"] == "folds[0].calibration"
+    assert {entry["pooled_fight_ids_sha256"] for entry in ev["validation"].values()} == {
+        protocol["pooled"]["fight_ids_sha256"]
+    }
     assert check(*release[:2]) == []

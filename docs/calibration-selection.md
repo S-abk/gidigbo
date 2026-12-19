@@ -251,6 +251,23 @@ per event. Multiple events may share a date. The pool covers all scoring
 folds and the full validation split includes the initial history. Both
 reports must agree with the resulting splits and protected test boundary.
 
+The base, three expanding histories, three scoring windows and pool must
+have eight distinct membership digests. Each history adds nonempty windows
+and includes initial fights absent from the pool. The pool contains all
+three disjoint scoring windows. The initial-history pointer and the family
+pool digests deliberately refer back to these populations.
+
+Clipping fixes the range of every per-fight loss and therefore every
+fold and pooled mean for both candidates. With `a = 1e-6` and `b = 1 - a`,
+the lower bound is `min(-log(b), -log1p(-a))` and the upper bound is
+`-log(min(a, 1 - b))`, approximately 0.0000010000005 and 13.815510558
+nats. Evaluating both winning sides accounts for binary64 subtraction
+rounding. For bounds alone the gate allows 64 units in the last place
+at each endpoint (about 1.4e-20 and 1.1e-13 nats respectively). This
+covers rounding in the logarithm, successive levels of pairwise float64
+summation and division without applying the larger pooling tolerance
+to the lower limit.
+
 For each family and candidate the gate recomputes the pooled mean as
 `math.fsum(fold_loss * scoring_fights) / total_scoring_fights`. Regrouping
 float64 operations can change the last bits relative to the trainer's

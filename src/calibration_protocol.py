@@ -13,6 +13,16 @@ _BASE = "2001-01-01"
 _CALIBRATION = "2022-01-01"
 _EDGES = ("2022-07-01", "2023-01-01", "2023-07-01", "2024-01-01")
 _MARGIN = 0.002
+_CLIP_LOW = 1e-6
+_CLIP_HIGH = 1 - _CLIP_LOW
+# The winning probability is p or 1-p. Evaluate both orientations since
+# subtraction in binary64 need not recover the opposite clipping endpoint.
+_MIN_LOSS = min(-math.log(_CLIP_HIGH), -math.log1p(-_CLIP_LOW))
+_MAX_LOSS = -math.log(min(_CLIP_LOW, 1 - _CLIP_HIGH))
+# Allow a few dozen last-place units for log, pairwise summation and division
+# at each endpoint separately. These limits never enter selection decisions.
+_LOWER_BOUND = _MIN_LOSS - 64 * math.ulp(_MIN_LOSS)
+_UPPER_BOUND = _MAX_LOSS + 64 * math.ulp(_MAX_LOSS)
 _BACKENDS = {
     "logistic_regression": ("LogisticRegression",),
     "random_forest": ("RandomForestClassifier",),
@@ -63,7 +73,7 @@ def _day(value: object, path: str) -> str:
     raise _Invalid(f"{path}: expected a valid YYYY-MM-DD date")
 
 
-def _population(value: object, path: str, lower: str, upper: str) -> dict:
+def _population(value: object, path: str, lower: str, upper: str, seen: dict[str, str]) -> dict:
     pop = _object(value, path)
     start = _day(pop.get("start"), f"{path}.start")
     end = _day(pop.get("end"), f"{path}.end")
@@ -79,6 +89,9 @@ def _population(value: object, path: str, lower: str, upper: str) -> dict:
     digest = pop.get("fight_ids_sha256")
     if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
         raise _Invalid(f"{path}.fight_ids_sha256: expected a lowercase SHA-256 digest")
+    if digest in seen:
+        raise _Invalid(f"{path}.fight_ids_sha256: must differ from {seen[digest]}.fight_ids_sha256")
+    seen[digest] = path
     return pop
 
 
@@ -87,11 +100,14 @@ def _schedule(protocol: dict) -> tuple[dict, dict, list[int]]:
     _expect(protocol, _PROTOCOL, version="forward_pooled_v1",
             metric="pooled natural log loss per fight", direction="minimize",
             pooling="one equal weight per scored fight across all folds",
-            tie_break="prefer none on exact equality", probability_clip=[1e-6, 1 - 1e-6],
+            tie_break="prefer none on exact equality", probability_clip=[_CLIP_LOW, _CLIP_HIGH],
             family_order=list(_BACKENDS), simplicity_margin=_MARGIN,
             base_start=_BASE, calibration_start=_CALIBRATION, min_calibration_fights=1,
             initial_history="folds[0].calibration")
-    base = _population(protocol.get("base"), f"{_PROTOCOL}.base", _BASE, _CALIBRATION)
+    # All eight v1 populations differ. The initial-history and family pool
+    # references point to existing populations and are checked separately.
+    seen: dict[str, str] = {}
+    base = _population(protocol.get("base"), f"{_PROTOCOL}.base", _BASE, _CALIBRATION, seen)
     folds = _folds(protocol.get("folds"), f"{_PROTOCOL}.folds")
     scores = []
     history = {}
@@ -99,8 +115,8 @@ def _schedule(protocol: dict) -> tuple[dict, dict, list[int]]:
         path = f"{_PROTOCOL}.folds[{i}]"
         fold = _object(folds[i], path)
         _expect(fold, path, scoring_start=lower, scoring_end_exclusive=upper)
-        fit = _population(fold.get("calibration"), f"{path}.calibration", _CALIBRATION, lower)
-        score = _population(fold.get("scoring"), f"{path}.scoring", lower, upper)
+        fit = _population(fold.get("calibration"), f"{path}.calibration", _CALIBRATION, lower, seen)
+        score = _population(fold.get("scoring"), f"{path}.scoring", lower, upper, seen)
         if history:
             _expect(fit, f"{path}.calibration", **history)
         # Each event has one date, so counts add across disjoint windows.
@@ -109,7 +125,7 @@ def _schedule(protocol: dict) -> tuple[dict, dict, list[int]]:
                        n_events=fit["n_events"] + score["n_events"])
         scores.append(score)
 
-    pool = _population(protocol.get("pooled"), f"{_PROTOCOL}.pooled", _EDGES[0], _EDGES[-1])
+    pool = _population(protocol.get("pooled"), f"{_PROTOCOL}.pooled", _EDGES[0], _EDGES[-1], seen)
     weights = [s["n_fights"] for s in scores]
     _expect(pool, f"{_PROTOCOL}.pooled", start=scores[0]["start"], end=scores[-1]["end"],
             n_fights=sum(weights), n_events=sum(s["n_events"] for s in scores))
@@ -121,8 +137,8 @@ def _schedule(protocol: dict) -> tuple[dict, dict, list[int]]:
 
 def _loss(value: object, path: str) -> float:
     # Compare before conversion so even integers too large for float fail cleanly.
-    if type(value) not in (int, float) or not 0 <= value <= sys.float_info.max:
-        raise _Invalid(f"{path}: expected a finite nonnegative loss")
+    if type(value) not in (int, float) or not _LOWER_BOUND <= value <= _UPPER_BOUND:
+        raise _Invalid(f"{path}: expected clipped log loss in [{_LOWER_BOUND}, {_UPPER_BOUND}]")
     return value
 
 
