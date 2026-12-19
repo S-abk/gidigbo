@@ -325,3 +325,120 @@ def test_nonfinite_tuning_loss_aborts(history, monkeypatch):
     monkeypatch.setattr(train, "walk_forward_cv", lambda *_: np.nan)
     with pytest.raises(ValueError, match="nonfinite walk-forward"):
         train.select_winner(*train.development_split(history))
+
+
+@pytest.mark.parametrize("winner", [1, 2])
+def test_backdated_protected_fight_stops_training_before_features(history, monkeypatch, tmp_path, winner):
+    fights, apps = history["fights"], history["appearances"]
+    protected = fights.fight_id == "7-0"
+    assert fights.loc[protected, "event_date"].item() == pd.Timestamp("2024-01-01")
+    fights.loc[protected, "winner_side"] = winner
+    pair = apps.fight_id == "7-0"
+    apps.loc[pair, "event_date"] = pd.Timestamp("2022-05-01")
+    apps.loc[pair, "result"] = ["W", "L"] if winner == 1 else ["L", "W"]
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid appearance history reached feature construction, training or model output")
+
+    monkeypatch.setattr(train, "build_all", lambda save: history)
+    monkeypatch.setattr(train, "MODELS_DIR", tmp_path)
+    for name in ("build_training_table", "walk_forward_cv", "fit_fight_model", "select_forward_calibration"):
+        monkeypatch.setattr(train, name, forbidden)
+    monkeypatch.setattr(train.joblib, "dump", forbidden)
+    with pytest.raises(ValueError, match="appearance.*date"):
+        train.main()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("fight_id,day", [
+    ("4-0", "2024-01-01"),  # development moved beyond cutoff
+    ("4-0", "2022-05-01"),  # still within development
+    ("7-0", "2025-01-01"),  # still protected
+    ("0-0", "1999-01-02"),  # before the base period
+    ("3-0", "2022-01-01 12:00"),
+    ("3-0", None),
+    ("7-0", None),
+])
+def test_appearance_date_must_match_source(history, fight_id, day):
+    apps = history["appearances"]
+    i = apps.index[apps.fight_id == fight_id][0]
+    apps.loc[i, "event_date"] = pd.Timestamp(day) if day else pd.NaT
+    with pytest.raises(ValueError, match="appearance.*date"):
+        train.development_split(history)
+
+
+def test_malformed_appearance_date(history):
+    apps = history["appearances"]
+    apps["event_date"] = apps.event_date.astype(object)
+    apps.loc[0, "event_date"] = "not-a-date"
+    with pytest.raises(ValueError, match="appearance.*date"):
+        train.development_split(history)
+
+
+@pytest.mark.parametrize("column", ["fight_id", "fighter_id", "event_date"])
+@pytest.mark.parametrize("duplicate", [True, False])
+def test_required_appearance_columns(history, column, duplicate):
+    apps = history["appearances"]
+    history["appearances"] = pd.concat([apps, apps[[column]]], axis=1) if duplicate else apps.drop(columns=column)
+    with pytest.raises(ValueError, match="appearance.*columns"):
+        train.development_split(history)
+
+
+@pytest.mark.parametrize("bad_id", [None, " ", "3-1"])
+def test_source_fight_identity_must_be_valid_and_unique(history, bad_id):
+    fights = history["fights"]
+    fights.loc[fights.fight_id == "3-0", "fight_id"] = bad_id
+    with pytest.raises(ValueError, match="fight_id"):
+        train.development_split(history)
+
+
+def test_explicit_opponents_checked_only_for_development(history):
+    apps = history["appearances"]
+    apps["opponent_id"] = apps.groupby("fight_id").fighter_id.transform(lambda ids: ids.iloc[::-1].to_numpy())
+    apps.loc[apps.event_date >= train.TEST_START, "opponent_id"] = None
+    train.development_split(history)
+    apps.loc[0, "opponent_id"] = "unrelated"
+    with pytest.raises(ValueError, match="opponent"):
+        train.development_split(history)
+
+
+@pytest.mark.parametrize("fault", ["orphan", "duplicate", "missing", "missing_pair", "participant", "same_fighter"])
+def test_appearance_participants_and_completeness(history, fault):
+    apps = history["appearances"]
+    pair = apps.fight_id == "3-0"
+    if fault == "orphan":
+        apps.loc[pair, "fight_id"] = "unknown"
+    elif fault == "duplicate":
+        history["appearances"] = pd.concat([apps, apps.loc[pair].iloc[:1]])
+    elif fault == "missing":
+        history["appearances"] = apps.iloc[1:]  # pre-2001 history
+    elif fault == "missing_pair":
+        history["appearances"] = apps.loc[~pair]
+    elif fault == "participant":
+        apps.loc[pair & (apps.fighter_id == "b0"), "fighter_id"] = "b1"
+    else:
+        apps.loc[pair, "fighter_id"] = "a0"
+    with pytest.raises(ValueError, match="appearance"):
+        train.development_split(history)
+
+
+def test_same_day_fights_share_prior_history_after_shuffle(history):
+    fights, apps = history["fights"], history["appearances"]
+    # Fighter a0 fights twice on 2022-07-01. Both rows must retain the
+    # pre-2001 appearance and exclude the other bout that day.
+    fights.loc[fights.fight_id == "4-1", ["fighter_1_id", "fighter_1_name"]] = "a0"
+    apps.loc[(apps.fight_id == "4-1") & (apps.fighter_id == "a1"), "fighter_id"] = "a0"
+    _, val, _, _ = train.development_split(history)
+    for row in val.loc[val.fight_id.isin(["4-0", "4-1"])].itertuples():
+        assert (row.a_prior_fights if row.fighter_a_id == "a0" else row.b_prior_fights) == 4
+    shuffled = {k: v.sample(frac=1, random_state=17) for k, v in history.items()}
+    pd.testing.assert_frame_equal(train.development_split(shuffled)[1], val, check_exact=True)
+
+
+def test_valid_protected_results_and_stats_do_not_enter_selection(history, candidates):
+    first = train.select_winner(*train.development_split(history))
+    fights, apps = history["fights"], history["appearances"]
+    fights.loc[fights.fight_id == "7-0", "winner_side"] = 1
+    apps.loc[apps.fight_id == "7-0", "result"] = ["W", "L"]
+    apps.loc[apps.fight_id == "7-0", "sig_landed"] = [19., 15.]
+    assert train.select_winner(*train.development_split(history))[1:] == first[1:]

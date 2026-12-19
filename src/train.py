@@ -41,6 +41,42 @@ def log(msg: str) -> None:
     print(f"[train] {msg}", flush=True)
 
 
+def _development_appearances(fights: pd.DataFrame, apps: pd.DataFrame) -> pd.DataFrame:
+    """Use the planner-validated source IDs and dates to bound all fighter history."""
+    required = {"fight_id", "fighter_id", "event_date"}
+    if not isinstance(apps, pd.DataFrame) or not apps.columns.is_unique or not required.issubset(apps.columns):
+        raise ValueError("missing or duplicate appearance columns")
+    source_dates = fights[["fight_id", "event_date"]].set_index("fight_id").event_date
+    dates = apps.fight_id.map(source_dates)
+    if dates.isna().any():
+        raise ValueError("appearance has no matching source fight")
+    if (not pd.api.types.is_datetime64_any_dtype(apps.event_date)
+            or apps.event_date.isna().any() or not apps.event_date.eq(dates).all()):
+        raise ValueError("invalid appearance date or disagreement with source fight date")
+    if apps.duplicated(["fight_id", "fighter_id"]).any():
+        raise ValueError("duplicate fighter appearance for a fight")
+
+    # Include pre-base and nonbinary history. Protected outcomes, participants
+    # and stats are unnecessary for matching the development participants.
+    history = apps.loc[dates < TEST_START]
+    source = fights.loc[fights.event_date < TEST_START, ["fight_id", "fighter_1_id", "fighter_2_id"]]
+    opponents = {}
+    for key, first, second in source.itertuples(index=False, name=None):
+        if not all(isinstance(fid, str) and fid and fid.strip() == fid and fid.isprintable()
+                   for fid in (first, second)) or first == second:
+            raise ValueError(f"invalid source fighter identities for {key}")
+        opponents[key, first] = second
+        opponents[key, second] = first
+    pairs = list(zip(history.fight_id, history.fighter_id))
+    if len(pairs) != 2 * len(source) or set(pairs) != opponents.keys():
+        raise ValueError("missing or inconsistent fighter appearances for development history")
+    # Glicko uses explicit opponents where present, otherwise it infers the pair.
+    if "opponent_id" in history and (history.opponent_id.isna().any()
+                                     or not np.array_equal(history.opponent_id, [opponents[p] for p in pairs])):
+        raise ValueError("inconsistent opponent in development appearance")
+    return history
+
+
 def development_split(data: dict) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, BenchmarkPlan]:
     """Plan from source eligibility independently of the unmirrored feature rows."""
     config = BenchmarkConfig()
@@ -57,7 +93,7 @@ def development_split(data: dict) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFr
     # Keep pre-base and nonbinary appearances for fighter histories. Only
     # eligibility keys from the protected period enter the benchmark.
     history = fights.loc[(fights.event_date >= MIN_TRAIN_DATE) & (fights.event_date < TEST_START)]
-    apps = data["appearances"]
+    apps = _development_appearances(fights, data["appearances"])
     binary = history.result_type.eq("win")
     if (binary != history.winner_side.notna()).any() or not history.loc[binary, "winner_side"].isin([1, 2]).all():
         raise ValueError("inconsistent binary eligibility and winner_side")
@@ -66,7 +102,7 @@ def development_split(data: dict) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFr
         development[["fight_id", "fighter_1_id", "fighter_2_id", "winner_side"]],
         on="fight_id", how="left", validate="one_to_one",
     )
-    table = build_training_table(history, apps.loc[apps.event_date < TEST_START], data["fighters"])
+    table = build_training_table(history, apps, data["fighters"])
     table = table.sort_values(["event_date", "fight_id"]).reset_index(drop=True)
     # Fail before tuning, even for a fight with the right ID but the wrong
     # event or date. The selector independently checks each actual split.
