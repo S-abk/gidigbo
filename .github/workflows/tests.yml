@@ -76,58 +76,14 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
 
-      - name: Get UFCStats source data (pinned to the commit the committed model used)
-        run: python -m src.fetch_data
-
-      - name: Build the canonical dataset
-        run: python -m src.build_dataset
-
-      - name: Verify processed data source commit matches committed model pin
+      - name: Build pinned data and run shipped quality and membership checks
+        shell: bash
         run: |
-          python - <<'PY'
-          import json
-          import sys
-          from pathlib import Path
-
-          meta_path = Path("models/model_metadata.json")
-          marker_path = Path("data/processed/SOURCE_COMMIT")
-
-          if not meta_path.is_file():
-              sys.exit(f"FAIL: missing committed model metadata: {meta_path}")
-          try:
-              meta = json.loads(meta_path.read_text(encoding="utf-8"))
-          except json.JSONDecodeError as exc:
-              sys.exit(f"FAIL: could not parse {meta_path}: {exc}")
-
-          data_source = meta.get("data_source")
-          pin = data_source.get("commit") if isinstance(data_source, dict) else None
-          if not isinstance(pin, str) or not pin.strip() or pin != pin.strip():
-              sys.exit(
-                  f"FAIL: committed model metadata has missing, empty, or invalid "
-                  f"data_source.commit: {pin!r}"
-              )
-
-          if not marker_path.is_file():
-              sys.exit(
-                  f"FAIL: missing processed data source marker: {marker_path} "
-                  f"(expected committed model pin {pin!r})"
-              )
-          processed = marker_path.read_text(encoding="utf-8").strip()
-          if not processed:
-              sys.exit(
-                  f"FAIL: processed data source marker {marker_path} is empty "
-                  f"(expected committed model pin {pin!r})"
-              )
-          if processed != pin:
-              sys.exit(
-                  f"FAIL: processed data source commit mismatch: "
-                  f"{marker_path} has {processed!r}, expected committed model pin {pin!r}"
-              )
-          print(f"Verified processed data source commit matches committed model pin: {pin}")
-          PY
-
-      - name: Run model quality gate on shipped artifacts
-        run: python -m src.quality_gate
+          set -euo pipefail
+          pin=$(python -m src.fetch_data --print-pinned-commit)
+          python -m src.fetch_data --commit "$pin"
+          python -m src.build_dataset
+          python -m src.release_verification shipped --expected-commit "$pin"
 
       - name: Run the test suite against shipped artifacts
         run: python -m pytest -q
@@ -246,11 +202,14 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
 
-      - name: Get UFCStats source data (pinned to the commit the committed model used)
-        run: python -m src.fetch_data
-
-      - name: Train (builds the dataset and the models the tests need)
-        run: python -m src.train
-
-      - name: Run the test suite (incl. leakage and model-quality gates)
-        run: pytest -q
+      - name: Train once on the committed pin and verify the fresh candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin=$(python -m src.fetch_data --print-pinned-commit)
+          python -m src.fetch_data --commit "$pin"
+          mv -T models "$RUNNER_TEMP/previous_models"
+          python -m src.train
+          digest=$(python -m src.release_verification inventory)
+          python -m pytest -q
+          python -m src.release_verification candidate --expected-commit "$pin" --digest "$digest"

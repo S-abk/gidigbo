@@ -5,8 +5,7 @@ Cloud deploy) works without a manual `git clone` of the data repo:
 
 - The four CSVs the pipeline reads are downloaded from the source repo at a *pinned*
   commit -- by default the one recorded in models/model_metadata.json, i.e. exactly the
-  data the shipped model was trained and tested on. The refresh workflow asks for the
-  latest commit instead.
+  data the shipped model was trained and tested on. Refresh pins the resolved upstream SHA.
 - A SOURCE_COMMIT marker next to the raw CSVs and in data/processed/ records which
   upstream commit they came from, so stale processed data is rebuilt automatically
   when the model (and therefore the expected commit) changes.
@@ -16,6 +15,8 @@ Cloud deploy) works without a manual `git clone` of the data repo:
 CLI:
   python -m src.fetch_data                         # pinned commit from model metadata (else latest)
   python -m src.fetch_data --latest                # newest upstream commit
+  python -m src.fetch_data --commit SHA            # exact download pin, no checkout fallback
+  python -m src.fetch_data --print-pinned-commit   # require a valid committed model pin
   python -m src.fetch_data --print-latest-commit   # just print it (used by the refresh workflow)
 """
 from __future__ import annotations
@@ -23,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import urllib.request
 from pathlib import Path
@@ -134,13 +136,35 @@ def ensure_data(commit: str | None = None) -> str | None:
     return raw_commit
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--latest", action="store_true", help="use the newest upstream commit")
-    ap.add_argument("--print-latest-commit", action="store_true", help="print the newest upstream commit and exit")
-    args = ap.parse_args()
-    if args.print_latest_commit:
-        print(latest_commit())
+def checked_commit(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{40}", value) or value == "0" * 40:
+        raise ValueError("expected a nonzero full lowercase Git commit")
+    return value
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], allow_abbrev=False)
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--latest", action="store_true", help="use the newest upstream commit")
+    mode.add_argument("--print-latest-commit", action="store_true", help="print the newest upstream commit and exit")
+    mode.add_argument("--print-pinned-commit", action="store_true", help="print the required model pin and exit")
+    mode.add_argument("--commit", action="append", type=checked_commit, help="require this exact download commit")
+    args = ap.parse_args(argv)
+    if args.print_latest_commit or args.print_pinned_commit:
+        print(checked_commit(latest_commit() if args.print_latest_commit else pinned_commit()))
+        return
+    if args.commit:
+        if len(args.commit) != 1:
+            ap.error("--commit must be supplied only once")
+        commit = args.commit[0]
+        if (RAW_DIR / ".git").exists():
+            ap.error("--commit requires a download directory, found a user-managed checkout")
+        ensure_raw(commit)
+        marker = RAW_DIR / MARKER
+        if (marker.is_symlink() or not marker.is_file() or marker.read_text().removesuffix("\n") != commit
+                or not all((RAW_DIR / name).is_file() for name in RAW_FILES)):
+            ap.error(f"incomplete raw data or {marker} mismatch for {commit}")
+        _log(f"raw data ready at {commit} in {RAW_DIR}")
         return
     commit = latest_commit() if args.latest else pinned_commit()
     ensure_raw(commit)

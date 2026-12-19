@@ -584,8 +584,8 @@ guidelines, which are recorded in `models/model_metadata.json`:
 The **Model Performance** tab shows the model's age. Age is measured from the last fight the
 deployed weights were fit on (`production_fit.end`), *not* from when `train.py` last ran: retraining
 on unchanged data makes nothing fresher. The age shows as a warning past the recalibration guideline
-and as an error past the retrain guideline. With the production refit and the weekly
-[data refresh](#automatic-data-refresh), the model stays within days of the latest event.
+and as an error past the retrain guideline. Check the last successful publication
+when assessing [data freshness](#automatic-data-refresh).
 
 These are cheap stand-ins for a formal retain / recalibrate / refit rule, not an optimal
 schedule.
@@ -615,27 +615,26 @@ itself.
 
 ## Automatic data refresh
 
-`.github/workflows/refresh.yml` runs every Monday at 09:00 UTC and on demand: *Actions → Refresh data
-and model → Run workflow*, with an optional *force* flag.
+The [refresh workflow](.github/workflows/refresh.yml) is disabled. Its Monday 09:00 UTC schedule
+and manual trigger are configured for `main`. Publication additionally requires the repository
+Actions variable `GIDIGBO_ALLOW_MODEL_PUBLICATION` to equal `true`.
 
 1. **Skip if nothing changed.** If the upstream data repo has no new commit since the committed
-   model, it stops.
-2. **Retrain.** It downloads the latest CSVs and runs `python -m src.train`: held-out evaluation,
-   then the production refit.
-3. **Gate.** It runs the whole test suite, then `src/quality_gate.py` against the committed model.
+   model, it stops unless manual *force* requests retraining. Force cannot authorize publication.
+2. **Retrain.** It saves the committed model for comparison, fetches the exact resolved upstream
+   commit and runs `python -m src.train` once.
+3. **Gate.** It runs the whole test suite, the quality gate against the committed model and
+   [strict forward release checks](docs/calibration-selection.md#m61c3b2-release-verification).
    The gate fails if any of these is true:
    - the model no longer beats the naive baselines by 0.01 log loss
    - validation log loss exceeds 0.68
    - the dataset shrank or has under 8,000 fights, a sign of truncated upstream data
    - test log loss rose by more than 0.02
-4. **Commit.** Only if everything passed does it commit `models/` as `github-actions[bot]`, which
-   redeploys the app.
+4. **Publish.** With authorization and all checks passed, the bot stages only the seven verified
+   artifacts, checks their bytes and pushes changes without force. Identical releases need no commit.
 
 Commits made with the workflow's built-in token don't trigger the other CI workflows; the refresh
-runs the same tests itself. In public repositories, GitHub can automatically disable scheduled
-workflows after 60 days without repository activity. If that happens, re-enable it in the Actions
-tab. The app's staleness warning is the backstop: it turns amber, then red, if refreshes stop. A failed run leaves the committed model untouched and shows red in the Actions tab. By default,
-GitHub emails failures of scheduled workflows to whoever last edited the workflow's schedule.
+runs the same tests itself. The app's staleness warning turns amber, then red, as the model ages.
 
 ## Research: stochastic approaches (October 2026)
 
