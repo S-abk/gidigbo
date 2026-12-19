@@ -1,6 +1,7 @@
 """Exercise release policy with real gates, synthetic reports and independent parquet."""
 import json
 import shutil
+import subprocess
 
 import numpy as np
 import pandas as pd
@@ -8,6 +9,7 @@ import pytest
 
 from src import calibration_membership, evaluate, quality_gate, release_verification as policy
 from src.config import MODELS_DIR, PROCESSED_DIR, RAW_DIR
+from src.fetch_data import checked_commit
 from test_calibration_membership import OTHER, PIN, _fake_pool, fights
 from test_calibration_protocol import RF, release, trainer_evidence
 from test_model_quality import _write_release_dir
@@ -56,11 +58,36 @@ def test_protected_omission(candidate, release, omit):
         policy.verify(**candidate)
 
 
+def _integration_raw(raw, expected, tmp_path):
+    """Adapt a user-managed clone for this test only. Downloads use their own marker."""
+    git_dir = raw / ".git"
+    if not git_dir.exists() and not git_dir.is_symlink():
+        return raw
+    # Explicit Git directory prevents discovery of an enclosing repository.
+    try:
+        head = subprocess.check_output(
+            ["git", "--git-dir", str(git_dir), "rev-parse", "--verify", "HEAD^{commit}"], text=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        raise ValueError("missing raw checkout HEAD") from exc
+    head = checked_commit(head.removesuffix("\n"))
+    if head != checked_commit(expected):
+        raise ValueError("raw checkout HEAD disagrees with the model pin")
+    marker = raw / "SOURCE_COMMIT"
+    if marker.exists() or marker.is_symlink():
+        return raw  # Also require agreement with any existing marker.
+    proxy = tmp_path / "checkout-marker"
+    proxy.mkdir()
+    (proxy / "SOURCE_COMMIT").write_text(head + "\n")
+    return proxy
+
+
 def test_shipped_release_and_strict_candidate(tmp_path):
     # This suite also runs after training, when the committed files have been moved away.
     meta, ev = quality_gate.load(MODELS_DIR)
-    inputs = dict(models_dir=MODELS_DIR, raw_dir=RAW_DIR, processed_dir=PROCESSED_DIR,
-                  expected_commit=meta["data_source"]["commit"])
+    pin = meta["data_source"]["commit"]
+    inputs = dict(models_dir=MODELS_DIR, raw_dir=_integration_raw(RAW_DIR, pin, tmp_path),
+                  processed_dir=PROCESSED_DIR, expected_commit=pin)
     if "calibration_protocol" in ev:
         policy.verify(**inputs)
         return
@@ -76,6 +103,71 @@ def test_shipped_release_and_strict_candidate(tmp_path):
         with pytest.raises(ValueError, match="no forward evidence"):
             policy.verify(**inputs, shipped=True)
         path.write_bytes(original)
+
+
+@pytest.mark.parametrize("marker", [PIN, None, OTHER, "malformed"])
+@pytest.mark.parametrize("checkout", [False, True])
+def test_integration_raw_layout(candidate, tmp_path, monkeypatch, marker, checkout):
+    raw = candidate["raw_dir"]
+    path = raw / "SOURCE_COMMIT"
+    if marker is None:
+        path.unlink()
+    else:
+        path.write_text(marker + "\n")
+
+    def git_head(command, *, text):
+        assert checkout and text
+        assert command == ["git", "--git-dir", str(raw / ".git"), "rev-parse", "--verify", "HEAD^{commit}"]
+        return PIN + "\n"
+
+    if checkout:
+        (raw / ".git").mkdir()
+    monkeypatch.setattr(subprocess, "check_output", git_head)
+    candidate["raw_dir"] = _integration_raw(raw, PIN, tmp_path)
+    if marker == PIN or (checkout and marker is None):
+        policy.verify(**candidate)
+    else:
+        with pytest.raises(ValueError, match="SOURCE_COMMIT"):
+            policy.verify(**candidate)
+    assert (path.read_text() if path.exists() else None) == (None if marker is None else marker + "\n")
+
+
+@pytest.mark.parametrize("head", [OTHER, None, "", "0" * 40, "malformed", PIN + " "])
+def test_checkout_identity_required_even_with_matching_marker(tmp_path, monkeypatch, head):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "SOURCE_COMMIT").write_text(PIN)
+
+    def git_head(command, **kwargs):
+        if head is None:
+            raise subprocess.CalledProcessError(128, command)
+        return head + "\n"
+
+    monkeypatch.setattr(subprocess, "check_output", git_head)
+    with pytest.raises(ValueError, match="checkout HEAD|Git commit"):
+        _integration_raw(tmp_path, PIN, tmp_path)
+
+
+@pytest.mark.parametrize("shift,reported,valid", [
+    (0, .0100, False), (0, .5000, True),
+    (0, .5001, True), (0, .500101, False), (0, .499899, False),
+    (50, .5625, True), (50, .4375, False), (-50, .4375, True),
+    (1, .5012, True), (1, .5014, False),  # 802 / 1600 = 0.50125
+])
+def test_constant_baseline_accuracy(candidate, release, shift, reported, valid):
+    ev = release[1]
+    # Preserve all prediction counts and family accuracies while varying the true class split.
+    for entry in ev["test_diagnostics"].values():
+        entry["confusion_matrix"]["matrix"] = [[500 - shift, 300 - shift], [300 + shift, 500 + shift]]
+    baseline = next(row for row in ev["test_results"] if row["model"] == "baseline_always_50")
+    baseline["accuracy"] = reported
+    (candidate["models_dir"] / "evaluation.json").write_text(json.dumps(ev))
+    assert quality_gate.check_release(candidate["models_dir"]) == []
+    assert calibration_membership.verify_forward_release(**candidate) == []
+    if valid:
+        policy.verify(**candidate)
+    else:
+        with pytest.raises(ValueError, match="baseline_always_50.*Fighter A"):
+            policy.verify(**candidate)
 
 
 @pytest.mark.parametrize("shipped", [False, True])

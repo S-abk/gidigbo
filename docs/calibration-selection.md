@@ -390,6 +390,12 @@ Explicit fetch requires a download directory, four CSVs and the matching
 raw marker. It refuses user-managed checkouts. Normal application fetching
 retains its existing checkout behavior.
 
+For the documented manual raw checkout, the local integration test verifies
+Git HEAD against the model pin. If the checkout has no download marker, the
+test writes the verified HEAD to a temporary marker outside the checkout.
+Downloaded layouts still need their original marker. CI and the release
+verifier always require both raw and processed markers.
+
 `src.release_verification` runs `quality_gate.check_release` in both modes.
 The shipped path alone recognizes the seven SHA-256 hashes of the approved
 legacy release at `1e0eac1189ee75d4293a99b5f44483f445591c40`. It checks
@@ -408,6 +414,9 @@ Each needs a calibration curve, reversal gap, 20-bin histogram and labelled
 sample sizes against protected fights. The release layer also checks common
 outcome totals across families, predicted counts at the 0.5 boundary and
 accuracy against the matrix diagonal using the existing rounding tolerance.
+The constant 0.5 baseline predicts Fighter A on every tie. Its accuracy
+must match the share of actual A wins in the reconciled matrices within
+that same tolerance.
 These checks cannot recover per-fight predictions.
 
 Both training paths move the entire committed model directory aside before
@@ -428,10 +437,20 @@ Manual `force` requests training on an unchanged pin and grants no other
 permission. A skipped, cancelled or failed check or verification step
 cannot authorize publication.
 
-Publication requires the checked-out HEAD to match the triggering SHA and
-a clean index. The staging helper adds only the seven allowlisted paths and
-checks each indexed blob against the verified bytes. No staged changes
-means no commit. A normal push to main fails if main has advanced independently.
+The read-only refresh job checks the exact ref and opt-in in Bash before
+checkout because Actions string equality ignores case. Its upstream API
+token has read access only. Only successful checks and exact authorization
+permit transfer of the seven verified files as a one-day workflow artifact.
+
+Only a successful transfer can start the separate publication job with
+repository write access. Neither checkout persists credentials. Publication
+uses the triggering commit and requires a clean index. It checks the exact
+downloaded inventory and compares its digest with the independent refresh
+job output before copying files. The staging helper adds only the seven
+allowlisted paths and checks each indexed blob against the verified bytes.
+No staged changes means no commit or push. The push step alone receives
+the write token in its shell environment and supplies it to Git through a
+process-local helper. A normal push fails if main has advanced independently.
 This assumes trusted main-branch code, Actions configuration, runner and
 dataset build. The digest binds bytes within the run and provides no proof
 of estimator fit history or upstream authenticity.

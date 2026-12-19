@@ -4,10 +4,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
-from src import calibration_membership, quality_gate
+from src import quality_gate
 from src.config import MODELS_DIR, PROCESSED_DIR, RAW_DIR
 from src.fetch_data import checked_commit
 
@@ -96,10 +97,18 @@ def _protected_results(ev: dict) -> None:
                 or abs((bb + aa) / n - rows[family]["accuracy"]) > quality_gate.METRIC_ROUNDING_TOLERANCE):
             raise ValueError(f"{prefix}.confusion_matrix: inconsistent outcomes, predictions or accuracy")
 
+    # The evaluator resolves p == 0.5 in favour of A on every fight.
+    share_a = (n - actual_b) / n
+    if abs(rows["baseline_always_50"]["accuracy"] - share_a) > quality_gate.METRIC_ROUNDING_TOLERANCE:
+        raise ValueError(f"test_results[baseline_always_50].accuracy: expected Fighter A win share {share_a}")
+
 
 def verify(models_dir: Path, *, raw_dir: Path, processed_dir: Path, expected_commit: str,
            shipped: bool = False, previous_dir: Path | None = None) -> str:
     """Return the verified release digest, raising on any failed gate."""
+    # Keep staging in the publication job independent of the training dependencies.
+    from src import calibration_membership
+
     checked_commit(expected_commit)
     before = inventory(models_dir, shipped=shipped)
     failures = quality_gate.check_release(models_dir, previous_dir)
@@ -121,12 +130,17 @@ def verify(models_dir: Path, *, raw_dir: Path, processed_dir: Path, expected_com
     return digest(before)
 
 
-def stage(expected_digest: str) -> None:
+def stage(expected_digest: str, *, from_dir: Path | None = None) -> None:
     """Stage only the verified bytes, including a check after Git clean filters."""
-    hashes = inventory(Path("models"))
+    models = Path("models")
+    hashes = inventory(from_dir or models, shipped=from_dir is not None)
     if digest(hashes) != expected_digest:
         raise ValueError("release artifacts changed since verification")
     subprocess.run(["git", "diff", "--cached", "--quiet"], check=True)
+    if from_dir is not None:
+        inventory(models, shipped=True)  # Require regular checkout files before copying.
+        for name in hashes:
+            shutil.copyfile(from_dir / name, models / name)
     subprocess.run(["git", "add", "--", *(f"models/{name}" for name in hashes)], check=True)
     for name, expected in hashes.items():
         blob = subprocess.check_output(["git", "cat-file", "blob", f":models/{name}"])
@@ -138,7 +152,9 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
     actions.add_parser("inventory")
-    actions.add_parser("stage").add_argument("--digest", required=True)
+    staging = actions.add_parser("stage")
+    staging.add_argument("--digest", required=True)
+    staging.add_argument("--from-dir", type=Path, help="require exactly the seven transferred release files")
     for action in ("shipped", "candidate"):
         command = actions.add_parser(action)
         command.add_argument("--expected-commit", required=True, type=checked_commit)
@@ -150,7 +166,7 @@ def main(argv: list[str] | None = None) -> None:
         if args.action == "inventory":
             print(digest(inventory(MODELS_DIR)))
         elif args.action == "stage":
-            stage(args.digest)
+            stage(args.digest, from_dir=args.from_dir)
         else:
             verified = verify(MODELS_DIR, raw_dir=RAW_DIR, processed_dir=PROCESSED_DIR,
                               expected_commit=args.expected_commit, shipped=args.action == "shipped",
