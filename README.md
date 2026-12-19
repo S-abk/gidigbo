@@ -278,17 +278,23 @@ The 261 fights before 2001 are used only as fighter history.
 1. **Walk-forward CV** inside the training period: test on each of 2017–2021, training on all prior
    years. This picks hyperparameters from small grids.
 2. **Refit.** Each model family is refit on the full training period.
-3. **Calibration** (none or Platt-sigmoid) is chosen per model on the validation period by 2-fold
-   chronological cross-fitting, then fit on all of validation. The test set is never used for
-   calibration. Isotonic calibration is deliberately not a candidate; see
+3. **Calibration** uses the [forward-only protocol](docs/calibration-selection.md).
+   Each family starts with the first half of 2022 as calibration history and scores the next
+   three half-years using only earlier history. Sigmoid must beat identity on pooled log loss
+   with one vote per fight. Exact ties keep identity. Isotonic remains excluded as described in
    [Glicko rating: backtest](#glicko-rating-backtest).
-4. **Production model** = lowest cross-fitted validation log loss. If another model beats logistic
-   regression by less than 0.002, the interpretable logistic regression wins.
+4. **Family selection** takes the lowest selected pooled loss in grid order. Logistic regression
+   wins if its excess loss is strictly below 0.002. Each evaluated model gets a fresh calibration
+   fit on the full validation period, including the initial history.
 5. **The test set is scored once,** after selection.
 6. **Production refit.** The deployed model is the chosen configuration (same model family,
    hyperparameters and calibration method) refit on *every* fight from 2001 through the latest
    event. Nothing is re-chosen at this step. If a calibrator is selected, it is fit on out-of-time
    predictions: each year from 2022 on is predicted by a model trained only on earlier fights.
+
+**Historical results below** used the earlier bidirectional two-half validation procedure.
+The shipped artifacts predate `forward_pooled_v1`. Their validation losses cover a different
+population and cannot be compared directly with new training scores.
 
 Selected: **logistic regression** (C = 0.01, no extra calibration: cross-fitting found the raw
 logistic regression already as well calibrated as Platt scaling). Its cross-fitted validation log loss

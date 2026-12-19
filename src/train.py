@@ -2,28 +2,28 @@
 
 Run:  python -m src.train
 
-Protocol (the test set is touched exactly once, after the model is chosen):
-  1. Build the leakage-safe dataset (src.build_dataset + src.features).
-  2. Chronological split: train < VALIDATION_START <= validation < TEST_START <= test.
-  3. Walk-forward CV inside the training period picks hyperparameters per model family.
-  4. Each family is refit on the full training period (mirrored A/B rows).
-  5. Calibration method (none / sigmoid / isotonic) is chosen on the validation period
-     by 2-fold chronological cross-fitting, then fit on the whole validation period.
-  6. The production model is chosen on validation log loss (calibrated, cross-fitted).
-  7. Only then are all models and baselines scored on the test period.
+Winner selection uses only pre-test history. Each training-only walk-forward
+search yields a base model for the shared forward calibration plan. Compare
+families on their selected pooled losses, fit evaluated calibration on all
+validation fights, then evaluate on the protected test and refit for deployment.
 """
 from __future__ import annotations
 
 import json
+import warnings
+from dataclasses import asdict
 from datetime import datetime, timezone
 
 import joblib
 import numpy as np
 import pandas as pd
+from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import LogisticRegression
 
 from src import evaluate as ev
 from src.build_dataset import build_all
+from src.calibration_selection import CalibrationSelection, select_forward_calibration
+from src.chronological_benchmark import BenchmarkConfig, BenchmarkPlan, Population, plan_benchmark
 from src.config import (MIN_TRAIN_DATE, MODELS_DIR, PRODUCTION_REFIT, RANDOM_SEED, RECALIBRATE_AFTER_DAYS,
                         RETRAIN_AFTER_DAYS, TEST_START, VALIDATION_START, WALK_FORWARD_YEARS)
 from src.fetch_data import raw_source_commit
@@ -33,8 +33,7 @@ from src.method_model import (METHOD_MIN_TRAIN_DATE, METHODS, build_method_table
                                predict_method_proba, refit_method_model_all, round_split, train_method_model)
 from src.modeling import HAS_XGB, MODEL_GRIDS, Calibrator, FightModel, make_model
 
-# If another model's validation log loss is within this margin of logistic
-# regression's, prefer the interpretable logistic regression.
+FIGHT_KEYS = ["fight_id", "event", "event_date"]
 SIMPLICITY_MARGIN = 0.002
 
 
@@ -42,21 +41,78 @@ def log(msg: str) -> None:
     print(f"[train] {msg}", flush=True)
 
 
-def split(table: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    d = table["event_date"]
-    n_all = len(table)
-    table = table[d >= MIN_TRAIN_DATE]
-    log(f"binary-outcome fights: {n_all}; dropped {n_all - len(table)} before {MIN_TRAIN_DATE} "
-        f"(still used as fighter history)")
-    d = table["event_date"]
-    train = table[d < VALIDATION_START]
-    val = table[(d >= VALIDATION_START) & (d < TEST_START)]
-    test = table[d >= TEST_START]
-    for name, part in [("train", train), ("validation", val), ("test", test)]:
-        r = ev.date_range(part)
-        log(f"{name:10s} {r['start']} .. {r['end']}  fights={r['n_fights']}  label mean={part['label'].mean():.3f}")
-    assert train["event_date"].max() < val["event_date"].min() <= val["event_date"].max() < test["event_date"].min()
-    return train, val, test
+def _development_appearances(fights: pd.DataFrame, apps: pd.DataFrame) -> pd.DataFrame:
+    """Use the planner-validated source IDs and dates to bound all fighter history."""
+    required = {"fight_id", "fighter_id", "event_date"}
+    if not isinstance(apps, pd.DataFrame) or not apps.columns.is_unique or not required.issubset(apps.columns):
+        raise ValueError("missing or duplicate appearance columns")
+    source_dates = fights[["fight_id", "event_date"]].set_index("fight_id").event_date
+    dates = apps.fight_id.map(source_dates)
+    if dates.isna().any():
+        raise ValueError("appearance has no matching source fight")
+    if (not pd.api.types.is_datetime64_any_dtype(apps.event_date)
+            or apps.event_date.isna().any() or not apps.event_date.eq(dates).all()):
+        raise ValueError("invalid appearance date or disagreement with source fight date")
+    if apps.duplicated(["fight_id", "fighter_id"]).any():
+        raise ValueError("duplicate fighter appearance for a fight")
+
+    # Include pre-base and nonbinary history. Protected outcomes, participants
+    # and stats are unnecessary for matching the development participants.
+    history = apps.loc[dates < TEST_START]
+    source = fights.loc[fights.event_date < TEST_START, ["fight_id", "fighter_1_id", "fighter_2_id"]]
+    opponents = {}
+    for key, first, second in source.itertuples(index=False, name=None):
+        if not all(isinstance(fid, str) and fid and fid.strip() == fid and fid.isprintable()
+                   for fid in (first, second)) or first == second:
+            raise ValueError(f"invalid source fighter identities for {key}")
+        opponents[key, first] = second
+        opponents[key, second] = first
+    pairs = list(zip(history.fight_id, history.fighter_id))
+    if len(pairs) != 2 * len(source) or set(pairs) != opponents.keys():
+        raise ValueError("missing or inconsistent fighter appearances for development history")
+    # Glicko uses explicit opponents where present, otherwise it infers the pair.
+    if "opponent_id" in history and (history.opponent_id.isna().any()
+                                     or not np.array_equal(history.opponent_id, [opponents[p] for p in pairs])):
+        raise ValueError("inconsistent opponent in development appearance")
+    return history
+
+
+def development_split(data: dict) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, BenchmarkPlan]:
+    """Plan from source eligibility independently of the unmirrored feature rows."""
+    config = BenchmarkConfig()
+    boundaries = (config.base_start, config.calibration_start, config.scoring_edges[-1])
+    if tuple(map(str, boundaries)) != (MIN_TRAIN_DATE, VALIDATION_START, TEST_START):
+        raise ValueError("training split disagrees with calibration benchmark")
+
+    fights = data["fights"]
+    required = [*FIGHT_KEYS, "result_type", "fighter_1_id", "fighter_2_id", "winner_side"]
+    if not fights.columns.is_unique or not set(required).issubset(fights.columns):
+        raise ValueError("missing or duplicate source fight columns")
+    eligibility = fights[FIGHT_KEYS].assign(is_binary=fights["result_type"].eq("win"))
+    plan = plan_benchmark(eligibility, config)
+    # Keep pre-base and nonbinary appearances for fighter histories. Only
+    # eligibility keys from the protected period enter the benchmark.
+    history = fights.loc[(fights.event_date >= MIN_TRAIN_DATE) & (fights.event_date < TEST_START)]
+    apps = _development_appearances(fights, data["appearances"])
+    binary = history.result_type.eq("win")
+    if (binary != history.winner_side.notna()).any() or not history.loc[binary, "winner_side"].isin([1, 2]).all():
+        raise ValueError("inconsistent binary eligibility and winner_side")
+    development = history.loc[(history.event_date >= VALIDATION_START) & binary]
+    metadata = eligibility.merge(
+        development[["fight_id", "fighter_1_id", "fighter_2_id", "winner_side"]],
+        on="fight_id", how="left", validate="one_to_one",
+    )
+    table = build_training_table(history, apps, data["fighters"])
+    table = table.sort_values(["event_date", "fight_id"]).reset_index(drop=True)
+    # Fail before tuning, even for a fight with the right ID but the wrong
+    # event or date. The selector independently checks each actual split.
+    actual = plan_benchmark(table[FIGHT_KEYS].assign(is_binary=True), config)
+    if (actual.base != plan.base or actual.folds != plan.folds
+            or actual.before_base.fights or actual.protected.fights):
+        raise ValueError("training or validation membership disagrees with benchmark")
+    train = table.loc[table.event_date < VALIDATION_START]
+    val = table.loc[table.event_date >= VALIDATION_START]
+    return train, val, metadata, plan
 
 
 def fit_fight_model(kind: str, params: dict, train: pd.DataFrame) -> FightModel:
@@ -82,32 +138,46 @@ def mirrored_raw(model: FightModel, df: pd.DataFrame) -> tuple[np.ndarray, np.nd
     return model.raw_proba(X), y
 
 
-# Isotonic regression is deliberately NOT a candidate. It is a step function: it gave
-# only ~38 distinct probabilities over 1,437 test fights, claimed >95% confidence on
-# fights it got right only ~82% of the time, and -- independent of any labels -- left
-# ~54% of the app's occlusion-based "model factors" at exactly zero impact, because
-# small input changes don't move a plateau. It is also known to overfit small
-# calibration sets (~500 fights per cross-fit half here). Calibrators must be smooth
-# and strictly increasing for the explanations to work. (Decided after the test set
-# had been viewed once; see README "Glicko rating: backtest".)
-CALIBRATION_CANDIDATES = ("none", "sigmoid")
+def _population(pop: Population) -> dict:
+    return {"start": str(pop.min_date), "end": str(pop.max_date),
+            "n_fights": pop.fight_count, "n_events": pop.event_count,
+            "fight_ids_sha256": pop.digest}
 
 
-def choose_calibration(model: FightModel, val: pd.DataFrame) -> tuple[str, dict]:
-    """2-fold chronological cross-fitting on validation: fit on one half, score the other."""
-    cut = val["event_date"].sort_values().iloc[len(val) // 2]
-    halves = [val[val["event_date"] < cut], val[val["event_date"] >= cut]]
-    scores = {}
-    for method in CALIBRATION_CANDIDATES:
-        ll = []
-        for fit_half, score_half in [(halves[0], halves[1]), (halves[1], halves[0])]:
-            p_fit, y_fit = mirrored_raw(model, fit_half)
-            cal = Calibrator(method).fit(p_fit, y_fit)
-            scored = FightModel(model.kind, model.params, model.estimator, cal)
-            ll.append(ev.metrics(score_half["label"].to_numpy(), scored.predict_proba_symmetric(score_half))["log_loss"])
-        scores[method] = float(np.mean(ll))
-    best = min(scores, key=scores.get)
-    return best, scores
+def _protocol(result: CalibrationSelection) -> dict:
+    """Shared evidence. The first calibration population is the initial history."""
+    plan = result.plan
+    config = plan.config
+    return {
+        "version": "forward_pooled_v1",
+        "metric": result.metric,
+        "pooling": "one equal weight per scored fight across all folds",
+        "direction": result.direction,
+        "tie_break": result.tie_break,
+        "probability_clip": [1e-6, 1 - 1e-6],
+        "family_order": list(MODEL_GRIDS),
+        "simplicity_margin": SIMPLICITY_MARGIN,
+        "base_start": str(config.base_start),
+        "base": _population(plan.base),
+        "calibration_start": str(config.calibration_start),
+        "min_calibration_fights": config.min_calibration_fights,
+        "initial_history": "folds[0].calibration",
+        "folds": [
+            {"scoring_start": str(config.scoring_edges[i]),
+             "scoring_end_exclusive": str(config.scoring_edges[i + 1]),
+             "calibration": _population(fold.calibration), "scoring": _population(fold.scoring)}
+            for i, fold in enumerate(plan.folds)
+        ],
+        "pooled": _population(plan.pooled),
+    }
+
+
+def select_family(losses: dict[str, float]) -> str:
+    """Preserve grid order on ties, then apply the strict simplicity preference."""
+    best = min(losses, key=losses.get)
+    if losses["logistic_regression"] - losses[best] < SIMPLICITY_MARGIN:
+        return "logistic_regression"
+    return best
 
 
 def group_permutation_importance(model: FightModel, df: pd.DataFrame, n_repeats: int = 5) -> dict:
@@ -250,12 +320,9 @@ def source_commit() -> str | None:
     return raw_source_commit()
 
 
-def main() -> None:
-    np.random.seed(RANDOM_SEED)
-    data = build_all(save=True)
-    table = build_training_table(data["fights"], data["appearances"], data["fighters"])
-    train, val, test = split(table)
-
+def select_winner(train: pd.DataFrame, val: pd.DataFrame, metadata: pd.DataFrame,
+                  plan: BenchmarkPlan) -> tuple[dict[str, FightModel], dict, dict, str]:
+    """Tune, select and fit evaluated winner models without access to test rows."""
     # ---- 1. hyperparameters by walk-forward CV (training period only)
     families = list(MODEL_GRIDS)
     log(f"xgboost available: {HAS_XGB} (fallback: HistGradientBoostingClassifier)")
@@ -264,33 +331,62 @@ def main() -> None:
         scores = []
         for params in MODEL_GRIDS[kind]:
             s = walk_forward_cv(kind, params, train)
+            if not np.isfinite(s):
+                raise ValueError(f"nonfinite walk-forward loss for {kind}")
             scores.append((s, params))
             log(f"walk-forward CV {kind:20s} {params} -> log loss {s:.4f}")
         s, p = min(scores, key=lambda t: t[0])
         best_params[kind], cv_scores[kind] = p, s
 
-    # ---- 2. refit on full train, choose + fit calibration on validation
+    # ---- 2. Compare uncalibrated bases on one common forward schedule.
+    base = train[FIGHT_KEYS]
     models, val_report = {}, {}
     for kind in families:
-        m = fit_fight_model(kind, best_params[kind], train)
-        method, cal_scores = choose_calibration(m, val)
-        p_val, y_val = mirrored_raw(m, val)
-        m.calibrator = Calibrator(method).fit(p_val, y_val)
-        models[kind] = m
-        val_report[kind] = {"walk_forward_cv_log_loss": cv_scores[kind], "calibration_method": method,
-                            "calibration_crossfit_log_loss": cal_scores,
-                            "validation_log_loss_crossfit": cal_scores[method]}
-        log(f"{kind:20s} calibration={method:8s} cross-fit val log loss={cal_scores[method]:.4f} {cal_scores}")
+        model = fit_fight_model(kind, best_params[kind], train)
+        result = select_forward_calibration(
+            model, val, metadata=metadata, base_training=base, config=plan.config, expected_plan=plan,
+        )
+        if result.family != kind or result.plan != plan or len(result.fold_losses) != len(plan.folds):
+            raise ValueError(f"inconsistent calibration evidence for {kind}")
+        if not val_report:
+            protocol = _protocol(result)
+        scores = asdict(result.pooled)
+        estimator = model.estimator
+        backend = estimator.steps[-1][1] if hasattr(estimator, "steps") else estimator
+        val_report[kind] = {
+            "walk_forward_cv_log_loss": cv_scores[kind],
+            "estimator_backend": type(backend).__name__,
+            "calibration_method": result.method,
+            "calibration_crossfit_log_loss": scores,
+            "validation_log_loss_crossfit": scores[result.method],
+            "calibration_fold_log_loss": [asdict(pair) for pair in result.fold_losses],
+            "pooled_fight_ids_sha256": result.plan.pooled.digest,
+        }
+        models[kind] = model
+        log(f"{kind:20s} calibration={result.method:8s} pooled forward log loss={scores}")
 
-    # ---- 3. select production model (validation only; test not yet used)
-    val_ll = {k: v["validation_log_loss_crossfit"] for k, v in val_report.items()}
-    selected = min(val_ll, key=val_ll.get)
-    if selected != "logistic_regression" and val_ll["logistic_regression"] - val_ll[selected] < SIMPLICITY_MARGIN:
-        log(f"{selected} beats logistic regression by < {SIMPLICITY_MARGIN}; preferring logistic regression")
-        selected = "logistic_regression"
+    # ---- 3. Freeze all choices before fitting any evaluated calibrator.
+    selected = select_family({k: v["validation_log_loss_crossfit"] for k, v in val_report.items()})
+    for kind, model in models.items():
+        p, y = mirrored_raw(model, val)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", ConvergenceWarning)
+            model.calibrator = Calibrator(val_report[kind]["calibration_method"]).fit(p, y)
     log(f"selected production model: {selected}")
+    return models, val_report, protocol, selected
+
+
+def main() -> None:
+    np.random.seed(RANDOM_SEED)
+    data = build_all(save=True)
+    train, val, metadata, plan = development_split(data)
+    models, val_report, protocol, selected = select_winner(train, val, metadata, plan)
 
     # ---- 4. final, one-time test evaluation
+    fights = data["fights"]
+    test = build_training_table(fights.loc[fights.event_date >= TEST_START], data["appearances"], data["fighters"])
+    if test.empty or not (test.event_date >= TEST_START).all():
+        raise ValueError("expected a nonempty protected test split")
     y_test = test["label"].to_numpy()
     rows, diag = [], {}
     for name, fn in baselines(train).items():
@@ -332,7 +428,8 @@ def main() -> None:
 
     # ---- 6. production refit: same configurations, every fight through the latest event
     if PRODUCTION_REFIT:
-        deployed, production_fit = refit_for_production(selected, best_params[selected], prod.calibrator.method, table)
+        table = pd.concat([train, val, test], ignore_index=True)
+        deployed, production_fit = refit_for_production(selected, prod.params, prod.calibrator.method, table)
         deployed_method, method_fit = refit_method_model_all(
             data["fights"], data["appearances"], data["fighters"], method_report["C"])
         log(f"production refit: {selected} on {production_fit['n_fights']} fights "
@@ -367,7 +464,7 @@ def main() -> None:
         "trained_at_utc": now,
         "model_type": selected,
         "estimator_class": type(prod.estimator).__name__,
-        "hyperparameters": best_params[selected],
+        "hyperparameters": prod.params,
         "calibration_method": prod.calibrator.method,
         "prediction_rule": "symmetrised: P(A) = 0.5 * (p(A,B) + 1 - p(B,A)), after calibration",
         "feature_names": MODEL_FEATURES,
@@ -396,7 +493,12 @@ def main() -> None:
     }
     evaluation = {
         "selected_model": selected,
-        "selection_rule": f"lowest cross-fitted validation log loss; ties within {SIMPLICITY_MARGIN} go to logistic regression",
+        "selection_rule": (
+            "minimize pooled forward-only validation log loss per fight for each family "
+            "(exact calibration ties prefer none), then choose the lowest loss in grid order "
+            f"and prefer logistic regression if its excess loss is strictly below {SIMPLICITY_MARGIN}"
+        ),
+        "calibration_protocol": protocol,
         "validation": val_report,
         "test_results": table_df.reset_index().to_dict(orient="records"),
         "test_diagnostics": diag,
@@ -404,8 +506,8 @@ def main() -> None:
         "periods": metadata["periods"],
         "method_model": method_report,
     }
-    (MODELS_DIR / "model_metadata.json").write_text(json.dumps(metadata, indent=2, default=str))
-    (MODELS_DIR / "evaluation.json").write_text(json.dumps(evaluation, indent=2, default=str))
+    (MODELS_DIR / "model_metadata.json").write_text(json.dumps(metadata, indent=2, default=str, allow_nan=False))
+    (MODELS_DIR / "evaluation.json").write_text(json.dumps(evaluation, indent=2, default=str, allow_nan=False))
     log(f"saved model + metadata to {MODELS_DIR}")
 
 

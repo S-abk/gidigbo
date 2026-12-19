@@ -1,9 +1,9 @@
-# M6.1c.1 • Forward-only calibration selection
+# Forward-only calibration selection and winner training
 
 `src.calibration_selection.select_forward_calibration` chooses between identity
 (`none`) and `sigmoid` for one frozen winner model. It runs in memory and
-returns immutable evidence. Training, inference, artifact formats, quality
-checks and deployment still use the shipped code.
+returns immutable evidence. M6.1c.2 integrates the M6.1c.1 selector into
+winner training. The committed model files and quality gate are unchanged.
 
 ## Caller contract
 
@@ -160,51 +160,83 @@ values and paired probabilities (platform arithmetic), and 5.1e-11 for the
 ten-decimal fold references (rounding plus arithmetic). These tolerances
 apply to verification only.
 
-## Future integration review
+## Training integration
 
-1. **Training inputs.** Replace the two directions in
-   `src.train.choose_calibration` when authorized. Its current model and
-   validation arguments lack independent training membership and source
-   sides. Have `main` retain them after `split`, reconcile the split with
-   the planner and pass the same protocol and membership to every family
-   after training-only walk-forward tuning and base fitting. Keep the
-   protected test out of every choice. Verify the actual estimator backend,
-   especially the histogram fallback under the `xgboost` family name.
-2. **Evaluated fit and family choice.** Use the chosen method for a fresh
-   evaluated fit on the entire validation period with `mirrored_raw`,
-   including the initial history. Compare families on their selected
-   pooled scores over identical IDs. The existing logistic preference
-   applies only if another family's advantage is strictly below
-   `SIMPLICITY_MARGIN = 0.002`. Keep that decision separate. Evaluate
-   on the protected test only after selection. A changed winner can also
-   affect joint, round, importance and agreement reports.
-3. **JSON compatibility.** Preserve the existing per-family
-   `evaluation.json` validation keys. `calibration_crossfit_log_loss`
-   would become the two pooled scores and `validation_log_loss_crossfit`
-   the selected entry. Legacy scores average two half losses equally,
-   including a reverse fit, and cover the full validation population.
-   New scores exclude the warm-up fights. Keep `periods.validation` for
-   the full period and `walk_forward_cv_log_loss` for tuning. Update
-   `selection_rule`. Keep `calibration_method` consistent across validation,
-   `model_metadata.json` and `production_fit.calibration`. Add a shared
-   protocol version such as `forward_pooled_v1`, boundaries, observed
-   dates, population counts and digests, fold scores and tie rule. Treat
-   absent versions on shipped artifacts as legacy. Avoid comparing the
-   two protocols as if they measured the same population.
-4. **Gate and refit.** The current quality gate reconciles the chosen score
-   within 1e-9, applies a 0.68 selected validation ceiling and checks
-   metadata, split counts, test results, refit agreement and release
-   regressions. It cannot establish chronology. Add version-aware checks
-   for common membership, fold accounting and selection while retaining
-   legacy artifact acceptance. Review the ceiling on the changed population.
-   Keep `refit_for_production` separate. It refits the chosen configuration
-   on all available eligible fights and, for sigmoid, learns from yearly
-   out-of-time predictions. Never reuse a selection fold's weights.
-5. **Publication risk.** The build workflow imports modules. The tests
-   workflow checks shipped artifacts and independently retrains. Exercise
-   both paths before migration. The scheduled or manually forced refresh
-   retrains, tests, compares with the previous release and can commit and
-   push models automatically. A passing legacy gate could publish changed
-   choices without checking the new protocol. Review migration and
-   publication controls before enabling integration. No workflow or
-   refresh setting changes here.
+`src.train.development_split` plans from source fight IDs, events, dates
+and binary eligibility (`result_type == "win"`). It checks eligibility
+against winner sides in the training and validation periods. Only binary
+validation rows contribute source identities and winner directions to the
+selector manifest. Feature construction retains earlier appearances,
+including pre-2001 and nonbinary history. It excludes protected fights
+and appearances until after selection. The static fighter snapshot remains
+retrospective. A change in configured split dates requires review of the
+benchmark schedule.
+
+The trainer checks the unmirrored feature rows against the source plan
+before tuning and orders them by date and ID. `select_winner` retains
+training-only walk-forward tuning. Each fitted family passes the actual
+training keys, complete validation rows and the same manifest, configuration
+and expected plan to the selector. A failure aborts training.
+
+Family selection minimizes each family's selected pooled loss in grid
+order. Logistic regression wins if its loss minus the minimum is strictly
+below 0.002. At exactly 0.002 the lowest-loss family wins. This preference
+never applies to calibration. With all choices fixed, each evaluated
+model receives a new `Calibrator` fitted via `mirrored_raw` on the entire
+validation period. For the pinned data this includes 256 initial fights
+and 754 scored fights. Only then does training build and score the test
+matchups. The production refit uses the selected family, parameters and
+method on all eligible data. Sigmoid still learns from separate yearly
+out-of-time predictions. No fold calibrator is reused.
+
+## Evaluation JSON
+
+New runs write `evaluation.json` with `calibration_protocol.version` set
+to `forward_pooled_v1`. The shared object records the metric, pooling,
+probability clip, optimization direction, calibration tie rule, family
+order and simplicity margin. Scheduled dates are inclusive starts and
+exclusive ends. The base ends at `calibration_start`. Each expanding
+fit starts there and ends at that fold's `scoring_start`. Protection
+starts at the final `scoring_end_exclusive`.
+
+`base`, each fold's `calibration` and `scoring`, and `pooled` record observed
+inclusive start and end dates, fight and event counts, and the
+[planner's fight ID digest](chronological-benchmark.md#auditing-membership).
+`initial_history` references the first fold's calibration population.
+`periods.validation` still describes all validation fights.
+
+Each `validation[family]` entry contains the following fields.
+
+| Field | Meaning |
+| --- | --- |
+| `walk_forward_cv_log_loss` | Training-only tuning score |
+| `calibration_method` | Selected method |
+| `calibration_crossfit_log_loss` | Pooled losses keyed by `none` and `sigmoid` |
+| `validation_log_loss_crossfit` | Exact selected entry in that mapping |
+| `calibration_fold_log_loss` | Candidate loss pairs in shared fold order |
+| `pooled_fight_ids_sha256` | Family membership cross-check against the shared pool |
+| `estimator_backend` | Fitted classifier class, including XGBoost or its histogram fallback |
+
+The selected method also appears in `model_metadata.json` as
+`calibration_method` and `production_fit.calibration`. The existing
+`estimator_class` there may name a pipeline wrapper.
+
+## M6.1c.3 quality-gate migration
+
+Treat shipped artifacts without a protocol as legacy. Their validation
+losses equally weight two halves, including a reverse fit, over the full
+validation period. Do not relabel those scores or compare them directly
+with the new pooled scores.
+
+The current gate checks finite metrics, selected-score agreement within
+1e-9, a 0.68 validation ceiling and other release safeguards. It cannot
+verify chronology. Before publication, add version-aware checks that
+retain legacy acceptance and reject unsupported or incomplete protocols.
+Rebuild membership from the pinned source to verify digests, dates,
+event counts, expanding histories and equal scoring coverage across
+families. Reconcile fold losses to pooled losses by fight count with
+numerical tolerance, then check the strict method and family decisions
+using stored full-precision scores. Verify backend and refit consistency
+and review the ceiling for the changed population. Exercise both shipped
+and clean-retrain CI paths and review automatic refresh controls. The
+existing workflow can publish changed choices after only the legacy gate.
