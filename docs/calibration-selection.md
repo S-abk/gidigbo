@@ -285,13 +285,95 @@ both refit modes. Logistic regression has a `Pipeline` estimator and a
 the classifier directly, including `HistGradientBoostingClassifier` when
 used as the XGBoost fallback.
 
-## Remaining work for M6.1c.3b
+## M6.1c.3b.1 independent membership verification
 
-A digest with valid syntax and matching family references cannot establish
-the underlying membership. Fold losses are positional, so a permutation
-that preserves both weighted means cannot be detected from these summaries.
-Reconstruct populations independently from pinned inputs and verify IDs,
-digests, event counts, dates, expanding histories and equal scoring coverage.
-Review the ceiling for the changed population, enforce release checks in
-both shipped and clean-retrain workflows, and add automatic publication
-safeguards before promoting any changed choices.
+Run the standalone verifier alongside the JSON quality gate for a forward
+candidate. It is **always strict**. A missing protocol fails even when every
+forward marker has been stripped. The shipped legacy release continues to
+use the JSON gate and cannot pass forward verification.
+
+```sh
+python -m src.calibration_membership \
+  --models-dir "$candidate" --processed-dir "$processed" \
+  --expected-commit "$trusted_commit" \
+  --raw-dir "$raw" --fights-sha256 "$trusted_fights_sha256"
+```
+
+Supply the first three options explicitly. Each directory names the exact
+local directory containing its files. The raw directory, when supplied,
+must contain its own `SOURCE_COMMIT`. The last two options are independently
+optional. Exit status 0 means forward membership agrees, 1 indicates failed
+verification and 2 indicates invalid CLI usage. No files are written or
+downloaded. The verifier reads only `model_metadata.json`, `evaluation.json`,
+the specified markers and `fights.parquet`. It never loads an estimator.
+
+### Trust boundary
+
+Obtain the expected full 40-character lowercase Git commit from a trusted
+source outside the candidate. It must match the processed marker,
+`meta.data_source.commit` and any requested raw marker exactly. Matching
+markers establish agreement about provenance. They cannot establish that
+the supplied bytes came from that commit. Use a trusted build or supply
+an independently recorded lowercase SHA-256 for the complete parquet file.
+Hashing reads the file as bytes before projecting the four metadata columns
+from the same open file. Re-encoding or reordering the file can change this
+byte digest even when membership is identical. Use stable inputs throughout
+verification. The [historical pins](calibration-experiment.md#reproduction)
+are rehearsal inputs only.
+
+### Python API
+
+All four functions are in `src.calibration_membership`.
+
+* `verify_forward_release(models_dir, *, processed_dir, expected_commit, raw_dir=None, fights_sha256=None)`
+  returns field-specific failures. An empty list means agreement.
+* `load_membership(processed_dir, *, expected_commit, raw_dir=None, fights_sha256=None)`
+  verifies the dataset inputs and returns immutable `Membership` evidence.
+  Invalid data or access failures raise `ValueError` or `OSError`.
+* `reconstruct_membership(fights, *, source_commit)` accepts a DataFrame
+  whose provenance the caller has already checked. It returns the same
+  evidence without file access.
+* `compare_membership(meta, evaluation, evidence)` takes trusted reconstructed
+  evidence and returns failures without I/O. It first applies the M6.1c.3a
+  protocol validator. The standard quality gate still owns release inventory,
+  general metric checks, thresholds and comparisons with a previous release.
+
+The [canonical planner](chronological-benchmark.md) receives `fight_id`,
+`event`, `event_date` and binary eligibility derived solely from `result_type`.
+Only `win` qualifies. Both `draw` and `no_contest` contribute to dated history.
+Any other classification fails. The planner validates even excluded rows.
+Its default schedule fixes all boundaries independently of the reports.
+The verifier compares the observed dates, fight and event counts and ID
+digests of the base, every expanding history and scoring window, and the
+pool. Each family's pooled digest must also match the reconstructed pool.
+
+Full validation combines initial history and pooled scoring once each.
+Both reports supply observed dates and counts for training, validation
+and protected test. The verifier also checks training and mirrored counts,
+winner test sample sizes and any reported histogram and confusion matrix
+totals. The binary dataset count includes pre-base wins. The eligible
+count excludes those wins and all nonbinary rows. The latest dated fight
+can be later than the latest win. A production refit covers all eligible
+fights through the last win. Without refitting, the count covers base
+training and the end date includes validation calibration.
+
+### Historical rehearsal and limits
+
+For the historical pin, 9,048 dated fights comprised 8,890 wins, 67 draws
+and 91 no contests. Removing 269 pre-base wins left 8,621 eligible fights.
+The [published membership audit](chronological-benchmark.md#pinned-membership-audit)
+gives the base, folds, pool and exclusions. Full validation contained 1,010
+fights at 85 events from 2022-01-15 through 2023-12-16. Its reconstructed
+ID digest was `420f3c0c05734d0f0c2c7fb645c9813bdbe0864749ce31e0dacd224959e75c53`.
+The protected test contained 1,565 fights at 127 events from 2024-01-13
+through 2026-12-12. Temporary synthetic forward reports exercised these
+checks. The shipped release retains its original legacy scores.
+
+An ID digest omits event assignments and dates. A reassignment preserving
+window membership, date extrema and event counts can go undetected.
+The periods themselves publish neither ID digests nor event counts.
+Full validation has separate initial and pooled evidence, while protected
+ID substitutions can preserve all reported fields. This check cannot prove
+actual training or scoring coverage, labels, fitted weights, predictions or
+losses. A permutation of fold losses preserving the weighted means may also
+be invisible. Workflow enforcement and publication safeguards remain separate.
